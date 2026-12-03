@@ -1,22 +1,23 @@
 package com.anjia.unidbgserver.service;
 
 import com.anjia.unidbgserver.config.UnidbgProperties;
-import lombok.SneakyThrows;
-import lombok.extern.slf4j.Slf4j;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
-import org.junit.runner.RunWith;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.test.context.junit4.SpringRunner;
+
+import java.io.File;
+import java.nio.charset.StandardCharsets;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * 单元测试
+ * TTEncryptService 与 Worker 池化/往返单元测试。
  *
- * @author AnJia
- * @since 2021-08-02 16:31
+ * 前置条件：Spring 上下文启动需要本地 IPA 文件存在（见 src/test/resources/application.yml）。
  */
-@Slf4j
-@RunWith(SpringRunner.class)
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 class TTEncryptServiceTest {
 
@@ -26,16 +27,39 @@ class TTEncryptServiceTest {
     @Autowired
     UnidbgProperties properties;
 
-    @SneakyThrows @Test
-    void testServiceGetTTEncrypt() {
-        TTEncryptService ttEncryptService = new TTEncryptService(properties);
-        byte[] data = ttEncryptService.ttEncrypt(null);
-        log.info(new String(data));
+    @Test
+    void testWorkerEncryptDecryptRoundTrip() throws Exception {
+        String original = "{\"message\":\"你好，豆包 16.0.0！\",\"aid\":482431}";
+        byte[] encrypted = ttEncryptServiceWorker.ttEncrypt(null, original).get();
+        assertNotNull(encrypted);
+        assertTrue(encrypted.length > 18, "密文长度应大于头部+IV");
+
+        byte[] decrypted = ttEncryptServiceWorker.ttDecrypt(encrypted).get();
+        assertEquals(original, new String(decrypted, StandardCharsets.UTF_8));
     }
 
-    @SneakyThrows @Test
-    void testWorkerGetTTEncrypt() {
-        byte[] data = ttEncryptServiceWorker.ttEncrypt(null, null).get();
-        log.info(new String(data));
+    @Test
+    void testEmptyInputRoundTripAndAsyncWorkerPool() throws Exception {
+        Assumptions.assumeTrue(new File(properties.getIpaPath()).isFile(),
+            "跳过 async WorkerPool 测试（未找到本地 IPA）");
+
+        byte[] emptyEncrypted = ttEncryptServiceWorker.ttEncrypt(null, null).get();
+        assertNotNull(emptyEncrypted);
+        assertTrue(emptyEncrypted.length >= 34);
+        byte[] emptyDecrypted = ttEncryptServiceWorker.ttDecrypt(emptyEncrypted).get();
+        assertEquals(0, emptyDecrypted.length);
+
+        // 验证 async=true 池化模式不会因漏传 ipaPath 抛出 NullPointerException
+        UnidbgProperties asyncProps = properties.copy();
+        asyncProps.setAsync(true);
+        TTEncryptServiceWorker asyncWorker = new TTEncryptServiceWorker(asyncProps, 2);
+        try {
+            String sample = "async-pool-verification";
+            byte[] enc = asyncWorker.ttEncrypt(null, sample).get();
+            byte[] dec = asyncWorker.ttDecrypt(enc).get();
+            assertEquals(sample, new String(dec, StandardCharsets.UTF_8));
+        } finally {
+            asyncWorker.destroy();
+        }
     }
 }

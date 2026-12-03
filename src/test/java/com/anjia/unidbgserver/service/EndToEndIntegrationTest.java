@@ -1,5 +1,6 @@
 package com.anjia.unidbgserver.service;
 
+import org.apache.commons.lang3.StringUtils;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -25,14 +26,17 @@ public class EndToEndIntegrationTest {
     @Autowired
     private GorgonServiceWorker gorgonServiceWorker;
 
+    @Autowired
+    private UnifiedCryptoService unifiedCryptoService;
+
     /**
      * 测试场景：模拟完整的豆包聊天请求
      */
     @Test
     public void testCompleteChatRequest() throws Exception {
-        System.out.println("\n" + "=".repeat(60));
+        System.out.println("\n" + StringUtils.repeat("=", 60));
         System.out.println("端到端集成测试：模拟豆包聊天请求");
-        System.out.println("=".repeat(60) + "\n");
+        System.out.println(StringUtils.repeat("=", 60) + "\n");
 
         // 1. 准备请求数据
         String apiUrl = "https://api.doubao.com/v1/chat/send";
@@ -99,13 +103,12 @@ public class EndToEndIntegrationTest {
         assertNotNull(gorgonHeaders.get("x-ss-stub"), "x-ss-stub 不能为空");
         assertNotNull(gorgonHeaders.get("x-helios"), "x-helios 不能为空");
 
-        // 4. 生成 AWS V4 签名
+        // 4. 生成 AWS V4 签名（确保 x-date 头与签名时间戳一致）
+        String dateTime = getCurrentDateTime();
         Map<String, String> requestHeaders = new HashMap<>();
         requestHeaders.put("host", "api.doubao.com");
         requestHeaders.put("content-type", "application/json; charset=utf-8");
-        requestHeaders.put("x-date", getCurrentDateTime());
-
-        String dateTime = getCurrentDateTime();
+        requestHeaders.put("x-date", dateTime);
         String awsSignature = signatureService.generateSignature(
             "POST",
             "/v1/chat/send",
@@ -152,10 +155,25 @@ public class EndToEndIntegrationTest {
         });
         System.out.println("     -d '" + bodyJson + "'");
 
-        System.out.println("\n" + "=".repeat(60));
+        System.out.println("\n" + StringUtils.repeat("=", 60));
         System.out.println("✅ 端到端集成测试通过！");
         System.out.println("所有加密字段已成功生成并验证");
-        System.out.println("=".repeat(60) + "\n");
+        System.out.println(StringUtils.repeat("=", 60) + "\n");
+
+        // 7. 验证 UnifiedCryptoService 在 body 为 null、query 含 Base64 '=' 与编码字符时的完整性
+        UnifiedCryptoService.DoubaoRequest unifiedReq = unifiedCryptoService.generateCompleteRequest(
+            "https://api.doubao.com/v1/ping?token=YWJjZA==&empty=&q=%E4%BD%A0%E5%A5%BD",
+            null,
+            null
+        );
+        assertNotNull(unifiedReq.getHeaders().get("x-date"), "返回的请求头必须包含参与签名的 x-date");
+        assertNotNull(unifiedReq.getHeaders().get("Host"), "返回的请求头必须包含参与签名的 Host");
+        Map<String, String> parsedQuery = UnifiedCryptoService.extractQueryParams(
+            "https://api.doubao.com/v1/ping?token=YWJjZA%3D%3D&empty=&q=%E4%BD%A0%E5%A5%BD"
+        );
+        assertEquals("YWJjZA==", parsedQuery.get("token"));
+        assertEquals("", parsedQuery.get("empty"));
+        assertEquals("你好", parsedQuery.get("q"));
     }
 
     /**

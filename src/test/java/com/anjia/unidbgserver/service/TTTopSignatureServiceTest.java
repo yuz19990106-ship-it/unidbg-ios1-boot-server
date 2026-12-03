@@ -131,4 +131,30 @@ public class TTTopSignatureServiceTest {
         assertEquals(64, signature.length());
         System.out.println("中文字符签名: " + signature);
     }
+
+    @Test
+    public void testMixedCaseHeadersAndNullPayloadConsistency() {
+        TTTopSignatureService service = new TTTopSignatureService();
+        service.setRegionName("cn-north-1");
+        service.setServiceName("execute-api");
+
+        Map<String, String> mixedCaseHeaders = new HashMap<>();
+        mixedCaseHeaders.put("Host", "api.doubao.com");
+        mixedCaseHeaders.put("Content-Type", "application/json");
+        mixedCaseHeaders.put("X-Date", "20260809T030000Z");
+
+        Map<String, String> lowerCaseHeaders = new HashMap<>();
+        lowerCaseHeaders.put("host", "api.doubao.com");
+        lowerCaseHeaders.put("content-type", "application/json");
+        lowerCaseHeaders.put("x-date", "20260809T030000Z");
+
+        String authMixed = service.generateAuthorizationHeader(
+            "POST", "/v1/test", null, mixedCaseHeaders, null, "20260809T030000Z"
+        );
+        String authLower = service.generateAuthorizationHeader(
+            "POST", "/v1/test", null, lowerCaseHeaders, "", "20260809T030000Z"
+        );
+        assertEquals(authLower, authMixed, "大小写不同的同名请求头规范化后签名应完全一致，且 null 载荷不应触发 NPE");
+        assertTrue(authMixed.contains("SignedHeaders=content-type;host;x-date"));
+    }
 }

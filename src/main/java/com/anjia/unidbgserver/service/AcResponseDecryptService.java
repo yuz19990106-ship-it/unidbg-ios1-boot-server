@@ -55,8 +55,7 @@ public class AcResponseDecryptService {
      * @return 解密后的 Protobuf 二进制数据
      */
     public byte[] decrypt(byte[] encrypted) throws Exception {
-        // 验证长度
-        if (encrypted.length < 24) {
+        if (encrypted == null || encrypted.length < 12) {
             throw new IllegalArgumentException("Invalid encrypted data: too short");
         }
 
@@ -67,15 +66,20 @@ public class AcResponseDecryptService {
                     String.format("Invalid magic bytes: 0x%04x (expected 0xac00)", magic));
         }
 
-        // 提取头部长度
+        // 提取头部长度（小端 uint16，常见值 0x0014 = 20 bytes）
         int headerLen = (encrypted[2] & 0xFF) | ((encrypted[3] & 0xFF) << 8);
-        log.debug("AC response header length: {}", headerLen);
+        int payloadOffset = 4 + headerLen;
+        if (headerLen < 8 || encrypted.length < payloadOffset) {
+            throw new IllegalArgumentException(
+                    String.format("Invalid AC header length: %d (total=%d)", headerLen, encrypted.length));
+        }
+        log.debug("AC response header length: {}, payloadOffset: {}", headerLen, payloadOffset);
 
         // 提取 nonce (8 bytes from offset 4)
         byte[] nonce = Arrays.copyOfRange(encrypted, 4, 12);
 
-        // 提取加密负载 (跳过 24 字节头部)
-        byte[] payload = Arrays.copyOfRange(encrypted, 24, encrypted.length);
+        // 提取加密负载 (跳过 4 + headerLen 字节头部)
+        byte[] payload = Arrays.copyOfRange(encrypted, payloadOffset, encrypted.length);
 
         log.debug("Decrypting AC response: payload size = {}", payload.length);
 
@@ -123,10 +127,13 @@ public class AcResponseDecryptService {
      * @return 十六进制字符串
      */
     public String decryptToHex(String encrypted) throws Exception {
-        byte[] decrypted = decrypt(encrypted);
-        StringBuilder sb = new StringBuilder();
-        for (byte b : decrypted) {
-            sb.append(String.format("%02x", b));
+        return bytesToHex(decrypt(encrypted));
+    }
+
+    public String bytesToHex(byte[] bytes) {
+        StringBuilder sb = new StringBuilder(bytes.length * 2);
+        for (byte b : bytes) {
+            sb.append(String.format("%02x", b & 0xFF));
         }
         return sb.toString();
     }

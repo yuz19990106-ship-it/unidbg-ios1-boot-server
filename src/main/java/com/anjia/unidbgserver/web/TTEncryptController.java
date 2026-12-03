@@ -14,7 +14,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.Base64;
 
 @RestController
-@RequestMapping(path = "/api/tt-encrypt", produces = MediaType.APPLICATION_JSON_VALUE)
+@RequestMapping(path = "/api/tt-encrypt", produces = MediaType.TEXT_PLAIN_VALUE)
 public class TTEncryptController {
     private static final Logger log = LoggerFactory.getLogger(TTEncryptController.class);
 
@@ -102,11 +102,10 @@ public class TTEncryptController {
         log.info("ac-response-decrypt request, base64 length={}", base64Data.length());
 
         byte[] decrypted = acResponseDecryptService.decrypt(base64Data);
-
         log.info("ac-response-decrypt success, decrypted length={}", decrypted.length);
 
-        // 返回十六进制格式，便于查看
-        return acResponseDecryptService.decryptToHex(base64Data);
+        // 返回十六进制格式，避免重复解码解密
+        return acResponseDecryptService.bytesToHex(decrypted);
     }
 
     /**

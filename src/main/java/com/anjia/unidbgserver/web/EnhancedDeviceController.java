@@ -74,17 +74,18 @@ public class EnhancedDeviceController {
             // 构造URL
             String url = buildRegistrationUrl(fingerprint);
 
-            // 生成签名（修正方法名）
-            Map<String, String> signs = gorgonWorker.getGorgon(url, bodyJson.getBytes()).get();
+            // 生成签名（tt_data=a 请求应直接对线上加密后的二进制请求体进行签名）
+            Map<String, String> signs = gorgonWorker.getGorgon(url, encryptedBody).get();
 
-            // 返回测试结果（不实际发送请求）
+            // 返回测试结果（兼容 Java 8，不使用 Map.of）
+            Map<String, Object> fpSummary = new LinkedHashMap<>();
+            fpSummary.put("idfv", fingerprint.getIdfv());
+            fpSummary.put("device_id", fingerprint.getDeviceId());
+            fpSummary.put("install_id", fingerprint.getInstallId());
+
             Map<String, Object> result = new HashMap<>();
             result.put("status", "prepared");
-            result.put("fingerprint", Map.of(
-                "idfv", fingerprint.getIdfv(),
-                "device_id", fingerprint.getDeviceId(),
-                "install_id", fingerprint.getInstallId()
-            ));
+            result.put("fingerprint", fpSummary);
             result.put("url_length", url.length());
             result.put("encrypted_body_length", encryptedBody.length);
             result.put("has_signs", !signs.isEmpty());
@@ -128,15 +129,15 @@ public class EnhancedDeviceController {
         params.put("aid", "482431");
         params.put("tt_data", "a");
         params.put("app_name", "nova_ai");
-        params.put("update_version_code", "11080033");
+        params.put("update_version_code", "16000047");
         params.put("language", "zh");
-        params.put("version_code", "11.8.0");
+        params.put("version_code", "16.0.0");
         params.put("ac", "WIFI");
         params.put("device_type", fingerprint.getDeviceModel());
         params.put("iid", String.valueOf(fingerprint.getInstallId()));
         params.put("device_platform", "iphone");
         params.put("channel", "App Store");
-        params.put("version_name", "11.8.0");
+        params.put("version_name", "16.0.0");
         params.put("os_version", fingerprint.getIosVersion());
         params.put("openudid", fingerprint.getOpenudid());
         params.put("region", "CN");
@@ -164,11 +165,11 @@ public class EnhancedDeviceController {
         // header
         Map<String, Object> header = new HashMap<>();
         header.put("display_name", "豆包");
-        header.put("update_version_code", 11080033);
-        header.put("manifest_version_code", 11080033);
+        header.put("update_version_code", 16000047);
+        header.put("manifest_version_code", 16000047);
         header.put("aid", 482431);
-        header.put("app_version", "11.8.0");
-        header.put("version_code", 11080033);
+        header.put("app_version", "16.0.0");
+        header.put("version_code", 16000047);
         header.put("package", "com.bot.doubao");
         header.put("channel", "App Store");
         header.put("device_id", fingerprint.getDeviceId());

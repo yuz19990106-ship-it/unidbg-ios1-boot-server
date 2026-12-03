@@ -10,7 +10,7 @@ import javax.annotation.Resource;
 import java.nio.charset.StandardCharsets;
 
 @RestController
-@RequestMapping(path = "/api/turing", produces = MediaType.APPLICATION_JSON_VALUE)
+@RequestMapping(path = "/api/turing", produces = MediaType.TEXT_PLAIN_VALUE)
 public class TuringController {
     private static final Logger log = LoggerFactory.getLogger(TuringController.class);
 

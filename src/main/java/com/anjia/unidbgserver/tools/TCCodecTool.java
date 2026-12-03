@@ -2,10 +2,11 @@ package com.anjia.unidbgserver.tools;
 
 import com.anjia.unidbgserver.config.UnidbgProperties;
 import com.anjia.unidbgserver.service.TTEncryptServiceWorker;
+import org.apache.commons.lang3.StringUtils;
 
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Paths;
-import java.util.Base64;
 
 /**
  * tc 协议编解码工具
@@ -21,7 +22,7 @@ import java.util.Base64;
  */
 public class TCCodecTool {
 
-    private static final String DEFAULT_IPA_PATH = "research/豆包-11.8.0.ipa";
+    private static final String DEFAULT_IPA_PATH = "research/豆包-16.0.0.ipa";
     private static final String IPA_PATH_PROPERTY = "ipa.path";
 
     private static TTEncryptServiceWorker worker;
@@ -90,9 +91,9 @@ public class TCCodecTool {
      * 解码 tc 协议
      */
     private static void decodeTc(String inputFile, String outputFile) throws Exception {
-        System.out.println("=" .repeat(80));
+        System.out.println(StringUtils.repeat("=", 80));
         System.out.println("tc 协议解码");
-        System.out.println("=" .repeat(80));
+        System.out.println(StringUtils.repeat("=", 80));
 
         // 读取 tc 数据
         byte[] tcData = Files.readAllBytes(Paths.get(inputFile));
@@ -104,7 +105,7 @@ public class TCCodecTool {
         }
 
         // 解析头部
-        String magic = new String(new byte[]{tcData[0], tcData[1]});
+        String magic = new String(new byte[]{tcData[0], tcData[1]}, StandardCharsets.US_ASCII);
         String version = bytesToHex(tcData, 2, 2);
         String metadata = bytesToHex(tcData, 4, 4);
 
@@ -135,9 +136,9 @@ public class TCCodecTool {
      * 编码 tc 协议
      */
     private static void encodeTc(String inputFile, String outputFile) throws Exception {
-        System.out.println("=" .repeat(80));
+        System.out.println(StringUtils.repeat("=", 80));
         System.out.println("tc 协议编码");
-        System.out.println("=" .repeat(80));
+        System.out.println(StringUtils.repeat("=", 80));
 
         // 读取 Protobuf 数据
         byte[] protobufData = Files.readAllBytes(Paths.get(inputFile));
@@ -182,9 +183,9 @@ public class TCCodecTool {
      * 修改设备 ID
      */
     private static void modifyDeviceId(String inputFile, String outputFile, String newDeviceId) throws Exception {
-        System.out.println("=" .repeat(80));
+        System.out.println(StringUtils.repeat("=", 80));
         System.out.println("修改设备 ID");
-        System.out.println("=" .repeat(80));
+        System.out.println(StringUtils.repeat("=", 80));
 
         System.out.println("输入: " + inputFile);
         System.out.println("输出: " + outputFile);
@@ -222,9 +223,7 @@ public class TCCodecTool {
      * 压缩 bvx2（调用 unidbg）
      */
     private static byte[] compressBVX2(byte[] data) throws Exception {
-        // TODO: 实现 bvx2 压缩
-        // 需要调用 libcompression.dylib 的 compression_encode_buffer
-        throw new UnsupportedOperationException("bvx2 压缩尚未实现");
+        return worker.compressBVX2(data).get();
     }
 
     /**

@@ -8,72 +8,76 @@ import com.github.unidbg.worker.WorkerPoolFactory;
 import lombok.SneakyThrows;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.DisposableBean;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Async;
 import org.springframework.stereotype.Service;
 
+import java.io.IOException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
 @Service("turingWorker")
-public class TuringServiceWorker implements Worker {
+public class TuringServiceWorker implements Worker, DisposableBean {
     private static final Logger log = LoggerFactory.getLogger(TuringServiceWorker.class);
 
     private UnidbgProperties unidbgProperties;
     private WorkerPool pool;
     private TuringService turingService;
 
-    @Value("${spring.task.execution.pool.core-size:4}")
-    int poolSize;
-
-    @Autowired
-    public void init(UnidbgProperties unidbgProperties) {
-        this.unidbgProperties = unidbgProperties;
+    protected TuringServiceWorker() {
+        // 仅供 Spring CGLIB 代理子类使用
     }
 
-    public TuringServiceWorker() {
-        pool = WorkerPoolFactory.create(TuringServiceWorker::new, poolSize);
-    }
-
-    public TuringServiceWorker(WorkerPool pool) {
-        this.pool = pool;
-    }
-
-    @Autowired
     public TuringServiceWorker(UnidbgProperties unidbgProperties) {
+        this(unidbgProperties, 4);
+    }
+
+    @Autowired
+    public TuringServiceWorker(
+        UnidbgProperties unidbgProperties,
+        @Value("${spring.task.execution.pool.core-size:4}") int poolSize
+    ) {
         this.unidbgProperties = unidbgProperties;
         if (this.unidbgProperties.isAsync()) {
-            pool = WorkerPoolFactory.create(() -> new TuringServiceWorker(unidbgProperties.isDynarmic(),
-                unidbgProperties.isVerbose(), pool), Math.max(poolSize, 4));
-            log.info("Turing 线程池大小: {}", poolSize);
+            int effectivePoolSize = Math.max(poolSize, 1);
+            this.pool = WorkerPoolFactory.create(
+                () -> new TuringServiceWorker(unidbgProperties.copy(), this.pool),
+                effectivePoolSize
+            );
+            log.info("Turing 线程池大小: {}", effectivePoolSize);
         } else {
             this.turingService = new TuringService(unidbgProperties);
         }
     }
 
-    public TuringServiceWorker(boolean dynarmic, boolean verbose, WorkerPool pool) {
+    private TuringServiceWorker(UnidbgProperties props, WorkerPool pool) {
         this.pool = pool;
-        this.unidbgProperties = new UnidbgProperties();
-        unidbgProperties.setDynarmic(dynarmic);
-        unidbgProperties.setVerbose(verbose);
-        log.info("Turing worker 启动: dynarmic={}, verbose={}", dynarmic, verbose);
-        this.turingService = new TuringService(unidbgProperties);
+        this.unidbgProperties = props;
+        log.info("Turing worker 启动: dynarmic={}, verbose={}, ipa={}",
+            props.isDynarmic(), props.isVerbose(), props.getIpaPath());
+        this.turingService = new TuringService(props);
     }
 
     @Async
     @SneakyThrows
     public CompletableFuture<String> getArgus(String url, byte[] body) {
-        String result;
+        String result = null;
         long start = System.currentTimeMillis();
 
         if (this.unidbgProperties.isAsync()) {
-            while (true) {
+            while (!Thread.currentThread().isInterrupted()) {
                 try (WorkerLoan<TuringServiceWorker> loan = pool.borrow(2, TimeUnit.SECONDS)) {
-                    if (loan == null) continue;
+                    if (loan == null) {
+                        continue;
+                    }
                     result = loan.get().doWork(url, body);
                     break;
                 }
+            }
+            if (Thread.currentThread().isInterrupted()) {
+                throw new InterruptedException("Interrupted while borrowing TuringServiceWorker");
             }
         } else {
             synchronized (this) {
@@ -89,14 +93,22 @@ public class TuringServiceWorker implements Worker {
         return turingService.getArgus(url, body);
     }
 
-    @SneakyThrows
     @Override
     public void destroy() {
+        if (pool != null && turingService == null) {
+            try {
+                pool.close();
+            } catch (IOException e) {
+                log.error("关闭 Turing WorkerPool 失败", e);
+            }
+        }
         if (turingService != null) {
             try {
                 turingService.destroy();
             } catch (Exception e) {
-                log.error("销毁TuringService失败", e);
+                log.error("销毁 TuringService 失败", e);
+            } finally {
+                turingService = null;
             }
         }
     }

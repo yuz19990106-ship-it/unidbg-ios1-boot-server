@@ -3,7 +3,13 @@ package com.anjia.unidbgserver.service;
 import org.junit.jupiter.api.Test;
 import lombok.extern.slf4j.Slf4j;
 
+import java.security.MessageDigest;
 import java.util.Map;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * Gorgon 算法测试
@@ -59,5 +65,31 @@ class GorgonAlgorithmTest {
                 url.substring(0, Math.min(40, url.length())),
                 headers.get("x-gorgon").substring(0, 20) + "...");
         }
+    }
+
+    @Test
+    void testNullAndBinaryBodyPreservedWithoutUtf8Corruption() throws Exception {
+        // 1. GorgonAlgorithm 对 null body 不应退回全 F 的 fallback 签名
+        Map<String, String> nullBodyHeaders = GorgonAlgorithm.generate("https://api.doubao.com/v1/ping", null);
+        assertNotNull(nullBodyHeaders.get("x-gorgon"));
+        assertTrue(nullBodyHeaders.get("x-gorgon").startsWith("84048064"),
+            "null body 不应触发异常退回 04048064 fallback");
+
+        // 2. RealGorgonAlgorithm 对非法 UTF-8 二进制密文必须逐字节参与 MD5（不能被替换为 U+FFFD）
+        byte[] binaryA = new byte[]{(byte) 0x74, (byte) 0x63, (byte) 0xFF, (byte) 0xFE, (byte) 0x80};
+        byte[] binaryB = new byte[]{(byte) 0x74, (byte) 0x63, (byte) 0xFD, (byte) 0xFC, (byte) 0x81};
+
+        Map<String, String> signA = RealGorgonAlgorithm.generateReal("https://log.doubao.com/service/2/app_log/", binaryA);
+        Map<String, String> signB = RealGorgonAlgorithm.generateReal("https://log.doubao.com/service/2/app_log/", binaryB);
+
+        assertNotEquals(signA.get("x-ss-stub"), signB.get("x-ss-stub"),
+            "不同非 UTF-8 字节序列的 x-ss-stub 必须不同");
+
+        byte[] md5A = MessageDigest.getInstance("MD5").digest(binaryA);
+        StringBuilder expectedStub = new StringBuilder();
+        for (byte b : md5A) {
+            expectedStub.append(String.format("%02X", b & 0xFF));
+        }
+        assertEquals(expectedStub.toString(), signA.get("x-ss-stub"));
     }
 }

@@ -113,6 +113,10 @@ public class BVX2Controller {
 
             return ResponseEntity.ok(response);
 
+        } catch (IllegalArgumentException e) {
+            response.put("success", false);
+            response.put("error", e.getMessage());
+            return ResponseEntity.badRequest().body(response);
         } catch (Exception e) {
             log.error("BVX2 解压失败", e);
             response.put("success", false);
@@ -146,27 +150,50 @@ public class BVX2Controller {
             byte[] tlvData = Base64.getDecoder().decode(dataStr);
             log.info("收到 TLV+BVX2 解压请求，数据长度: {} 字节", tlvData.length);
 
-            // 解析 TLV
+            // 解析 TLV（兼容单字节长度与多字节 Varint 长度）
             if (tlvData.length < 2) {
                 throw new IllegalArgumentException("TLV data too short");
             }
 
             int tag = tlvData[0] & 0xFF;
-            int length = tlvData[1] & 0xFF;
-
-            log.info("TLV Tag: 0x{}, Length: {}", Integer.toHexString(tag), length);
-
-            if (tag != 0x02) {
+            if (tag != 0x02 && tag != 0x12) {
                 throw new IllegalArgumentException("Invalid TLV tag: 0x" + Integer.toHexString(tag));
             }
 
-            if (tlvData.length < 2 + length) {
+            int headerOffset;
+            int length;
+            int singleByteLen = tlvData[1] & 0xFF;
+            if (tlvData.length == 2 + singleByteLen) {
+                headerOffset = 2;
+                length = singleByteLen;
+            } else {
+                int varintLen = 0;
+                int shift = 0;
+                int pos = 1;
+                while (true) {
+                    if (pos >= tlvData.length || shift >= 32) {
+                        throw new IllegalArgumentException("Invalid TLV varint length");
+                    }
+                    int b = tlvData[pos++] & 0xFF;
+                    varintLen |= (b & 0x7F) << shift;
+                    if ((b & 0x80) == 0) {
+                        break;
+                    }
+                    shift += 7;
+                }
+                headerOffset = pos;
+                length = varintLen;
+            }
+
+            log.info("TLV Tag: 0x{}, Length: {}, HeaderOffset: {}", Integer.toHexString(tag), length, headerOffset);
+
+            if (length <= 0 || tlvData.length < headerOffset + length) {
                 throw new IllegalArgumentException("TLV data incomplete");
             }
 
             // 提取 BVX2 数据
             byte[] bvx2Data = new byte[length];
-            System.arraycopy(tlvData, 2, bvx2Data, 0, length);
+            System.arraycopy(tlvData, headerOffset, bvx2Data, 0, length);
 
             log.debug("BVX2 数据前16字节: {}", bytesToHex(bvx2Data, 0, Math.min(16, bvx2Data.length)));
 
@@ -205,6 +232,10 @@ public class BVX2Controller {
 
             return ResponseEntity.ok(response);
 
+        } catch (IllegalArgumentException e) {
+            response.put("success", false);
+            response.put("error", e.getMessage());
+            return ResponseEntity.badRequest().body(response);
         } catch (Exception e) {
             log.error("TLV+BVX2 解压失败", e);
             response.put("success", false);
@@ -241,10 +272,17 @@ public class BVX2Controller {
     private static byte[] hexToBytes(String hex) {
         hex = hex.replaceAll("\\s+", "");
         int len = hex.length();
+        if ((len & 1) != 0) {
+            throw new IllegalArgumentException("Hex string must have even length");
+        }
         byte[] data = new byte[len / 2];
         for (int i = 0; i < len; i += 2) {
-            data[i / 2] = (byte) ((Character.digit(hex.charAt(i), 16) << 4)
-                    + Character.digit(hex.charAt(i + 1), 16));
+            int hi = Character.digit(hex.charAt(i), 16);
+            int lo = Character.digit(hex.charAt(i + 1), 16);
+            if (hi < 0 || lo < 0) {
+                throw new IllegalArgumentException("Invalid hex character at index " + i);
+            }
+            data[i / 2] = (byte) ((hi << 4) + lo);
         }
         return data;
     }

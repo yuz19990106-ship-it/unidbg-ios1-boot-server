@@ -32,9 +32,12 @@ public class GorgonAlgorithm {
         long khronos = System.currentTimeMillis() / 1000;
 
         try {
+            String safeUrl = url != null ? url : "";
+            byte[] safeBody = body != null ? body : new byte[0];
+
             // 1. 提取 URL 路径和 query
-            String path = extractPath(url);
-            String query = extractQuery(url);
+            String path = extractPath(safeUrl);
+            String query = extractQuery(safeUrl);
 
             // 2. 构造待签名数据
             // 格式：path + query + body + khronos
@@ -42,7 +45,7 @@ public class GorgonAlgorithm {
             byte[] queryBytes = query != null ? query.getBytes(StandardCharsets.UTF_8) : new byte[0];
             byte[] khronosBytes = String.valueOf(khronos).getBytes(StandardCharsets.UTF_8);
 
-            byte[] signData = concat(pathBytes, queryBytes, body, khronosBytes);
+            byte[] signData = concat(pathBytes, queryBytes, safeBody, khronosBytes);
 
             // 3. 计算 Gorgon（多轮哈希 + CRC32）
             String gorgon = calculateGorgon(signData, khronos);
@@ -51,10 +54,10 @@ public class GorgonAlgorithm {
             String ladon = calculateLadon(signData);
 
             // 5. 计算 Argus（复杂签名，暂用简化版）
-            String argus = calculateArgus(signData, url);
+            String argus = calculateArgus(signData, safeUrl);
 
             // 6. 计算 Medusa（超大签名，暂用简化版）
-            String medusa = calculateMedusa(signData, url);
+            String medusa = calculateMedusa(signData, safeUrl);
 
             // 7. 计算 SS-Stub（设备指纹）
             String ssStub = calculateSsStub(signData);
@@ -104,10 +107,8 @@ public class GorgonAlgorithm {
         // 版本（8位16进制）
         sb.append(String.format("%08x", version));
 
-        // 时间戳（8位16进制）
-        // 真实值：x-khronos=1786099533 → gorgon时间戳=0000e98e (59790)
-        // 可能取的是时间戳的某个片段，这里先用低16位
-        sb.append(String.format("%08x", (int)(khronos & 0xFFFF)));
+        // 时间戳（8位16进制，完整32位秒级时间戳）
+        sb.append(String.format("%08x", (int) (khronos & 0xFFFFFFFFL)));
 
         // MD5 哈希（32位16进制 = 16字节）
         for (int i = 0; i < 16; i++) {

@@ -1,8 +1,5 @@
 package com.anjia.unidbgserver.service;
 
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
-
 import com.anjia.unidbgserver.config.UnidbgProperties;
 import com.github.unidbg.utils.Inspector;
 import com.github.unidbg.worker.Worker;
@@ -10,171 +7,134 @@ import com.github.unidbg.worker.WorkerLoan;
 import com.github.unidbg.worker.WorkerPool;
 import com.github.unidbg.worker.WorkerPoolFactory;
 import lombok.SneakyThrows;
-import lombok.extern.slf4j.Slf4j;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.DisposableBean;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Async;
 import org.springframework.stereotype.Service;
 
+import java.io.IOException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 
 @Service("ttEncryptWorker")
-public class TTEncryptServiceWorker implements Worker {
+public class TTEncryptServiceWorker implements Worker, DisposableBean {
     private static final Logger log = LoggerFactory.getLogger(TTEncryptServiceWorker.class);
-
 
     private UnidbgProperties unidbgProperties;
     private WorkerPool pool;
     private TTEncryptService ttEncryptService;
-    @Value("${spring.task.execution.pool.core-size:4}")
-    int poolSize;
 
-    @Autowired
-    public void init(UnidbgProperties unidbgProperties) {
-        this.unidbgProperties = unidbgProperties;
+    protected TTEncryptServiceWorker() {
+        // 仅供 Spring CGLIB 代理子类使用，严禁在此初始化空连接池
     }
 
-    public TTEncryptServiceWorker() {
-        pool = WorkerPoolFactory.create(TTEncryptServiceWorker::new, poolSize);
-    }
-
-    public TTEncryptServiceWorker(WorkerPool pool) {
-        this.pool = pool;
-    }
-
-    @Autowired
     public TTEncryptServiceWorker(UnidbgProperties unidbgProperties) {
+        this(unidbgProperties, 4);
+    }
+
+    @Autowired
+    public TTEncryptServiceWorker(
+        UnidbgProperties unidbgProperties,
+        @Value("${spring.task.execution.pool.core-size:4}") int poolSize
+    ) {
         this.unidbgProperties = unidbgProperties;
         if (this.unidbgProperties.isAsync()) {
-            pool = WorkerPoolFactory.create(() -> new TTEncryptServiceWorker(unidbgProperties.isDynarmic(),
-                unidbgProperties.isVerbose(), pool), Math.max(poolSize, 4));
-            log.info("线程池为:{}", poolSize);
+            int effectivePoolSize = Math.max(poolSize, 1);
+            this.pool = WorkerPoolFactory.create(
+                () -> new TTEncryptServiceWorker(unidbgProperties.copy(), this.pool),
+                effectivePoolSize
+            );
+            log.info("TTEncrypt 线程池大小: {}", effectivePoolSize);
         } else {
             this.ttEncryptService = new TTEncryptService(unidbgProperties);
         }
     }
 
-    public TTEncryptServiceWorker(boolean dynarmic, boolean verbose, WorkerPool pool) {
+    private TTEncryptServiceWorker(UnidbgProperties props, WorkerPool pool) {
         this.pool = pool;
-        this.unidbgProperties = new UnidbgProperties();
-        unidbgProperties.setDynarmic(dynarmic);
-        unidbgProperties.setVerbose(verbose);
-        log.info("是否启用动态引擎:{},是否打印详细信息:{}", dynarmic, verbose);
-        this.ttEncryptService = new TTEncryptService(unidbgProperties);
+        this.unidbgProperties = props;
+        log.info("TTEncrypt worker 启动: dynarmic={}, verbose={}, ipa={}",
+            props.isDynarmic(), props.isVerbose(), props.getIpaPath());
+        this.ttEncryptService = new TTEncryptService(props);
+    }
+
+    private <T> T executeWithWorker(Function<TTEncryptService, T> action) throws InterruptedException {
+        if (this.unidbgProperties.isAsync()) {
+            while (!Thread.currentThread().isInterrupted()) {
+                try (WorkerLoan<TTEncryptServiceWorker> loan = pool.borrow(2, TimeUnit.SECONDS)) {
+                    if (loan == null) {
+                        continue;
+                    }
+                    return action.apply(loan.get().ttEncryptService);
+                }
+            }
+            throw new InterruptedException("Interrupted while borrowing TTEncryptServiceWorker");
+        }
+        synchronized (this) {
+            return action.apply(this.ttEncryptService);
+        }
     }
 
     @Async
     @SneakyThrows
     public CompletableFuture<byte[]> ttEncrypt(String key1, String body) {
-
-        byte[] data;
-        TTEncryptServiceWorker worker;
         long start = System.currentTimeMillis();
-        if (this.unidbgProperties.isAsync()) {
-            while (true) {
-                try (WorkerLoan<TTEncryptServiceWorker> loan = pool.borrow(2, TimeUnit.SECONDS)) {
-                    if (loan == null) {
-                        continue;
-                    }
-                    worker = loan.get();
-                    data = worker.doWork(key1, body);
-                    break;
-                }
-            }
-        } else {
-            synchronized (this) {
-                data = this.doWork(key1, body);
-            }
+        byte[] data = executeWithWorker(service -> service.ttEncrypt(body));
+        if (this.unidbgProperties.isVerbose()) {
+            Inspector.inspect(data, Thread.currentThread().getName() + ": " + (System.currentTimeMillis() - start) + "ms");
         }
-
-        long currentTimeMillis = System.currentTimeMillis();
-        Inspector.inspect(data, Thread.currentThread().getName() + ": " + (System.currentTimeMillis() - start) + "ms" + ", " + (System.currentTimeMillis() - currentTimeMillis) + "ms");
         return CompletableFuture.completedFuture(data);
-    }
-
-    private byte[] doWork(String key1, String body) {
-        return ttEncryptService.ttEncrypt(body);
     }
 
     @Async
     @SneakyThrows
     public CompletableFuture<byte[]> ttDecrypt(byte[] encrypted) {
-        byte[] result = null;
-        if (this.unidbgProperties.isAsync()) {
-            while (true) {
-                try (WorkerLoan<TTEncryptServiceWorker> loan = pool.borrow(2, TimeUnit.SECONDS)) {
-                    if (loan == null) continue;
-                    result = loan.get().doDecrypt(encrypted);
-                    break;
-                }
-            }
-        } else {
-            synchronized (this) {
-                result = this.doDecrypt(encrypted);
-            }
-        }
+        byte[] result = executeWithWorker(service -> service.ttDecrypt(encrypted));
         return CompletableFuture.completedFuture(result);
-    }
-
-    private byte[] doDecrypt(byte[] encrypted) {
-        return ttEncryptService.ttDecrypt(encrypted);
     }
 
     @Async
     @SneakyThrows
     public CompletableFuture<byte[]> tcDecrypt(byte[] encrypted) {
-        byte[] result = null;
-        if (this.unidbgProperties.isAsync()) {
-            while (true) {
-                try (WorkerLoan<TTEncryptServiceWorker> loan = pool.borrow(2, TimeUnit.SECONDS)) {
-                    if (loan == null) continue;
-                    result = loan.get().doTcDecrypt(encrypted);
-                    break;
-                }
-            }
-        } else {
-            synchronized (this) {
-                result = this.doTcDecrypt(encrypted);
-            }
-        }
+        byte[] result = executeWithWorker(service -> service.tcDecrypt(encrypted));
         return CompletableFuture.completedFuture(result);
-    }
-
-    private byte[] doTcDecrypt(byte[] encrypted) {
-        return ttEncryptService.tcDecrypt(encrypted);
     }
 
     @Async
     @SneakyThrows
     public CompletableFuture<byte[]> decompressBVX2(byte[] bvx2Data) {
-        byte[] result = null;
-        if (this.unidbgProperties.isAsync()) {
-            while (true) {
-                try (WorkerLoan<TTEncryptServiceWorker> loan = pool.borrow(2, TimeUnit.SECONDS)) {
-                    if (loan == null) continue;
-                    result = loan.get().doDecompressBVX2(bvx2Data);
-                    break;
-                }
-            }
-        } else {
-            synchronized (this) {
-                result = this.doDecompressBVX2(bvx2Data);
-            }
-        }
+        byte[] result = executeWithWorker(service -> service.decompressBVX2(bvx2Data));
         return CompletableFuture.completedFuture(result);
     }
 
-    private byte[] doDecompressBVX2(byte[] bvx2Data) {
-        return ttEncryptService.decompressBVX2(bvx2Data);
+    @Async
+    @SneakyThrows
+    public CompletableFuture<byte[]> compressBVX2(byte[] rawData) {
+        byte[] result = executeWithWorker(service -> service.compressBVX2(rawData));
+        return CompletableFuture.completedFuture(result);
     }
 
     @Override
     public void destroy() {
-        try {
-            ttEncryptService.destroy();
-        } catch (Exception e) {
-            log.error("销毁TTEncryptService失败", e);
+        if (pool != null && ttEncryptService == null) {
+            try {
+                pool.close();
+            } catch (IOException e) {
+                log.error("关闭 TTEncrypt WorkerPool 失败", e);
+            }
+        }
+        if (ttEncryptService != null) {
+            try {
+                ttEncryptService.destroy();
+            } catch (Exception e) {
+                log.error("销毁 TTEncryptService 失败", e);
+            } finally {
+                ttEncryptService = null;
+            }
         }
     }
 }

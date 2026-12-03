@@ -58,15 +58,12 @@ public class TTSignatureController {
             log.info("生成签名请求 - method: {}, uri: {}", method, uri);
 
             long startTime = System.currentTimeMillis();
-            String signature = signatureService.generateSignature(
-                method, uri, queryParams, headers, payload, dateTime
-            );
-            long duration = System.currentTimeMillis() - startTime;
-
-            // 同时生成授权头
             String authHeader = signatureService.generateAuthorizationHeader(
                 method, uri, queryParams, headers, payload, dateTime
             );
+            long duration = System.currentTimeMillis() - startTime;
+            int sigIdx = authHeader.indexOf("Signature=");
+            String signature = sigIdx >= 0 ? authHeader.substring(sigIdx + "Signature=".length()) : "";
 
             result.put("success", true);
             result.put("signature", signature);
@@ -146,12 +143,20 @@ public class TTSignatureController {
         try {
             String accessKey = request.get("accessKey");
             String secretKey = request.get("secretKey");
+            String regionName = request.get("regionName");
+            String serviceName = request.get("serviceName");
 
             if (accessKey != null) {
                 signatureService.setAccessKey(accessKey);
             }
             if (secretKey != null) {
                 signatureService.setSecretKey(secretKey);
+            }
+            if (regionName != null) {
+                signatureService.setRegionName(regionName);
+            }
+            if (serviceName != null) {
+                signatureService.setServiceName(serviceName);
             }
 
             result.put("success", true);

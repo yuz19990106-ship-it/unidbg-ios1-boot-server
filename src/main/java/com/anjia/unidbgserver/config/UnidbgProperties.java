@@ -22,12 +22,21 @@ public class UnidbgProperties {
     /**
      * 是否使用异步多线程
      */
-    boolean async = true;
+    boolean async = false;
 
     /**
      * IPA 文件的绝对路径
      */
     String ipaPath;
+
+    public UnidbgProperties copy() {
+        UnidbgProperties copy = new UnidbgProperties();
+        copy.setDynarmic(this.dynarmic);
+        copy.setVerbose(this.verbose);
+        copy.setAsync(this.async);
+        copy.setIpaPath(this.ipaPath);
+        return copy;
+    }
 
     // Getters and Setters
     public boolean isDynarmic() {

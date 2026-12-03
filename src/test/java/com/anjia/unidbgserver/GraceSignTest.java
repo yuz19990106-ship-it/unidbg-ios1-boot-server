@@ -1,4 +1,4 @@
-package com.anjia.unidbgserver.service;
+package com.anjia.unidbgserver;
 
 import com.github.unidbg.Emulator;
 import com.github.unidbg.Module;

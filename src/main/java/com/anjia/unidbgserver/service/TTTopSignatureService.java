@@ -6,88 +6,94 @@ import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
-import java.util.*;
+import java.util.Collections;
+import java.util.Map;
+import java.util.TreeMap;
 import java.util.stream.Collectors;
 
 /**
  * TTTopSignature 服务 - AWS Signature V4 实现
- *
- * 基于豆包应用中的 TTTopSignature 类
- * 使用 AWS Signature Version 4 签名算法
  */
 @Service
 public class TTTopSignatureService {
 
     private static final String ALGORITHM = "AWS4-HMAC-SHA256";
-    private static final String SERVICE_NAME = "execute-api";
-    private static final String REGION_NAME = "cn-north-1";
 
-    // TODO: 这些密钥需要从 frida 捕获或逆向分析获取
-    private String accessKey = "AKIAIOSFODNN7EXAMPLE";  // 占位符
-    private String secretKey = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";  // 占位符
+    private volatile String serviceName = "execute-api";
+    private volatile String regionName = "cn-north-1";
+    private volatile String accessKey = "AKIAIOSFODNN7EXAMPLE";
+    private volatile String secretKey = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
 
-    /**
-     * 生成签名
-     */
     public String generateSignature(String method, String uri,
                                     Map<String, String> queryParams,
                                     Map<String, String> headers,
                                     String payload,
                                     String dateTime) {
+        if (dateTime == null || dateTime.length() < 8) {
+            throw new IllegalArgumentException("dateTime must be in ISO8601 basic format (e.g. 20260809T025959Z)");
+        }
         try {
-            // 1. 准备规范请求
-            String canonicalRequest = prepareCanonicalRequest(method, uri, queryParams, headers, payload);
+            String safeMethod = (method == null || method.trim().isEmpty()) ? "POST" : method.trim().toUpperCase();
+            String safeUri = (uri == null || uri.isEmpty()) ? "/" : uri;
+            TreeMap<String, String> normalizedHeaders = normalizeHeaders(headers);
+            String safePayload = payload != null ? payload : "";
 
-            // 2. 准备待签名字符串
-            String dateStamp = dateTime.substring(0, 8); // YYYYMMDD
+            String canonicalRequest = prepareCanonicalRequest(
+                safeMethod, safeUri, queryParams, normalizedHeaders, safePayload
+            );
+            String dateStamp = dateTime.substring(0, 8);
             String stringToSign = prepareStringToSign(canonicalRequest, dateTime, dateStamp);
-
-            // 3. 计算签名
-            String signature = calculateSignature(stringToSign, dateStamp);
-
-            return signature;
+            return calculateSignature(stringToSign, dateStamp);
         } catch (Exception e) {
             throw new RuntimeException("生成签名失败", e);
         }
     }
 
-    /**
-     * 生成授权头
-     */
     public String generateAuthorizationHeader(String method, String uri,
                                               Map<String, String> queryParams,
                                               Map<String, String> headers,
                                               String payload,
                                               String dateTime) {
+        TreeMap<String, String> normalizedHeaders = normalizeHeaders(headers);
         String dateStamp = dateTime.substring(0, 8);
-        String signature = generateSignature(method, uri, queryParams, headers, payload, dateTime);
+        String signature = generateSignature(method, uri, queryParams, normalizedHeaders, payload, dateTime);
 
-        String credentialScope = dateStamp + "/" + REGION_NAME + "/" + SERVICE_NAME + "/aws4_request";
-        String signedHeaders = getSignedHeadersString(headers);
+        String credentialScope = dateStamp + "/" + regionName + "/" + serviceName + "/aws4_request";
+        String signedHeaders = getSignedHeadersString(normalizedHeaders);
 
         return String.format("%s Credential=%s/%s, SignedHeaders=%s, Signature=%s",
             ALGORITHM, accessKey, credentialScope, signedHeaders, signature);
     }
 
     /**
-     * 1. 准备规范请求
-     *
-     * 格式:
-     * HTTPMethod + "\n" +
-     * CanonicalURI + "\n" +
-     * CanonicalQueryString + "\n" +
-     * CanonicalHeaders + "\n" +
-     * SignedHeaders + "\n" +
-     * HashedPayload
+     * 统一将头部键名规范化为小写并按字典序排列，确保 CanonicalHeaders 与 SignedHeaders 顺序严格一致。
      */
+    private TreeMap<String, String> normalizeHeaders(Map<String, String> headers) {
+        TreeMap<String, String> normalized = new TreeMap<>();
+        if (headers == null) {
+            return normalized;
+        }
+        for (Map.Entry<String, String> entry : headers.entrySet()) {
+            if (entry.getKey() == null) {
+                continue;
+            }
+            String key = entry.getKey().trim().toLowerCase();
+            String value = entry.getValue() != null
+                ? entry.getValue().trim().replaceAll("\\s+", " ")
+                : "";
+            normalized.merge(key, value, (oldVal, newVal) -> oldVal + "," + newVal);
+        }
+        return normalized;
+    }
+
     private String prepareCanonicalRequest(String method, String uri,
-                                          Map<String, String> queryParams,
-                                          Map<String, String> headers,
-                                          String payload) throws Exception {
+                                           Map<String, String> queryParams,
+                                           TreeMap<String, String> normalizedHeaders,
+                                           String payload) throws Exception {
         String canonicalURI = uri.isEmpty() ? "/" : uri;
         String canonicalQueryString = getCanonicalQueryString(queryParams);
-        String canonicalHeaders = getCanonicalHeaders(headers);
-        String signedHeaders = getSignedHeadersString(headers);
+        String canonicalHeaders = getCanonicalHeaders(normalizedHeaders);
+        String signedHeaders = getSignedHeadersString(normalizedHeaders);
         String hashedPayload = sha256Hex(payload);
 
         return String.format("%s\n%s\n%s\n%s\n%s\n%s",
@@ -95,114 +101,78 @@ public class TTTopSignatureService {
             canonicalHeaders, signedHeaders, hashedPayload);
     }
 
-    /**
-     * 2. 准备待签名字符串
-     *
-     * 格式:
-     * Algorithm + "\n" +
-     * RequestDateTime + "\n" +
-     * CredentialScope + "\n" +
-     * HashedCanonicalRequest
-     */
     private String prepareStringToSign(String canonicalRequest, String dateTime, String dateStamp)
             throws Exception {
-        String credentialScope = dateStamp + "/" + REGION_NAME + "/" + SERVICE_NAME + "/aws4_request";
+        String credentialScope = dateStamp + "/" + regionName + "/" + serviceName + "/aws4_request";
         String hashedCanonicalRequest = sha256Hex(canonicalRequest);
 
         return String.format("%s\n%s\n%s\n%s",
             ALGORITHM, dateTime, credentialScope, hashedCanonicalRequest);
     }
 
-    /**
-     * 3. 计算签名
-     *
-     * 使用一系列 HMAC-SHA256 操作生成签名密钥，然后签名字符串
-     */
     private String calculateSignature(String stringToSign, String dateStamp) throws Exception {
-        // kDate = HMAC("AWS4" + secretKey, date)
         byte[] kDate = hmacSHA256(("AWS4" + secretKey).getBytes(StandardCharsets.UTF_8), dateStamp);
-
-        // kRegion = HMAC(kDate, region)
-        byte[] kRegion = hmacSHA256(kDate, REGION_NAME);
-
-        // kService = HMAC(kRegion, service)
-        byte[] kService = hmacSHA256(kRegion, SERVICE_NAME);
-
-        // kSigning = HMAC(kService, "aws4_request")
+        byte[] kRegion = hmacSHA256(kDate, regionName);
+        byte[] kService = hmacSHA256(kRegion, serviceName);
         byte[] kSigning = hmacSHA256(kService, "aws4_request");
-
-        // signature = HMAC(kSigning, stringToSign)
         byte[] signature = hmacSHA256(kSigning, stringToSign);
-
         return bytesToHex(signature);
     }
 
-    /**
-     * 获取规范查询字符串
-     */
     private String getCanonicalQueryString(Map<String, String> params) {
         if (params == null || params.isEmpty()) {
             return "";
         }
-
         return params.entrySet().stream()
-            .sorted(Map.Entry.comparingByKey())
-            .map(e -> urlEncode(e.getKey()) + "=" + urlEncode(e.getValue()))
+            .filter(e -> e.getKey() != null)
+            .map(e -> new String[]{
+                urlEncode(e.getKey()),
+                urlEncode(e.getValue() != null ? e.getValue() : "")
+            })
+            .sorted((a, b) -> {
+                int cmp = a[0].compareTo(b[0]);
+                return cmp != 0 ? cmp : a[1].compareTo(b[1]);
+            })
+            .map(pair -> pair[0] + "=" + pair[1])
             .collect(Collectors.joining("&"));
     }
 
-    /**
-     * 获取规范头部字符串
-     */
-    private String getCanonicalHeaders(Map<String, String> headers) {
-        return headers.entrySet().stream()
-            .sorted(Map.Entry.comparingByKey())
-            .map(e -> e.getKey().toLowerCase() + ":" + e.getValue().trim() + "\n")
-            .collect(Collectors.joining());
+    private String getCanonicalHeaders(TreeMap<String, String> normalizedHeaders) {
+        StringBuilder sb = new StringBuilder();
+        for (Map.Entry<String, String> entry : normalizedHeaders.entrySet()) {
+            sb.append(entry.getKey()).append(':').append(entry.getValue()).append('\n');
+        }
+        return sb.toString();
     }
 
-    /**
-     * 获取已签名头部列表
-     */
-    private String getSignedHeadersString(Map<String, String> headers) {
-        return headers.keySet().stream()
-            .map(String::toLowerCase)
-            .sorted()
-            .collect(Collectors.joining(";"));
+    private String getSignedHeadersString(TreeMap<String, String> normalizedHeaders) {
+        if (normalizedHeaders == null || normalizedHeaders.isEmpty()) {
+            return "";
+        }
+        return String.join(";", normalizedHeaders.keySet());
     }
 
-    /**
-     * SHA-256 哈希，返回十六进制字符串
-     */
     private String sha256Hex(String data) throws Exception {
+        String safe = data != null ? data : "";
         MessageDigest digest = MessageDigest.getInstance("SHA-256");
-        byte[] hash = digest.digest(data.getBytes(StandardCharsets.UTF_8));
+        byte[] hash = digest.digest(safe.getBytes(StandardCharsets.UTF_8));
         return bytesToHex(hash);
     }
 
-    /**
-     * HMAC-SHA256
-     */
     private byte[] hmacSHA256(byte[] key, String data) throws Exception {
         Mac mac = Mac.getInstance("HmacSHA256");
         mac.init(new SecretKeySpec(key, "HmacSHA256"));
         return mac.doFinal(data.getBytes(StandardCharsets.UTF_8));
     }
 
-    /**
-     * 字节数组转十六进制字符串
-     */
     private String bytesToHex(byte[] bytes) {
-        StringBuilder sb = new StringBuilder();
+        StringBuilder sb = new StringBuilder(bytes.length * 2);
         for (byte b : bytes) {
-            sb.append(String.format("%02x", b));
+            sb.append(String.format("%02x", b & 0xFF));
         }
         return sb.toString();
     }
 
-    /**
-     * URL 编码
-     */
     private String urlEncode(String value) {
         try {
             return java.net.URLEncoder.encode(value, "UTF-8")
@@ -214,20 +184,27 @@ public class TTTopSignatureService {
         }
     }
 
-    // Getters and Setters for configuration
     public void setAccessKey(String accessKey) {
-        this.accessKey = accessKey;
+        if (accessKey != null && !accessKey.isEmpty()) {
+            this.accessKey = accessKey;
+        }
     }
 
     public void setSecretKey(String secretKey) {
-        this.secretKey = secretKey;
+        if (secretKey != null && !secretKey.isEmpty()) {
+            this.secretKey = secretKey;
+        }
     }
 
     public void setRegionName(String regionName) {
-        // 可选：支持动态设置 region
+        if (regionName != null && !regionName.isEmpty()) {
+            this.regionName = regionName;
+        }
     }
 
     public void setServiceName(String serviceName) {
-        // 可选：支持动态设置 service
+        if (serviceName != null && !serviceName.isEmpty()) {
+            this.serviceName = serviceName;
+        }
     }
 }
