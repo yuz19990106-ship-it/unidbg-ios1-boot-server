@@ -6,23 +6,10 @@ import com.github.unidbg.Module;
 import com.github.unidbg.Symbol;
 import com.github.unidbg.arm.backend.DynarmicFactory;
 import com.github.unidbg.arm.backend.Unicorn2Factory;
-import com.github.unidbg.arm.context.EditableArm64RegisterContext;
 import com.github.unidbg.file.ios.DarwinFileIO;
-import com.github.unidbg.hook.ReplaceCallback;
-import com.github.unidbg.hook.hookzz.HookZz;
-import com.github.unidbg.hook.hookzz.IHookZz;
-import com.github.unidbg.arm.HookStatus;
 import com.github.unidbg.ios.DarwinEmulatorBuilder;
 import com.github.unidbg.ios.DarwinResolver;
 import com.github.unidbg.ios.MachOLoader;
-import com.github.unidbg.ios.MachOModule;
-import com.github.unidbg.ios.ipa.EmulatorConfigurator;
-import com.github.unidbg.ios.ipa.IpaLoader64;
-import com.github.unidbg.ios.ipa.LoadedIpa;
-import com.github.unidbg.ios.objc.NSData;
-import com.github.unidbg.ios.objc.ObjC;
-import com.github.unidbg.ios.struct.objc.ObjcClass;
-import com.github.unidbg.ios.struct.objc.ObjcObject;
 import com.github.unidbg.memory.MemoryBlock;
 import com.github.unidbg.pointer.UnidbgPointer;
 import com.github.unidbg.utils.Inspector;
@@ -46,28 +33,28 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.zip.Inflater;
 
+/**
+ * TTEncrypt 与 libcompression (BVX2 / LZFSE / tc) 服务。
+ *
+ * 原生 16.0.0 IPA 路径：
+ * - 非空明文通过 GraceIpaEngine 调用 +[BDTGAES256GCM encryptData:key:error:] / +[BDTGAES256GCM decryptData:key:error:]（输出头部 0xBD01）
+ * - LZFSE / BVX2 / tc 协议通过 Apple /usr/lib/libcompression.dylib 原生符号加解压
+ */
 public class TTEncryptService {
     private static final Logger log = LoggerFactory.getLogger(TTEncryptService.class);
 
     private static final AtomicInteger INSTANCE_SEQ = new AtomicInteger(0);
-    private static final String AES_GCM_CLASS = "BDTGAES256GCM";
-    private static final String AES_GCM_ENCRYPT_SEL = "encryptData:key:error:";
     private static final int COMPRESSION_LZFSE = 0x801;
     private static final int MAX_DECOMPRESSED_CAP = 16 * 1024 * 1024;
     private static final int MIN_SCRATCH_SIZE = 65536;
 
     private final UnidbgProperties props;
-    private final File ipaFile;
+    private final GraceIpaEngine graceIpaEngine;
+    private final boolean ownsEngine;
     private final File workDir;
     private final int instanceId;
-    private final ExecutorService emulatorExecutor;
+    private final ExecutorService compressionExecutor;
     private final SecureRandom secureRandom = new SecureRandom();
-
-    // 仅在 emulatorExecutor 单线程内创建、调用和销毁，避免 macOS Apple Silicon MAP_JIT 跨线程 SIGSEGV
-    private Emulator<DarwinFileIO> graceEmulator;
-    private Symbol autoreleasePoolPush;
-    private Symbol autoreleasePoolPop;
-    private boolean graceLoadAttempted = false;
 
     private Emulator<DarwinFileIO> compressionEmulator;
     private Symbol compressionDecodeSym;
@@ -77,35 +64,41 @@ public class TTEncryptService {
 
     @SneakyThrows
     public TTEncryptService(UnidbgProperties unidbgProperties) {
+        this(unidbgProperties, null, true);
+    }
+
+    @SneakyThrows
+    public TTEncryptService(UnidbgProperties unidbgProperties, GraceIpaEngine sharedEngine, boolean ownsEngine) {
         if (unidbgProperties == null) {
             throw new IllegalArgumentException("unidbgProperties must not be null");
         }
-        String ipaPath = unidbgProperties.getIpaPath();
-        if (ipaPath == null || ipaPath.trim().isEmpty()) {
-            throw new IllegalArgumentException("ipaPath must not be empty");
-        }
         this.props = unidbgProperties.copy();
-        this.ipaFile = new File(ipaPath);
-        if (!ipaFile.isFile()) {
-            throw new IllegalArgumentException("ipaPath not found: " + ipaFile.getAbsolutePath());
-        }
         this.instanceId = INSTANCE_SEQ.incrementAndGet();
-        this.workDir = new File(System.getProperty("java.io.tmpdir"), "unidbg-ios-grace-" + instanceId);
-        this.emulatorExecutor = Executors.newSingleThreadExecutor(r -> {
-            Thread t = new Thread(r, "unidbg-ttencrypt-" + instanceId);
+        if (sharedEngine != null) {
+            this.graceIpaEngine = sharedEngine;
+            this.ownsEngine = ownsEngine;
+        } else {
+            UnidbgProperties engineProps = this.props.copy();
+            engineProps.setPreload(false);
+            this.graceIpaEngine = new GraceIpaEngine(engineProps);
+            this.ownsEngine = true;
+        }
+        this.workDir = new File(System.getProperty("java.io.tmpdir"), "unidbg-ios-comp-" + instanceId);
+        this.compressionExecutor = Executors.newSingleThreadExecutor(r -> {
+            Thread t = new Thread(r, "unidbg-libcompression-" + instanceId);
             t.setDaemon(true);
             return t;
         });
-        log.info("TTEncryptService[{}] initialized (IPA: {}, lazy native load enabled)",
-            instanceId, ipaFile.getName());
+        log.info("[UNIDBG-TRACE][TTEncrypt#{}][INIT] sharedEngineId={} ownsEngine={} ipaAvailable={}",
+            instanceId, this.graceIpaEngine.getEngineId(), this.ownsEngine, this.graceIpaEngine.isIpaAvailable());
     }
 
-    private <T> T runOnEmulatorThread(Callable<T> task) {
+    private <T> T runOnCompressionThread(Callable<T> task) {
         try {
-            return emulatorExecutor.submit(task).get();
+            return compressionExecutor.submit(task).get();
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            throw new RuntimeException("Emulator task interrupted", e);
+            throw new RuntimeException("Compression emulator task interrupted", e);
         } catch (ExecutionException e) {
             Throwable cause = e.getCause();
             if (cause instanceof RuntimeException) {
@@ -115,109 +108,11 @@ public class TTEncryptService {
         }
     }
 
-    private Emulator<DarwinFileIO> ensureGraceEmulator() {
-        if (graceEmulator != null || graceLoadAttempted) {
-            return graceEmulator;
-        }
-        graceLoadAttempted = true;
-        try {
-            workDir.mkdirs();
-            IpaLoader64 loader = new IpaLoader64(ipaFile, workDir);
-            if (props.isDynarmic()) {
-                loader.addBackendFactory(new DynarmicFactory(true));
-            } else {
-                loader.addBackendFactory(new Unicorn2Factory(true));
-            }
-
-            // 仅按需加载加密相关的轻量 framework，跳过百兆级地图/音视频/业务动态库
-            LoadedIpa loaded = loader.load(new EmulatorConfigurator() {
-                @Override
-                public void configure(Emulator<DarwinFileIO> emulator, String executableBundlePath,
-                                      File rootDir, String bundleIdentifier) {
-                    MachOLoader mem = (MachOLoader) emulator.getMemory();
-                    mem.setObjcRuntime(true);
-                    // 先开启 callInitFunction 让系统库（libSystem / libobjc / Security）完成初始化
-                    mem.setCallInitFunction(true);
-                }
-
-                @Override
-                public void onExecutableLoaded(Emulator<DarwinFileIO> emulator, MachOModule executable) {
-                    // 在 MachOLoader.onExecutableLoaded 执行主程序静态构造前关闭，跳过 Grace 自身的初始化函数
-                    ((MachOLoader) emulator.getMemory()).setCallInitFunction(false);
-                    log.info("Grace loaded in TTEncryptService[{}], base=0x{}",
-                        instanceId, Long.toHexString(executable.base));
-                }
-            }, "boringssl", "isecgm", "LogTransport");
-
-            graceEmulator = loaded.getEmulator();
-            Module libobjc = graceEmulator.getMemory().findModule("libobjc.A.dylib");
-            if (libobjc != null) {
-                autoreleasePoolPush = libobjc.findSymbolByName("_objc_autoreleasePoolPush");
-                autoreleasePoolPop = libobjc.findSymbolByName("_objc_autoreleasePoolPop");
-            }
-            installRandomHooks(graceEmulator);
-            log.info("TTEncryptService[{}] Grace ObjC runtime ready (version={})",
-                instanceId, loaded.getBundleVersion());
-        } catch (Exception e) {
-            log.warn("TTEncryptService[{}] failed to initialize Grace emulator, will use Java fallback: {}",
-                instanceId, e.getMessage());
-            graceEmulator = null;
-        }
-        return graceEmulator;
-    }
-
-    private void installRandomHooks(Emulator<DarwinFileIO> emulator) {
-        try {
-            IHookZz hookZz = HookZz.getInstance(emulator);
-            // 为 SecRandomCopyBytes / RAND_bytes 提供确定性可用的安全随机源，避免未初始化系统服务导致失败
-            Symbol secRandom = emulator.getMemory().findModule("Security") != null
-                ? emulator.getMemory().findModule("Security").findSymbolByName("_SecRandomCopyBytes")
-                : null;
-            if (secRandom != null) {
-                hookZz.replace(secRandom, new ReplaceCallback() {
-                    @Override
-                    public HookStatus onCall(Emulator<?> emu, long originFunction) {
-                        EditableArm64RegisterContext ctx = emu.getContext();
-                        int count = ctx.getIntArg(1);
-                        UnidbgPointer bytesPtr = ctx.getPointerArg(2);
-                        if (bytesPtr != null && count > 0 && count <= 4096) {
-                            byte[] rnd = new byte[count];
-                            secureRandom.nextBytes(rnd);
-                            bytesPtr.write(rnd);
-                        }
-                        ctx.setXLong(0, 0L);
-                        return HookStatus.LR(emu, 0L);
-                    }
-                });
-            }
-            Module boringssl = emulator.getMemory().findModule("boringssl");
-            Symbol randBytes = boringssl != null ? boringssl.findSymbolByName("_RAND_bytes") : null;
-            if (randBytes != null) {
-                hookZz.replace(randBytes, new ReplaceCallback() {
-                    @Override
-                    public HookStatus onCall(Emulator<?> emu, long originFunction) {
-                        EditableArm64RegisterContext ctx = emu.getContext();
-                        UnidbgPointer bufPtr = ctx.getPointerArg(0);
-                        int len = ctx.getIntArg(1);
-                        if (bufPtr != null && len > 0 && len <= 4096) {
-                            byte[] rnd = new byte[len];
-                            secureRandom.nextBytes(rnd);
-                            bufPtr.write(rnd);
-                        }
-                        ctx.setXLong(0, 1L);
-                        return HookStatus.LR(emu, 1L);
-                    }
-                });
-            }
-        } catch (Exception e) {
-            log.debug("Optional RNG hook setup skipped: {}", e.getMessage());
-        }
-    }
-
     private Emulator<DarwinFileIO> ensureCompressionEmulator() {
         if (compressionEmulator != null) {
             return compressionEmulator;
         }
+        long t0 = System.currentTimeMillis();
         File compWorkDir = new File(workDir, "compression");
         compWorkDir.mkdirs();
         DarwinEmulatorBuilder builder = DarwinEmulatorBuilder.for64Bit();
@@ -253,87 +148,46 @@ public class TTEncryptService {
             throw new IllegalStateException("_compression_decode_buffer symbol not found in libcompression.dylib");
         }
         compressionEmulator = emu;
-        log.info("TTEncryptService[{}] libcompression ready @ 0x{}",
-            instanceId, Long.toHexString(compressionDecodeSym.getAddress()));
+        log.info("[UNIDBG-TRACE][LibCompression#{}][LOAD-READY] decode=0x{} encode=0x{} loadMs={}",
+            instanceId,
+            Long.toHexString(compressionDecodeSym.getAddress()),
+            compressionEncodeSym != null ? Long.toHexString(compressionEncodeSym.getAddress()) : "null",
+            System.currentTimeMillis() - t0);
         return compressionEmulator;
     }
 
     public byte[] ttEncrypt(String body) {
+        long t0 = System.currentTimeMillis();
         byte[] input = body != null ? body.getBytes(StandardCharsets.UTF_8) : new byte[0];
         if (props.isVerbose()) {
             Inspector.inspect(input, "ttEncrypt input");
         }
 
-        byte[] nativeResult = runOnEmulatorThread(() -> tryNativeObjcEncrypt(input));
-        if (nativeResult != null && nativeResult.length > 0) {
-            return nativeResult;
-        }
-
-        log.debug("使用 Java AES-256-GCM 实现生成 ttEncrypt 载荷");
-        return javaAesGcmEncrypt(input);
-    }
-
-    /**
-     * 通过 ObjC Runtime 动态查找并调用 +[BDTGAES256GCM encryptData:key:error:]，
-     * 兼容豆包 11.x / 16.x 等不同版本 IPA，不再依赖硬编码函数地址。
-     */
-    private byte[] tryNativeObjcEncrypt(byte[] input) {
-        if (input.length == 0) {
-            // BDTGAES256GCM 对空 NSData 可能直接返回 nil，空输入交由标准 AES-GCM 处理以确保往返一致
-            return null;
-        }
-        Emulator<DarwinFileIO> emulator = ensureGraceEmulator();
-        if (emulator == null) {
-            return null;
-        }
-
-        long pool = 0L;
-        try {
-            if (autoreleasePoolPush != null) {
-                pool = autoreleasePoolPush.call(emulator).longValue();
-            }
-
-            ObjC objc = ObjC.getInstance(emulator);
-            ObjcClass cls = objc.getClass(AES_GCM_CLASS);
-            if (cls == null) {
-                log.debug("{} class not found in Grace binary", AES_GCM_CLASS);
-                return null;
-            }
-
+        if (input.length > 0 && graceIpaEngine != null && graceIpaEngine.isIpaAvailable()) {
             byte[] key = new byte[32];
-            NSData inputData = objc.newData(input);
-            NSData keyData = objc.newData(key);
-
-            ObjcObject resultObj = cls.callObjc(AES_GCM_ENCRYPT_SEL, inputData, keyData, null);
-            if (resultObj == null) {
-                log.debug("+[{} {}] returned nil", AES_GCM_CLASS, AES_GCM_ENCRYPT_SEL);
-                return null;
-            }
-
-            NSData outData = resultObj.toNSData();
-            byte[] encrypted = outData != null ? outData.getBytes() : null;
-            if (encrypted != null && encrypted.length > 0) {
-                log.info("✓ 加密成功（Grace ObjC {}）！输出长度: {}", AES_GCM_CLASS, encrypted.length);
+            byte[] nativeResult = graceIpaEngine.aes256GcmEncrypt(input, key);
+            if (nativeResult != null && nativeResult.length > 0) {
+                log.info("[UNIDBG-TRACE][TTEncrypt#{}][ENCRYPT] mode=NATIVE_16_BDTGAES256GCM inLen={} outLen={} magic=0x{}{} elapsedMs={}",
+                    instanceId, input.length, nativeResult.length,
+                    String.format("%02x", nativeResult[0] & 0xFF),
+                    nativeResult.length > 1 ? String.format("%02x", nativeResult[1] & 0xFF) : "--",
+                    System.currentTimeMillis() - t0);
                 if (props.isVerbose()) {
-                    Inspector.inspect(encrypted, "Grace ObjC 加密输出");
+                    Inspector.inspect(nativeResult, "Grace 16.0.0 ObjC BDTGAES256GCM 输出");
                 }
-                return encrypted;
-            }
-        } catch (Exception e) {
-            log.debug("Grace ObjC {} 调用未完成，回退 Java 实现: {}", AES_GCM_CLASS, e.getMessage());
-        } finally {
-            if (pool != 0L && autoreleasePoolPop != null) {
-                try {
-                    autoreleasePoolPop.call(emulator, pool);
-                } catch (Exception ignored) {
-                }
+                return nativeResult;
             }
         }
-        return null;
+
+        String reason = input.length == 0 ? "empty_input" : "ipa_unavailable_or_nil";
+        byte[] fallback = javaAesGcmEncrypt(input);
+        log.info("[UNIDBG-TRACE][TTEncrypt#{}][ENCRYPT] mode=JAVA_AES_GCM reason={} inLen={} outLen={} magic=0x01bd elapsedMs={}",
+            instanceId, reason, input.length, fallback.length, System.currentTimeMillis() - t0);
+        return fallback;
     }
 
     /**
-     * 纯 Java 实现的 AES-256-GCM 加密
+     * 纯 Java 实现的 AES-256-GCM 加密（用于空输入往返兼容或缺少本地 IPA 时的降级）
      * 输出格式：[2字节头部 0x01BD] + [12字节IV] + [4字节填充] + [密文+16字节GCM TAG]
      */
     private byte[] javaAesGcmEncrypt(byte[] plaintext) {
@@ -355,7 +209,6 @@ public class TTEncryptService {
             System.arraycopy(iv, 0, result, 2, 12);
             System.arraycopy(ciphertext, 0, result, 18, ciphertext.length);
 
-            log.info("✓ 加密成功（Java AES-256-GCM）！输出长度: {}", result.length);
             if (props.isVerbose()) {
                 Inspector.inspect(result, "Java AES-GCM 输出");
             }
@@ -367,15 +220,34 @@ public class TTEncryptService {
     }
 
     /**
-     * 解密 ttEncrypt 输出的字节序列。
-     * 优先支持 [0x01BD + 12字节IV + 4字节填充 + 密文+TAG] 格式；若为原生 BDTGAES256GCM 输出则同步支持 ObjC 解密。
+     * 解密 ttEncrypt 输出的字节序列：
+     * - 原生 16.0.0 BDTGAES256GCM 格式：[0xBD01 + 16字节IV + 密文 + 16字节TAG] -> GraceIpaEngine 原生解密
+     * - Java 兼容格式：[0x01BD + 12字节IV + 4字节填充 + 密文+TAG] -> Java AES-GCM 解密
      */
     public byte[] ttDecrypt(byte[] encrypted) {
+        long t0 = System.currentTimeMillis();
         if (encrypted == null || encrypted.length < 16) {
             throw new IllegalArgumentException("encrypted data too short: " + (encrypted == null ? 0 : encrypted.length));
         }
 
-        if (encrypted.length >= 18 + 16 && encrypted[0] == 0x01 && (encrypted[1] & 0xFF) == 0xBD) {
+        int b0 = encrypted[0] & 0xFF;
+        int b1 = encrypted[1] & 0xFF;
+
+        // 1. 原生 16.0.0 BDTGAES256GCM 输出头部 0xBD01
+        if (b0 == 0xBD && b1 == 0x01 && graceIpaEngine != null && graceIpaEngine.isIpaAvailable()) {
+            byte[] nativeDecrypted = graceIpaEngine.aes256GcmDecrypt(encrypted, new byte[32]);
+            if (nativeDecrypted != null) {
+                log.info("[UNIDBG-TRACE][TTEncrypt#{}][DECRYPT] mode=NATIVE_16_BDTGAES256GCM inLen={} outLen={} magic=0xbd01 elapsedMs={}",
+                    instanceId, encrypted.length, nativeDecrypted.length, System.currentTimeMillis() - t0);
+                if (props.isVerbose()) {
+                    Inspector.inspect(nativeDecrypted, "Grace 16.0.0 BDTGAES256GCM 解密输出");
+                }
+                return nativeDecrypted;
+            }
+        }
+
+        // 2. Java 兼容格式头部 0x01BD
+        if (encrypted.length >= 18 + 16 && b0 == 0x01 && b1 == 0xBD) {
             try {
                 byte[] iv = new byte[12];
                 System.arraycopy(encrypted, 2, iv, 0, 12);
@@ -389,63 +261,31 @@ public class TTEncryptService {
                 cipher.init(Cipher.DECRYPT_MODE, new SecretKeySpec(key, "AES"), new GCMParameterSpec(128, iv));
                 byte[] plaintext = cipher.doFinal(ciphertext);
 
-                log.info("✓ 解密成功！输出长度: {}", plaintext.length);
+                log.info("[UNIDBG-TRACE][TTEncrypt#{}][DECRYPT] mode=JAVA_AES_GCM inLen={} outLen={} magic=0x01bd elapsedMs={}",
+                    instanceId, encrypted.length, plaintext.length, System.currentTimeMillis() - t0);
                 if (props.isVerbose()) {
-                    Inspector.inspect(plaintext, "ttDecrypt 输出");
+                    Inspector.inspect(plaintext, "Java AES-GCM 解密输出");
                 }
                 return plaintext;
             } catch (Exception e) {
-                // 若头部恰好相同但由原生不同布局生成，继续尝试原生解密
                 log.debug("Java AES-GCM 解密未匹配，尝试原生 BDTGAES256GCM 解密: {}", e.getMessage());
             }
         }
 
-        byte[] nativeDecrypted = runOnEmulatorThread(() -> tryNativeObjcDecrypt(encrypted));
-        if (nativeDecrypted != null) {
-            return nativeDecrypted;
+        // 3. 兜底尝试原生 BDTGAES256GCM 解密
+        if (graceIpaEngine != null && graceIpaEngine.isIpaAvailable()) {
+            byte[] nativeDecrypted = graceIpaEngine.aes256GcmDecrypt(encrypted, new byte[32]);
+            if (nativeDecrypted != null) {
+                log.info("[UNIDBG-TRACE][TTEncrypt#{}][DECRYPT] mode=NATIVE_16_BDTGAES256GCM_PROBE inLen={} outLen={} elapsedMs={}",
+                    instanceId, encrypted.length, nativeDecrypted.length, System.currentTimeMillis() - t0);
+                return nativeDecrypted;
+            }
         }
 
-        if (encrypted[0] != 0x01 || (encrypted[1] & 0xFF) != 0xBD) {
-            throw new IllegalArgumentException(String.format("invalid header: %02X%02X", encrypted[0], encrypted[1] & 0xFF));
+        if ((b0 != 0x01 || b1 != 0xBD) && (b0 != 0xBD || b1 != 0x01)) {
+            throw new IllegalArgumentException(String.format("invalid header: %02X%02X", b0, b1));
         }
         throw new RuntimeException("decrypt failed");
-    }
-
-    private byte[] tryNativeObjcDecrypt(byte[] encrypted) {
-        Emulator<DarwinFileIO> emulator = ensureGraceEmulator();
-        if (emulator == null) {
-            return null;
-        }
-        long pool = 0L;
-        try {
-            if (autoreleasePoolPush != null) {
-                pool = autoreleasePoolPush.call(emulator).longValue();
-            }
-            ObjC objc = ObjC.getInstance(emulator);
-            ObjcClass cls = objc.getClass(AES_GCM_CLASS);
-            if (cls == null) {
-                return null;
-            }
-            byte[] key = new byte[32];
-            NSData encData = objc.newData(encrypted);
-            NSData keyData = objc.newData(key);
-            ObjcObject resultObj = cls.callObjc("decryptData:key:error:", encData, keyData, null);
-            if (resultObj == null) {
-                return null;
-            }
-            NSData plainData = resultObj.toNSData();
-            return plainData != null ? plainData.getBytes() : null;
-        } catch (Exception e) {
-            log.debug("Grace ObjC decryptData failed: {}", e.getMessage());
-            return null;
-        } finally {
-            if (pool != 0L && autoreleasePoolPop != null) {
-                try {
-                    autoreleasePoolPop.call(emulator, pool);
-                } catch (Exception ignored) {
-                }
-            }
-        }
     }
 
     /**
@@ -453,6 +293,7 @@ public class TTEncryptService {
      * 格式：[2字节头部 "tc" 0x7463] + [2字节版本 0x0510] + [4字节元数据] + [bvx2/lzfse 压缩数据]
      */
     public byte[] tcDecrypt(byte[] encrypted) {
+        long t0 = System.currentTimeMillis();
         if (encrypted == null || encrypted.length <= 8) {
             throw new IllegalArgumentException("tc data too short: " + (encrypted == null ? 0 : encrypted.length));
         }
@@ -467,15 +308,20 @@ public class TTEncryptService {
             | ((encrypted[5] & 0xFFL) << 16)
             | ((encrypted[6] & 0xFFL) << 8)
             | (encrypted[7] & 0xFFL);
-        log.debug("tc protocol version: 0x{}, metadata: {}", Integer.toHexString(version), metadata);
 
         byte[] compressed = new byte[encrypted.length - 8];
         System.arraycopy(encrypted, 8, compressed, 0, compressed.length);
+        log.info("[UNIDBG-TRACE][LibCompression#{}][TC-DECRYPT] version=0x{} metadata={} payloadBytes={}",
+            instanceId, Integer.toHexString(version), metadata, compressed.length);
 
         try {
-            return decompressBVX2(compressed);
+            byte[] out = decompressBVX2(compressed);
+            log.info("[UNIDBG-TRACE][LibCompression#{}][TC-DECRYPT-DONE] mode=NATIVE_LIBCOMPRESSION inLen={} outLen={} elapsedMs={}",
+                instanceId, encrypted.length, out.length, System.currentTimeMillis() - t0);
+            return out;
         } catch (Exception e) {
-            log.warn("libcompression failed, trying Java Inflater: {}", e.getMessage());
+            log.warn("[UNIDBG-TRACE][LibCompression#{}][TC-DECRYPT-FALLBACK] libcompression failed ({}), trying Java Inflater",
+                instanceId, e.getMessage());
             return decompressWithJavaInflater(compressed);
         }
     }
@@ -484,14 +330,14 @@ public class TTEncryptService {
         if (bvx2Data == null || bvx2Data.length == 0) {
             throw new IllegalArgumentException("bvx2Data must not be empty");
         }
-        return runOnEmulatorThread(() -> decompressWithLibcompression(bvx2Data));
+        return runOnCompressionThread(() -> decompressWithLibcompression(bvx2Data));
     }
 
     public byte[] compressBVX2(byte[] rawData) {
         if (rawData == null || rawData.length == 0) {
             throw new IllegalArgumentException("rawData must not be empty");
         }
-        return runOnEmulatorThread(() -> compressWithLibcompression(rawData));
+        return runOnCompressionThread(() -> compressWithLibcompression(rawData));
     }
 
     private int queryDecodeScratchSize(Emulator<DarwinFileIO> emulator, int algorithm) {
@@ -508,10 +354,8 @@ public class TTEncryptService {
         return MIN_SCRATCH_SIZE;
     }
 
-    /**
-     * 使用 Apple libcompression.dylib 在受控单线程模拟器中解压数据
-     */
     private byte[] decompressWithLibcompression(byte[] compressed) {
+        long t0 = System.currentTimeMillis();
         Emulator<DarwinFileIO> emulator = ensureCompressionEmulator();
         long decodeFunc = compressionDecodeSym.getAddress();
 
@@ -551,16 +395,18 @@ public class TTEncryptService {
                         if (decodedLong > 0 && decodedLong < dstCapacity) {
                             int decompressedSize = (int) decodedLong;
                             byte[] decompressed = decompressedBlock.getPointer().getByteArray(0, decompressedSize);
-                            log.info("✓ libcompression 解压成功！算法: 0x{}, 原始大小: {}, 解压后: {}",
-                                Integer.toHexString(algorithm), compressed.length, decompressedSize);
+                            log.info("[UNIDBG-TRACE][LibCompression#{}][DECODE-OK] algo=0x{} scratchSize={} inBytes={} outBytes={} elapsedMs={}",
+                                instanceId, Integer.toHexString(algorithm), scratchSize,
+                                compressed.length, decompressedSize, System.currentTimeMillis() - t0);
                             if (props.isVerbose()) {
                                 Inspector.inspect(decompressed, "libcompression 解压输出");
                             }
                             return decompressed;
                         }
                         if (decodedLong == dstCapacity && dstCapacity < MAX_DECOMPRESSED_CAP) {
-                            // 输出恰好填满缓冲区，可能被截断，扩容重试
                             dstCapacity = (int) Math.min((long) MAX_DECOMPRESSED_CAP, (long) dstCapacity * 4L);
+                            log.debug("[UNIDBG-TRACE][LibCompression#{}][DECODE-RESIZE] algo=0x{} nextDstCapacity={}",
+                                instanceId, Integer.toHexString(algorithm), dstCapacity);
                             continue;
                         }
                         break;
@@ -579,7 +425,8 @@ public class TTEncryptService {
             }
             throw new RuntimeException("All decompression algorithms failed");
         } catch (Exception e) {
-            log.error("libcompression 解压失败: {}", e.getMessage());
+            log.error("[UNIDBG-TRACE][LibCompression#{}][DECODE-FAIL] inBytes={} error={}",
+                instanceId, compressed.length, e.getMessage());
             throw new RuntimeException("tc decrypt failed: " + e.getMessage(), e);
         } finally {
             if (compressedBlock != null) {
@@ -589,6 +436,7 @@ public class TTEncryptService {
     }
 
     private byte[] compressWithLibcompression(byte[] rawData) {
+        long t0 = System.currentTimeMillis();
         Emulator<DarwinFileIO> emulator = ensureCompressionEmulator();
         if (compressionEncodeSym == null) {
             throw new IllegalStateException("_compression_encode_buffer symbol not found in libcompression.dylib");
@@ -621,7 +469,10 @@ public class TTEncryptService {
             if (encodedSize <= 0 || encodedSize > dstCapacity) {
                 throw new RuntimeException("compression_encode_buffer returned " + encodedSize);
             }
-            return dstBlock.getPointer().getByteArray(0, encodedSize);
+            byte[] out = dstBlock.getPointer().getByteArray(0, encodedSize);
+            log.info("[UNIDBG-TRACE][LibCompression#{}][ENCODE-OK] algo=0x801 inBytes={} outBytes={} elapsedMs={}",
+                instanceId, rawData.length, encodedSize, System.currentTimeMillis() - t0);
+            return out;
         } finally {
             if (srcBlock != null) {
                 srcBlock.free();
@@ -635,9 +486,6 @@ public class TTEncryptService {
         }
     }
 
-    /**
-     * 使用 Java 原生 Inflater 流式解压（回退方案，防止超过 10 倍压缩比截断或句柄泄漏）
-     */
     private byte[] decompressWithJavaInflater(byte[] compressed) {
         Inflater inflater = new Inflater(true);
         try {
@@ -672,18 +520,9 @@ public class TTEncryptService {
     }
 
     public void destroy() throws IOException {
-        if (!emulatorExecutor.isShutdown()) {
+        if (!compressionExecutor.isShutdown()) {
             try {
-                emulatorExecutor.submit(() -> {
-                    if (graceEmulator != null) {
-                        try {
-                            graceEmulator.close();
-                        } catch (IOException e) {
-                            log.warn("Failed to close graceEmulator", e);
-                        } finally {
-                            graceEmulator = null;
-                        }
-                    }
+                compressionExecutor.submit(() -> {
                     if (compressionEmulator != null) {
                         try {
                             compressionEmulator.close();
@@ -695,10 +534,13 @@ public class TTEncryptService {
                     }
                 }).get();
             } catch (Exception e) {
-                log.warn("Error while closing emulators in TTEncryptService[{}]", instanceId, e);
+                log.warn("Error while closing compression emulator in TTEncryptService[{}]", instanceId, e);
             } finally {
-                emulatorExecutor.shutdown();
+                compressionExecutor.shutdown();
             }
+        }
+        if (ownsEngine && graceIpaEngine != null) {
+            graceIpaEngine.close();
         }
         FileUtils.deleteQuietly(workDir);
     }

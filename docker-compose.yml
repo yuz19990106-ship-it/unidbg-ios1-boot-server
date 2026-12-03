@@ -1,0 +1,18 @@
+services:
+  unidbg-ios16-server:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: unidbg-ios16-server:local
+    container_name: unidbg-ios16-server
+    ports:
+      - "${SERVER_PORT:-9999}:9999"
+    environment:
+      SPRING_PROFILES_ACTIVE: dev
+      UNIDBG_IPA_PATH: /app/data/ios/doubao-16.0.0.ipa
+      UNIDBG_PRELOAD: "true"
+      UNIDBG_VERBOSE: "${UNIDBG_VERBOSE:-false}"
+      JAVA_OPTS: "-Xms1g -Xmx3g -XX:+UseG1GC -Dfile.encoding=UTF-8 -Djava.security.egd=file:/dev/./urandom"
+    volumes:
+      - ${LOCAL_IPA_FILE:-./research/豆包-16.0.0.ipa}:/app/data/ios/doubao-16.0.0.ipa:ro
+    restart: unless-stopped

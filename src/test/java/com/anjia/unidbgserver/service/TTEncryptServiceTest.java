@@ -34,6 +34,11 @@ class TTEncryptServiceTest {
         assertNotNull(encrypted);
         assertTrue(encrypted.length > 18, "密文长度应大于头部+IV");
 
+        if (new File(properties.getIpaPath()).isFile()) {
+            assertEquals(0xBD, encrypted[0] & 0xFF, "存在 16.0.0 IPA 时必须走原生 BDTGAES256GCM (0xBD01 头部)");
+            assertEquals(0x01, encrypted[1] & 0xFF, "存在 16.0.0 IPA 时必须走原生 BDTGAES256GCM (0xBD01 头部)");
+        }
+
         byte[] decrypted = ttEncryptServiceWorker.ttDecrypt(encrypted).get();
         assertEquals(original, new String(decrypted, StandardCharsets.UTF_8));
     }

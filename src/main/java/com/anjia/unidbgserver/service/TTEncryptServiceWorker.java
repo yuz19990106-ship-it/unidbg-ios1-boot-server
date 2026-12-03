@@ -33,13 +33,18 @@ public class TTEncryptServiceWorker implements Worker, DisposableBean {
     }
 
     public TTEncryptServiceWorker(UnidbgProperties unidbgProperties) {
-        this(unidbgProperties, 4);
+        this(unidbgProperties, 4, null);
+    }
+
+    public TTEncryptServiceWorker(UnidbgProperties unidbgProperties, int poolSize) {
+        this(unidbgProperties, poolSize, null);
     }
 
     @Autowired
     public TTEncryptServiceWorker(
         UnidbgProperties unidbgProperties,
-        @Value("${spring.task.execution.pool.core-size:4}") int poolSize
+        @Value("${spring.task.execution.pool.core-size:4}") int poolSize,
+        GraceIpaEngine sharedEngine
     ) {
         this.unidbgProperties = unidbgProperties;
         if (this.unidbgProperties.isAsync()) {
@@ -48,16 +53,19 @@ public class TTEncryptServiceWorker implements Worker, DisposableBean {
                 () -> new TTEncryptServiceWorker(unidbgProperties.copy(), this.pool),
                 effectivePoolSize
             );
-            log.info("TTEncrypt 线程池大小: {}", effectivePoolSize);
+            log.info("[UNIDBG-TRACE][TTEncryptWorker][INIT] mode=ASYNC_POOL poolSize={}", effectivePoolSize);
         } else {
-            this.ttEncryptService = new TTEncryptService(unidbgProperties);
+            this.ttEncryptService = sharedEngine != null
+                ? new TTEncryptService(unidbgProperties, sharedEngine, false)
+                : new TTEncryptService(unidbgProperties);
+            log.info("[UNIDBG-TRACE][TTEncryptWorker][INIT] mode=SHARED_SINGLETON sharedEngine={}", sharedEngine != null);
         }
     }
 
     private TTEncryptServiceWorker(UnidbgProperties props, WorkerPool pool) {
         this.pool = pool;
         this.unidbgProperties = props;
-        log.info("TTEncrypt worker 启动: dynarmic={}, verbose={}, ipa={}",
+        log.info("[UNIDBG-TRACE][TTEncryptWorker][POOL-WORKER] dynarmic={}, verbose={}, ipa={}",
             props.isDynarmic(), props.isVerbose(), props.getIpaPath());
         this.ttEncryptService = new TTEncryptService(props);
     }

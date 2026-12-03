@@ -31,13 +31,18 @@ public class TuringServiceWorker implements Worker, DisposableBean {
     }
 
     public TuringServiceWorker(UnidbgProperties unidbgProperties) {
-        this(unidbgProperties, 4);
+        this(unidbgProperties, 4, null);
+    }
+
+    public TuringServiceWorker(UnidbgProperties unidbgProperties, int poolSize) {
+        this(unidbgProperties, poolSize, null);
     }
 
     @Autowired
     public TuringServiceWorker(
         UnidbgProperties unidbgProperties,
-        @Value("${spring.task.execution.pool.core-size:4}") int poolSize
+        @Value("${spring.task.execution.pool.core-size:4}") int poolSize,
+        GraceIpaEngine sharedEngine
     ) {
         this.unidbgProperties = unidbgProperties;
         if (this.unidbgProperties.isAsync()) {
@@ -46,16 +51,19 @@ public class TuringServiceWorker implements Worker, DisposableBean {
                 () -> new TuringServiceWorker(unidbgProperties.copy(), this.pool),
                 effectivePoolSize
             );
-            log.info("Turing 线程池大小: {}", effectivePoolSize);
+            log.info("[UNIDBG-TRACE][TuringWorker][INIT] mode=ASYNC_POOL poolSize={}", effectivePoolSize);
         } else {
-            this.turingService = new TuringService(unidbgProperties);
+            this.turingService = sharedEngine != null
+                ? new TuringService(unidbgProperties, sharedEngine, false)
+                : new TuringService(unidbgProperties);
+            log.info("[UNIDBG-TRACE][TuringWorker][INIT] mode=SHARED_SINGLETON sharedEngine={}", sharedEngine != null);
         }
     }
 
     private TuringServiceWorker(UnidbgProperties props, WorkerPool pool) {
         this.pool = pool;
         this.unidbgProperties = props;
-        log.info("Turing worker 启动: dynarmic={}, verbose={}, ipa={}",
+        log.info("[UNIDBG-TRACE][TuringWorker][POOL-WORKER] dynarmic={}, verbose={}, ipa={}",
             props.isDynarmic(), props.isVerbose(), props.getIpaPath());
         this.turingService = new TuringService(props);
     }
@@ -85,7 +93,8 @@ public class TuringServiceWorker implements Worker, DisposableBean {
             }
         }
 
-        log.info("Turing argus: {}ms", System.currentTimeMillis() - start);
+        log.debug("[UNIDBG-TRACE][TuringWorker][DONE] elapsedMs={} argusLen={}",
+            System.currentTimeMillis() - start, result != null ? result.length() : -1);
         return CompletableFuture.completedFuture(result);
     }
 

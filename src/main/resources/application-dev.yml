@@ -4,10 +4,11 @@ server:
 application:
   unidbg:
     dynarmic: false
-    verbose: true
+    verbose: ${UNIDBG_VERBOSE:false}
     async: false
+    preload: ${UNIDBG_PRELOAD:true}
     ipa-path: ${UNIDBG_IPA_PATH:./research/豆包-16.0.0.ipa}
 
 logging:
   level:
-    com.anjia.unidbgserver: DEBUG
+    com.anjia.unidbgserver: INFO

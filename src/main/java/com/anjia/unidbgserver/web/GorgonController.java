@@ -42,14 +42,16 @@ public class GorgonController {
         @RequestParam(required = false) String cookie,
         @RequestBody(required = false) String body
     ) throws Exception {
+        long t0 = System.currentTimeMillis();
         byte[] bodyBytes = body != null ? body.getBytes(StandardCharsets.UTF_8) : new byte[0];
 
         Map<String, String> headers = gorgonServiceWorker.getGorgon(url, bodyBytes, cookie).get();
 
-        log.info("Gorgon 签名: url={}, body.len={}, cookie={}",
-            url.length() > 50 ? url.substring(0, 50) + "..." : url,
+        log.info("[HTTP-TRACE][POST /api/gorgon/sign] url={} bodyBytes={} keys={} durationMs={}",
+            url.length() > 64 ? url.substring(0, 64) + "..." : url,
             bodyBytes.length,
-            cookie != null ? "yes(c0)" : "no(80)");
+            headers.keySet(),
+            System.currentTimeMillis() - t0);
 
         return headers;
     }

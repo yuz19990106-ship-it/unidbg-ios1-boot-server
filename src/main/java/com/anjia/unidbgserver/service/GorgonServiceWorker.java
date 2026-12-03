@@ -32,13 +32,18 @@ public class GorgonServiceWorker implements Worker, DisposableBean {
     }
 
     public GorgonServiceWorker(UnidbgProperties unidbgProperties) {
-        this(unidbgProperties, 4);
+        this(unidbgProperties, 4, null);
+    }
+
+    public GorgonServiceWorker(UnidbgProperties unidbgProperties, int poolSize) {
+        this(unidbgProperties, poolSize, null);
     }
 
     @Autowired
     public GorgonServiceWorker(
         UnidbgProperties unidbgProperties,
-        @Value("${spring.task.execution.pool.core-size:4}") int poolSize
+        @Value("${spring.task.execution.pool.core-size:4}") int poolSize,
+        GraceIpaEngine sharedEngine
     ) {
         this.unidbgProperties = unidbgProperties;
         if (this.unidbgProperties.isAsync()) {
@@ -47,16 +52,19 @@ public class GorgonServiceWorker implements Worker, DisposableBean {
                 () -> new GorgonServiceWorker(unidbgProperties.copy(), this.pool),
                 effectivePoolSize
             );
-            log.info("Gorgon 线程池大小: {}", effectivePoolSize);
+            log.info("[UNIDBG-TRACE][GorgonWorker][INIT] mode=ASYNC_POOL poolSize={}", effectivePoolSize);
         } else {
-            this.gorgonService = new GorgonService(unidbgProperties);
+            this.gorgonService = sharedEngine != null
+                ? new GorgonService(unidbgProperties, sharedEngine, false)
+                : new GorgonService(unidbgProperties);
+            log.info("[UNIDBG-TRACE][GorgonWorker][INIT] mode=SHARED_SINGLETON sharedEngine={}", sharedEngine != null);
         }
     }
 
     private GorgonServiceWorker(UnidbgProperties props, WorkerPool pool) {
         this.pool = pool;
         this.unidbgProperties = props;
-        log.info("Gorgon worker 启动: dynarmic={}, verbose={}, ipa={}",
+        log.info("[UNIDBG-TRACE][GorgonWorker][POOL-WORKER] dynarmic={}, verbose={}, ipa={}",
             props.isDynarmic(), props.isVerbose(), props.getIpaPath());
         this.gorgonService = new GorgonService(props);
     }
@@ -86,7 +94,8 @@ public class GorgonServiceWorker implements Worker, DisposableBean {
                     }
                     headers = loan.get().doWork(url, body, cookie);
                     long elapsed = System.currentTimeMillis() - start;
-                    log.info("Gorgon 签名完成: {}ms, flag={}", elapsed, cookie != null ? "c0" : "80");
+                    log.debug("[UNIDBG-TRACE][GorgonWorker][DONE] async=true elapsedMs={} cookieFlag={}",
+                        elapsed, cookie != null ? "c0" : "80");
                     return CompletableFuture.completedFuture(headers);
                 }
             }
@@ -96,7 +105,8 @@ public class GorgonServiceWorker implements Worker, DisposableBean {
                 headers = this.doWork(url, body, cookie);
             }
             long elapsed = System.currentTimeMillis() - start;
-            log.info("Gorgon 签名完成: {}ms, flag={}", elapsed, cookie != null ? "c0" : "80");
+            log.debug("[UNIDBG-TRACE][GorgonWorker][DONE] async=false elapsedMs={} cookieFlag={}",
+                elapsed, cookie != null ? "c0" : "80");
             return CompletableFuture.completedFuture(headers);
         }
     }

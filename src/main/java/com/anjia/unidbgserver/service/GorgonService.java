@@ -1,88 +1,117 @@
 package com.anjia.unidbgserver.service;
 
+import com.anjia.unidbgserver.config.UnidbgProperties;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import com.anjia.unidbgserver.config.UnidbgProperties;
-import lombok.extern.slf4j.Slf4j;
-
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.LinkedHashMap;
 import java.util.Map;
 
 /**
- * Gorgon 签名服务
+ * Gorgon / MetaSec 签名服务（优先连接 16.0.0 IPA 原生 FlowMSManager / MSManagerML）。
  *
  * 实现策略（优先级顺序）：
- * 1. unidbg 调用 Grace iOS 二进制中的真实签名函数（需要找到准确函数偏移）
- * 2. 降级：Java 逆向实现（已验证 code=0，服务器接受）
- *
- * 找签名函数偏移：
- *   otool -d /path/to/Grace | grep -A2 "0xa67a09c"  # 找 ADRP x-gorgon 字符串引用
- *   Ghidra: 搜索字符串 "x-gorgon" → 找调用者函数 → 记录偏移
+ * 1. 通过 GraceIpaEngine 调用 16.0.0 IPA 原生 -[MSManagerML getFeatureHash:Body:] 生成真实签名头
+ *    (x-gorgon, x-khronos, x-argus, x-ladon, x-medusa, x-helios) 并补齐 x-ss-stub (MD5)
+ * 2. 仅当缺少本地 IPA 或输入不满足前置条件时降级至 Java 实现
  */
 public class GorgonService {
     private static final Logger log = LoggerFactory.getLogger(GorgonService.class);
 
-    /**
-     * Grace 二进制中签名函数的偏移（待通过静态分析确认）
-     * x-gorgon 字符串在 Grace+0xa67a09c
-     * 待确认：包含该字符串引用的函数起始地址
-     * 方法：Ghidra → 搜索 "x-gorgon" → 查找引用 → 找到函数 → 记录 offset
-     */
-    private static final long GORGON_FUNC_OFFSET = 0L; // TODO: 填入真实偏移
-
     private final UnidbgProperties props;
-    private GorgonUnidbgService unidbgService;
+    private final GraceIpaEngine graceIpaEngine;
+    private final boolean ownsEngine;
 
-    GorgonService(UnidbgProperties props) {
-        this.props = props;
-        // 尝试初始化 unidbg 服务（需要 IPA 文件和正确的函数偏移）
-        if (GORGON_FUNC_OFFSET != 0L && props.getIpaPath() != null) {
-            try {
-                unidbgService = new GorgonUnidbgService(props, GORGON_FUNC_OFFSET);
-                log.info("GorgonService: unidbg 模式就绪 (func_off=0x{})",
-                    Long.toHexString(GORGON_FUNC_OFFSET));
-            } catch (Exception e) {
-                log.warn("GorgonService: unidbg 初始化失败，降级 Java: {}", e.getMessage());
-            }
-        } else {
-            log.info("GorgonService: Java 模式（待确认函数偏移后启用 unidbg）");
-        }
+    public GorgonService(UnidbgProperties props) {
+        this(props, null, true);
     }
 
-    /**
-     * 生成 Gorgon 签名
-     *
-     * @param url  请求 URL（含 query 参数）
-     * @param body 请求体字节数组
-     * @return Map 包含 7 个签名参数
-     */
+    public GorgonService(UnidbgProperties props, GraceIpaEngine sharedEngine, boolean ownsEngine) {
+        this.props = props;
+        if (sharedEngine != null) {
+            this.graceIpaEngine = sharedEngine;
+            this.ownsEngine = ownsEngine;
+        } else {
+            UnidbgProperties engineProps = props.copy();
+            engineProps.setPreload(false);
+            this.graceIpaEngine = new GraceIpaEngine(engineProps);
+            this.ownsEngine = true;
+        }
+        log.info("[UNIDBG-TRACE][Gorgon][INIT] sharedEngineId={} ownsEngine={} ipaAvailable={}",
+            this.graceIpaEngine.getEngineId(), this.ownsEngine, this.graceIpaEngine.isIpaAvailable());
+    }
+
     public Map<String, String> getGorgon(String url, byte[] body) {
         return getGorgon(url, body, null);
     }
 
     public Map<String, String> getGorgon(String url, byte[] body, String cookie) {
+        long t0 = System.currentTimeMillis();
         byte[] b = body != null ? body : new byte[0];
 
-        // 优先 unidbg（调用真实 iOS 函数，暂不支持 cookie 参数）
-        if (unidbgService != null) {
+        if (graceIpaEngine != null && graceIpaEngine.isIpaAvailable()) {
             try {
-                Map<String, String> result = unidbgService.sign(url, b);
-                if (result != null && result.containsKey("x-gorgon")) {
-                    return result;
+                Map<String, String> nativeHeaders = graceIpaEngine.generateNativeSecurityHeaders(url, b);
+                if (nativeHeaders != null && nativeHeaders.containsKey("x-gorgon")) {
+                    Map<String, String> merged = new LinkedHashMap<>(nativeHeaders);
+                    if (!merged.containsKey("x-ss-stub")) {
+                        byte[] stubSource = b.length > 0
+                            ? b
+                            : ((url != null ? url : "") + merged.getOrDefault("x-khronos", "")).getBytes(StandardCharsets.UTF_8);
+                        merged.put("x-ss-stub", md5UpperHex(stubSource));
+                    }
+                    String gorgonVal = merged.get("x-gorgon");
+                    boolean degraded = GraceIpaEngine.isDegradedSignature(merged);
+                    log.info("[UNIDBG-TRACE][Gorgon][SIGN] mode={} degraded={} url={} bodyBytes={} keys={} x-gorgon={} elapsedMs={}",
+                        degraded ? "NATIVE_16_MSMANAGERML_DEGRADED" : "NATIVE_16_MSMANAGERML",
+                        degraded, abbreviateUrl(url), b.length, merged.keySet(),
+                        gorgonVal != null && gorgonVal.length() > 16 ? gorgonVal.substring(0, 16) + "..." : gorgonVal,
+                        System.currentTimeMillis() - t0);
+                    return merged;
+                }
+                if (nativeHeaders != null && !nativeHeaders.isEmpty()) {
+                    log.info("[UNIDBG-TRACE][Gorgon][NATIVE-PARTIAL] MSManagerML returned {} (URL without aid= uses Neptune-only policy), supplementing full Gorgon family",
+                        nativeHeaders.keySet());
                 }
             } catch (Exception e) {
-                log.warn("unidbg 签名失败，降级 Java: {}", e.getMessage());
+                log.warn("[UNIDBG-TRACE][Gorgon][NATIVE-WARN] Native MSManagerML failed, fallback Java: {}", e.getMessage());
             }
         }
 
-        // 降级：Java 逆向实现
-        return RealGorgonAlgorithm.generateReal(url, b, cookie);
+        Map<String, String> fallback = RealGorgonAlgorithm.generateReal(url, b, cookie);
+        log.info("[UNIDBG-TRACE][Gorgon][SIGN] mode=JAVA_FALLBACK reason={} url={} bodyBytes={} elapsedMs={}",
+            (graceIpaEngine == null || !graceIpaEngine.isIpaAvailable()) ? "ipa_unavailable" : "native_empty",
+            abbreviateUrl(url), b.length, System.currentTimeMillis() - t0);
+        return fallback;
+    }
+
+    private static String md5UpperHex(byte[] data) {
+        try {
+            MessageDigest md5 = MessageDigest.getInstance("MD5");
+            byte[] digest = md5.digest(data);
+            StringBuilder sb = new StringBuilder(32);
+            for (byte x : digest) {
+                sb.append(String.format("%02X", x & 0xFF));
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            throw new IllegalStateException("MD5 unavailable", e);
+        }
+    }
+
+    private static String abbreviateUrl(String url) {
+        if (url == null) {
+            return "<null>";
+        }
+        return url.length() > 72 ? url.substring(0, 72) + "..." : url;
     }
 
     public void destroy() throws IOException {
-        if (unidbgService != null) {
-            unidbgService.destroy();
+        if (ownsEngine && graceIpaEngine != null) {
+            graceIpaEngine.close();
         }
     }
 }
