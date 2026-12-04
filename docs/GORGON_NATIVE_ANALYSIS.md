@@ -55,7 +55,7 @@ sh ./mvnw -Dmaven.test.skip=false -Dtest='GraceIpaEngineTest#testNativeMsManager
 
 - 离线 unidbg 里 `MSManagerML` 用随机 sessionId 初始化，没有 `device_id / install_id / registration`，因此 **x-argus / x-ladon 是 8 字节 stub**；`GraceIpaEngine.isDegradedSignature()` 已显式识别并告警。
 - `x-gorgon` 本身由 URL+body+khronos 计算，离线可正常产出（`8404` 前缀）。
-- 真实设备身份需要 `setDeviceID / setBDDeviceID / setInstallID` 注入真机值，才能得到与线上一致的 argus/ladon。
+- 设备身份不在 `MSManagerML` 上，而在配置对象 **`MSConfigML`**（见下节“身份来源追踪”）。仅注入 deviceID/BDDeviceID/installID 不足以让 argus/ladon 变长。
 
 ## 验证结果（本机实测，2026-12-04）
 
@@ -89,9 +89,32 @@ sh ./mvnw -Dmaven.test.skip=false -Dtest='GraceIpaEngineTest#testNativeMsManager
 - 对照：纯 JS 的 `X-Gorgon`（无原生 7 头）始终 `blocks=[10000]`、`has_search_tool=null`、refs=0。
 - 为什么之前线上“5ms 返回”是假原生：旧镜像里 `GORGON_FUNC_OFFSET=0` 走 Java；
   换成含 `GraceIpaEngine` 的新 jar 后，启动预加载 IPA（~31s），签名 ~0.1–0.7s/次。
-- 身份注入现状：`setDeviceID` / `setInstallID` / `setBDDeviceID` 的 **无参** 版本存在，`setXxx:`
-  带参版本在 `MSManagerML` 上不存在（`respondsToSelector` 为 false）；无参调用不改变 argus/ladon。
-  `GraceIpaEngine` 已支持 `UNIDBG_MS_DEVICE_ID` / `UNIDBG_MS_INSTALL_ID` 等环境变量，
-  但当前对 argus 长度无影响 —— 不阻塞引用。
+- 身份注入现状：见下节“身份来源追踪”。`GraceIpaEngine.applyDeviceIdentity` 目前对 `MSManagerML` 调 `setXxx:`，
+  而 `MSManagerML` 没有这些带参 setter，实际不生效（会打 `MS-IDENTITY-NOT-APPLIED`）；真正的 setter 在 `MSConfigML` 上。
 - 注意：签名器对域名敏感。用 `api-normal.doubao.com` / `api5-normal-gl.doubao.com` +
   16.0.0 业务参数才返回 6 头；早期用 `fqnovel` 测试 URL 或缺少 `aid/version_code` 时只返回 `x-neptune`。
+
+## 身份来源追踪（2026-12-04，unidbg 内 objc_msgSend 跟踪）
+
+方法：用 HookZz 对 `libobjc` 的 `_objc_msgSend` 做 instrument，记录 `MSManagerML` 初始化与一次 `getFeatureHash:Body:` 期间的选择器与接收者类。
+探针是临时测试，未入库。以下结论均来自该次实测，用的是编造的测试 ID，**不是**真机数据。
+
+已确认：
+- 签名流程会向 **`MSConfigML`**（不是 `MSManagerML`）发送 `deviceID` / `BDDeviceID` / `installID` / `sessionID` / `channel` / `appID`。
+- `MSConfigML` 上带参 setter 都存在：`setDeviceID:` `setBDDeviceID:` `setInstallID:` `setSessionID:` `setChannel:` `setAppID:`（`respondsToSelector` 为 true）。先前“带参 setter 不存在”的结论是对 `MSManagerML` 测的，对象测错了。
+- 初始化期间 `MSSmileSweet` 收到 `queryKeyChain:` / `newQueryKeyChain:`，并出现 `k1:` / `load:tea:`，说明还会读 Keychain 并做 TEA 解密。
+- 用 HookZz `replace` 替换 `-[MSConfigML deviceID/BDDeviceID/installID]` 返回测试值后：getter 确实被读到（8 次），
+  `x-gorgon` 前 24 位在两次带注入的运行里完全一致、且与不注入时不同（只比较了前 24 位预览），说明 gorgon 受设备 ID 影响；
+  但 **`x-argus` / `x-ladon` 仍为 8 字符**。
+
+Keychain 流程（HookZz `instrument` Security 模块的 `SecItemCopyMatching` / `SecItemAdd`，只记录调用者）：
+- 初始化期间 `SecItemCopyMatching` 调用 2 次，调用者均为 `Grace+0x134db8f8`（`MSSmileSweet` 的 `queryKeyChain:` 流程内）；
+  随后 `SecItemAdd` 调用 1 次，调用者 `Grace+0x134dcd54`。顺序是“先查、查不到、再写入”，符合首次运行路径。
+- 没有读到查询字典内容，也没有记录返回状态码；“查不到”是从调用顺序推断，不是直接观测。
+- 探针踩坑：对 `Grace` / `libswiftNetwork` 里的 `SecItemCopyMatching` 符号插桩或 `wrap` 会让模拟器挂死；
+  只 hook `Security` 模块里的真实实现才能正常跑完。在 hook 回调里调用 `callObjc` 会重入模拟器并抛 `ConcurrentModificationException`。
+
+未确认（推测）：
+- argus/ladon 变长还缺别的输入，候选：`MSSmileSweet` 从 Keychain 读取的注册数据、`initWithAppID:License:Mode:` 的 license、`sessionID`。
+- `x-medusa` 长度在多次运行间为 596 / 616 / 636，波动，不能归因于注入。
+- 若 argus/ladon 依赖服务端下发的注册凭据，离线无法生成，需要真实设备注册响应。这是推测，未验证。
