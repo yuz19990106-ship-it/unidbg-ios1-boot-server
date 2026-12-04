@@ -91,7 +91,8 @@ public class GorgonService {
                         degraded, abbreviateUrl(url), b.length, merged.keySet(),
                         gorgonVal != null && gorgonVal.length() > 16 ? gorgonVal.substring(0, 16) + "..." : gorgonVal,
                         System.currentTimeMillis() - t0);
-                    return merged;
+                    return new SignedHeaders(merged,
+                        degraded ? SignedHeaders.Mode.NATIVE_DEGRADED : SignedHeaders.Mode.NATIVE);
                 }
                 if (nativeHeaders != null && !nativeHeaders.isEmpty()) {
                     log.info("[UNIDBG-TRACE][Gorgon][NATIVE-PARTIAL] MSManagerML returned {} (URL without aid= uses Neptune-only policy), supplementing full Gorgon family",
@@ -102,7 +103,8 @@ public class GorgonService {
             }
         }
 
-        Map<String, String> fallback = RealGorgonAlgorithm.generateReal(url, b, cookie);
+        Map<String, String> fallback = new SignedHeaders(
+            RealGorgonAlgorithm.generateReal(url, b, cookie), SignedHeaders.Mode.JAVA_FALLBACK);
         log.info("[UNIDBG-TRACE][Gorgon][SIGN] mode=JAVA_FALLBACK reason={} url={} bodyBytes={} elapsedMs={}",
             (graceIpaEngine == null || !graceIpaEngine.isIpaAvailable()) ? "ipa_unavailable" : "native_empty",
             abbreviateUrl(url), b.length, System.currentTimeMillis() - t0);

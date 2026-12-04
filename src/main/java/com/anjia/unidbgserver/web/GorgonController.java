@@ -4,9 +4,11 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import com.anjia.unidbgserver.service.GorgonServiceWorker;
+import com.anjia.unidbgserver.service.SignedHeaders;
 import lombok.SneakyThrows;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
 import javax.annotation.Resource;
@@ -37,13 +39,14 @@ public class GorgonController {
      * }
      */
     @PostMapping(value = "sign")
-    public Map<String, String> sign(
+    public ResponseEntity<Map<String, String>> sign(
         @RequestParam String url,
         @RequestParam(required = false) String cookie,
-        @RequestBody(required = false) String body
+        @RequestBody(required = false) byte[] body
     ) throws Exception {
         long t0 = System.currentTimeMillis();
-        byte[] bodyBytes = body != null ? body.getBytes(StandardCharsets.UTF_8) : new byte[0];
+        // 直接按原始字节签名，避免二进制请求体（tc / ttEncrypt）被 UTF-8 解码替换为 U+FFFD
+        byte[] bodyBytes = body != null ? body : new byte[0];
 
         Map<String, String> headers = gorgonServiceWorker.getGorgon(url, bodyBytes, cookie).get();
 
@@ -53,19 +56,28 @@ public class GorgonController {
             headers.keySet(),
             System.currentTimeMillis() - t0);
 
-        return headers;
+        return withSignMode(headers);
     }
 
     /**
      * GET /api/gorgon/sign?url=xxx&body=xxx  （快速测试用）
      */
     @GetMapping(value = "sign")
-    public Map<String, String> signGet(
+    public ResponseEntity<Map<String, String>> signGet(
         @RequestParam String url,
         @RequestParam(required = false, defaultValue = "") String body,
         @RequestParam(required = false) String cookie
     ) throws Exception {
         byte[] bodyBytes = body.getBytes(StandardCharsets.UTF_8);
-        return gorgonServiceWorker.getGorgon(url, bodyBytes, cookie).get();
+        return withSignMode(gorgonServiceWorker.getGorgon(url, bodyBytes, cookie).get());
+    }
+
+    /** JSON 体保持不变；签名模式通过 X-Sign-Mode 响应头暴露（NATIVE / NATIVE_DEGRADED / JAVA_FALLBACK）。 */
+    private static ResponseEntity<Map<String, String>> withSignMode(Map<String, String> headers) {
+        ResponseEntity.BodyBuilder builder = ResponseEntity.ok();
+        if (headers instanceof SignedHeaders) {
+            builder.header(SignedHeaders.HEADER_NAME, ((SignedHeaders) headers).getMode().name());
+        }
+        return builder.body(headers);
     }
 }
