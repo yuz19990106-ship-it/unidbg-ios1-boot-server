@@ -3,7 +3,10 @@ package com.anjia.unidbgserver.web;
 import com.anjia.unidbgserver.service.TTTopSignatureService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import com.anjia.unidbgserver.config.ApiKeyFilter;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
 import java.text.SimpleDateFormat;
@@ -20,6 +23,9 @@ public class TTSignatureController {
 
     @Autowired
     private TTTopSignatureService signatureService;
+
+    @Autowired
+    private ApiKeyFilter apiKeyFilter;
 
     /**
      * 生成 AWS V4 签名
@@ -137,8 +143,17 @@ public class TTSignatureController {
      * }
      */
     @PostMapping("/config")
-    public Map<String, Object> configureKeys(@RequestBody Map<String, String> request) {
+    public ResponseEntity<Map<String, Object>> configureKeys(@RequestBody Map<String, String> request) {
         Map<String, Object> result = new HashMap<>();
+
+        // 该接口会改写进程级全局签名密钥；未启用 API Key 鉴权时任何人都能调用，所以拒绝。
+        if (!apiKeyFilter.isEnabled()) {
+            result.put("success", false);
+            result.put("error", "forbidden");
+            result.put("message", "密钥配置需要先启用 API Key 鉴权（设置 UNIDBG_API_KEY）");
+            log.warn("拒绝 /api/signature/config：未启用 API Key 鉴权");
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).body(result);
+        }
 
         try {
             String accessKey = request.get("accessKey");
@@ -163,14 +178,13 @@ public class TTSignatureController {
             result.put("message", "密钥配置成功");
 
             log.info("签名密钥配置已更新");
-
+            return ResponseEntity.ok(result);
         } catch (Exception e) {
             result.put("success", false);
             result.put("error", e.getMessage());
             log.error("密钥配置失败", e);
+            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(result);
         }
-
-        return result;
     }
 
     /**
