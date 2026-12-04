@@ -11,6 +11,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -72,6 +73,26 @@ class GraceIpaEngineTest {
         );
         System.out.println("Native MSManagerML headers: " + headers);
         assertNotNull(headers, "MSManagerML 应返回原生签名头");
+    }
+
+    /**
+     * 校验 x-gorgon 来自原生执行且形状正确：52 位十六进制、以 8404 版本前缀开头。
+     * 同时锁定 16.0.0 的真实签名函数偏移常量。
+     */
+    @Test
+    void testNativeGorgonSignatureShape() {
+        byte[] plain = "{\"message\":\"hello\"}".getBytes(StandardCharsets.UTF_8);
+        Map<String, String> headers = engine.generateNativeSecurityHeaders(
+            "https://api5-normal-lf.fqnovel.com/reading/user/info/v/?aid=482431&version_code=16.0.0",
+            plain
+        );
+        assertNotNull(headers, "MSManagerML 应返回原生签名头");
+        String gorgon = headers.get("x-gorgon");
+        assertNotNull(gorgon, "应包含 x-gorgon");
+        assertTrue(gorgon.startsWith("8404"), "原生 x-gorgon 应以版本前缀 8404 开头，实际=" + gorgon);
+        assertEquals(52, gorgon.length(), "原生 x-gorgon 应为 52 位十六进制，实际长度=" + gorgon.length());
+        assertEquals(0x133d1540L, GorgonService.GORGON_FUNC_OFFSET,
+            "-[MSManagerML getFeatureHash:Body:] 的 IMP 偏移应为 Grace+0x133d1540");
     }
 
     @Test
