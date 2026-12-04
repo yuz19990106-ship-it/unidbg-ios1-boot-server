@@ -21,6 +21,18 @@ import java.util.Map;
 public class GorgonService {
     private static final Logger log = LoggerFactory.getLogger(GorgonService.class);
 
+    /**
+     * 16.0.0 IPA（16000047）里真实签名函数的偏移：{@code -[MSManagerML getFeatureHash:Body:]} 的 IMP。
+     *
+     * 取值方式：真机（iPhone13,2 / iOS 16.1.1 / 豆包 16.0.0）运行期
+     * {@code ObjC.classes.MSManagerML['- getFeatureHash:Body:'].implementation - Module.base}，
+     * 与 research/豆包-16.0.0.ipa 的 Grace 二进制（575252432B，cryptid=0）一一对应。
+     *
+     * 说明：该函数由 GraceIpaEngine 通过 unidbg 的 ObjC 运行时调用（x-gorgon/x-khronos/x-argus/
+     * x-ladon/x-medusa/x-helios 均由它产出），此处保留偏移用于版本漂移自检与排障定位。
+     */
+    public static final long GORGON_FUNC_OFFSET = 0x133d1540L;
+
     private final UnidbgProperties props;
     private final GraceIpaEngine graceIpaEngine;
     private final boolean ownsEngine;
@@ -40,8 +52,9 @@ public class GorgonService {
             this.graceIpaEngine = new GraceIpaEngine(engineProps);
             this.ownsEngine = true;
         }
-        log.info("[UNIDBG-TRACE][Gorgon][INIT] sharedEngineId={} ownsEngine={} ipaAvailable={}",
-            this.graceIpaEngine.getEngineId(), this.ownsEngine, this.graceIpaEngine.isIpaAvailable());
+        log.info("[UNIDBG-TRACE][Gorgon][INIT] sharedEngineId={} ownsEngine={} ipaAvailable={} nativeSigner=-[MSManagerML getFeatureHash:Body:]@Grace+0x{}",
+            this.graceIpaEngine.getEngineId(), this.ownsEngine, this.graceIpaEngine.isIpaAvailable(),
+            Long.toHexString(GORGON_FUNC_OFFSET));
     }
 
     public Map<String, String> getGorgon(String url, byte[] body) {
@@ -64,6 +77,14 @@ public class GorgonService {
                         merged.put("x-ss-stub", md5UpperHex(stubSource));
                     }
                     String gorgonVal = merged.get("x-gorgon");
+                    // 自检：16.0.0 原生 x-gorgon 必为 52 位十六进制、且以版本前缀 8404 开头。
+                    // 若不是，说明 IPA/版本漂移或调到了错误的函数（GORGON_FUNC_OFFSET 需重定位）。
+                    if (gorgonVal == null || !gorgonVal.startsWith("8404") || gorgonVal.length() != 52) {
+                        log.warn("[UNIDBG-TRACE][Gorgon][OFFSET-CHECK] unexpected x-gorgon (len={}, val={}); expected 52 hex starting '8404' from -[MSManagerML getFeatureHash:Body:]@Grace+0x{} — check IPA/version drift",
+                            gorgonVal == null ? -1 : gorgonVal.length(),
+                            gorgonVal == null ? "<null>" : (gorgonVal.length() > 16 ? gorgonVal.substring(0, 16) + "..." : gorgonVal),
+                            Long.toHexString(GORGON_FUNC_OFFSET));
+                    }
                     boolean degraded = GraceIpaEngine.isDegradedSignature(merged);
                     log.info("[UNIDBG-TRACE][Gorgon][SIGN] mode={} degraded={} url={} bodyBytes={} keys={} x-gorgon={} elapsedMs={}",
                         degraded ? "NATIVE_16_MSMANAGERML_DEGRADED" : "NATIVE_16_MSMANAGERML",

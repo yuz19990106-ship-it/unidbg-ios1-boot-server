@@ -27,8 +27,14 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * unidbg 版 Gorgon 签名服务
+ * 旧版“直接按偏移调用 Grace 内签名函数”的 unidbg 实现，已被 {@link GraceIpaEngine} 取代。
+ *
+ * <p>16.0.0 的真实签名入口是 ObjC 方法 {@code -[MSManagerML getFeatureHash:Body:]}，
+ * 偏移常量见 {@link GorgonService#GORGON_FUNC_OFFSET}（{@code 0x133d1540}）。
+ *
+ * @deprecated 使用 {@link GraceIpaEngine#generateNativeSecurityHeaders(String, byte[])}。
  */
+@Deprecated
 public class GorgonUnidbgService {
     private static final Logger log = LoggerFactory.getLogger(GorgonUnidbgService.class);
 

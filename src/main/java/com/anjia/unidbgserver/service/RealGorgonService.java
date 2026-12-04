@@ -27,10 +27,21 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
 
+/**
+ * 旧版“直接按偏移调用 Grace 内签名函数”的实现，已被 {@link GraceIpaEngine} 取代。
+ *
+ * <p>16.0.0 的真实签名入口是 ObjC 方法 {@code -[MSManagerML getFeatureHash:Body:]}，
+ * 其偏移常量见 {@link GorgonService#GORGON_FUNC_OFFSET}（{@code 0x133d1540}）。
+ * 早期 frida 扫到的 {@code 0x641994} 只是 MD5 高频调用点，并非签名函数，故本类不可用。
+ *
+ * @deprecated 使用 {@link GraceIpaEngine#generateNativeSecurityHeaders(String, byte[])}。
+ */
+@Deprecated
 public class RealGorgonService {
     private static final Logger log = LoggerFactory.getLogger(RealGorgonService.class);
 
     private static final AtomicInteger INSTANCE_SEQ = new AtomicInteger(0);
+    /** 已废弃：11.x 时代 frida 候选（MD5 调用点），不是 16.0.0 签名函数。真实偏移见 GorgonService.GORGON_FUNC_OFFSET。 */
     private static final long SIGN_FUNC_CANDIDATE_1 = 0x641994L;
 
     private final UnidbgProperties props;

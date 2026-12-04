@@ -968,6 +968,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                 );
                 if (mgr != null) {
                     msManagerInstance = objc.retain(mgr);
+                    applyDeviceIdentity(objc, msManagerInstance);
                     log.info("[UNIDBG-TRACE][Engine#{}][MS-INIT] FlowMSManager initialized MSManagerML ptr={}",
                         engineId, msManagerInstance.getPointer());
                     return msManagerInstance;
@@ -979,6 +980,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                 ObjcObject mgr = msMgrCls.callObjc("get:", appId);
                 if (mgr != null) {
                     msManagerInstance = objc.retain(mgr);
+                    applyDeviceIdentity(objc, msManagerInstance);
                     log.info("[UNIDBG-TRACE][Engine#{}][MS-INIT] +[MSManagerML get:] succeeded ptr={}",
                         engineId, msManagerInstance.getPointer());
                     return msManagerInstance;
@@ -989,6 +991,59 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                 engineId, e.getMessage(), e);
         }
         return null;
+    }
+
+    /**
+     * 把真机设备身份注入离线 MSManagerML。缺少 device_id / install_id / session 时，
+     * getFeatureHash:Body: 只返回 8 字节 stub（x-argus/x-ladon），服务端不会把它当官方客户端。
+     * 身份来源：环境变量优先，其次 -D 系统属性，键名与真机容器一致。
+     */
+    private void applyDeviceIdentity(ObjC objc, ObjcObject mgr) {
+        String[][] mapping = {
+            { "UNIDBG_MS_DEVICE_ID", "setDeviceID:" },
+            { "UNIDBG_MS_DEVICE_ID", "setDeviceID" },
+            { "UNIDBG_MS_BD_DEVICE_ID", "setBDDeviceID:" },
+            { "UNIDBG_MS_BD_DEVICE_ID", "setBDDeviceID" },
+            { "UNIDBG_MS_INSTALL_ID", "setInstallID:" },
+            { "UNIDBG_MS_INSTALL_ID", "setInstallID" },
+            { "UNIDBG_MS_SESSION_ID", "setSessionID:" },
+            { "UNIDBG_MS_CHANNEL", "setChannel:" },
+        };
+        ObjcClass cls = mgr.getObjClass();
+        for (String[] pair : mapping) {
+            String value = envOrProperty(pair[0]);
+            if (value == null || value.trim().isEmpty()) {
+                continue;
+            }
+            String selector = pair[1];
+            try {
+                boolean exists = selector.endsWith(":")
+                    ? objc.respondsToSelector(cls, selector)
+                    : objc.respondsToSelector(cls, selector);
+                if (!exists) {
+                    log.info("[UNIDBG-TRACE][Engine#{}][MS-IDENTITY-SKIP] {} not implemented", engineId, selector);
+                    continue;
+                }
+                if (selector.endsWith(":")) {
+                    mgr.callObjc(selector, objc.newString(value.trim()));
+                } else {
+                    mgr.callObjc(selector);
+                }
+                log.info("[UNIDBG-TRACE][Engine#{}][MS-IDENTITY] {} <- len={}",
+                    engineId, selector, value.trim().length());
+            } catch (Throwable e) {
+                log.warn("[UNIDBG-TRACE][Engine#{}][MS-IDENTITY-WARN] {} failed: {}",
+                    engineId, selector, e.getMessage());
+            }
+        }
+    }
+
+    private static String envOrProperty(String key) {
+        String v = System.getenv(key);
+        if (v != null && !v.trim().isEmpty()) {
+            return v;
+        }
+        return System.getProperty(key);
     }
 
     private Map<String, String> nsDictionaryToMap(ObjC objc, ObjcObject dict) {
