@@ -45,7 +45,8 @@ public class TTSignatureController {
      * }
      */
     @PostMapping("/generate")
-    public Map<String, Object> generateSignature(@RequestBody Map<String, Object> request) {
+    public ResponseEntity<Map<String, Object>> generateSignature(@RequestBody Map<String, Object> request) {
+        boolean failed = false;
         Map<String, Object> result = new HashMap<>();
 
         try {
@@ -80,12 +81,15 @@ public class TTSignatureController {
             log.info("签名生成成功，耗时 {} ms", duration);
 
         } catch (Exception e) {
+            failed = true;
             result.put("success", false);
             result.put("error", e.getMessage());
             log.error("签名生成失败", e);
         }
 
-        return result;
+        return failed || Boolean.FALSE.equals(result.get("success"))
+            ? ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(result)
+            : ResponseEntity.ok(result);
     }
 
     /**
@@ -93,7 +97,8 @@ public class TTSignatureController {
      * POST /api/signature/authorization
      */
     @PostMapping("/authorization")
-    public Map<String, Object> generateAuthorization(@RequestBody Map<String, Object> request) {
+    public ResponseEntity<Map<String, Object>> generateAuthorization(@RequestBody Map<String, Object> request) {
+        boolean failed = false;
         Map<String, Object> result = new HashMap<>();
 
         try {
@@ -124,12 +129,15 @@ public class TTSignatureController {
             log.info("授权头生成成功，耗时 {} ms", duration);
 
         } catch (Exception e) {
+            failed = true;
             result.put("success", false);
             result.put("error", e.getMessage());
             log.error("授权头生成失败", e);
         }
 
-        return result;
+        return failed || Boolean.FALSE.equals(result.get("success"))
+            ? ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(result)
+            : ResponseEntity.ok(result);
     }
 
     /**

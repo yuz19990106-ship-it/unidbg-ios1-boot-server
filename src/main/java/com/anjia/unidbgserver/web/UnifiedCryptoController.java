@@ -4,6 +4,8 @@ import com.anjia.unidbgserver.service.UnifiedCryptoService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.HashMap;
@@ -23,7 +25,8 @@ public class UnifiedCryptoController {
     private UnifiedCryptoService unifiedCryptoService;
 
     @PostMapping("/request")
-    public Map<String, Object> generateCompleteRequest(@RequestBody Map<String, Object> request) {
+    public ResponseEntity<Map<String, Object>> generateCompleteRequest(@RequestBody Map<String, Object> request) {
+        boolean failed = false;
         Map<String, Object> result = new LinkedHashMap<>();
 
         try {
@@ -35,7 +38,7 @@ public class UnifiedCryptoController {
             if (url == null || url.isEmpty()) {
                 result.put("success", false);
                 result.put("error", "URL 不能为空");
-                return result;
+                return ResponseEntity.badRequest().body(result);
             }
 
             log.info("[HTTP-TRACE][POST /api/unified/request] url={} bodyLen={}",
@@ -53,16 +56,20 @@ public class UnifiedCryptoController {
 
             log.info("[HTTP-TRACE][POST /api/unified/request] status=OK durationMs={}", duration);
         } catch (Exception e) {
+            failed = true;
             result.put("success", false);
             result.put("error", e.getMessage());
             log.error("[HTTP-TRACE][POST /api/unified/request] status=ERROR err={}", e.getMessage(), e);
         }
 
-        return result;
+        return failed || Boolean.FALSE.equals(result.get("success"))
+            ? ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(result)
+            : ResponseEntity.ok(result);
     }
 
     @PostMapping("/gorgon")
-    public Map<String, Object> generateGorgonOnly(@RequestBody Map<String, String> request) {
+    public ResponseEntity<Map<String, Object>> generateGorgonOnly(@RequestBody Map<String, String> request) {
+        boolean failed = false;
         Map<String, Object> result = new LinkedHashMap<>();
 
         try {
@@ -82,16 +89,20 @@ public class UnifiedCryptoController {
             log.info("[HTTP-TRACE][POST /api/unified/gorgon] status=OK keys={} durationMs={}",
                 gorgonHeaders.keySet(), duration);
         } catch (Exception e) {
+            failed = true;
             result.put("success", false);
             result.put("error", e.getMessage());
             log.error("[HTTP-TRACE][POST /api/unified/gorgon] status=ERROR err={}", e.getMessage(), e);
         }
 
-        return result;
+        return failed || Boolean.FALSE.equals(result.get("success"))
+            ? ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(result)
+            : ResponseEntity.ok(result);
     }
 
     @PostMapping("/location")
-    public Map<String, Object> encryptLocation(@RequestBody Map<String, Object> locationData) {
+    public ResponseEntity<Map<String, Object>> encryptLocation(@RequestBody Map<String, Object> locationData) {
+        boolean failed = false;
         Map<String, Object> result = new LinkedHashMap<>();
 
         try {
@@ -109,12 +120,15 @@ public class UnifiedCryptoController {
             log.info("[HTTP-TRACE][POST /api/unified/location] status=OK outLen={} durationMs={}",
                 encrypted != null ? encrypted.length() : 0, duration);
         } catch (Exception e) {
+            failed = true;
             result.put("success", false);
             result.put("error", e.getMessage());
             log.error("[HTTP-TRACE][POST /api/unified/location] status=ERROR err={}", e.getMessage(), e);
         }
 
-        return result;
+        return failed || Boolean.FALSE.equals(result.get("success"))
+            ? ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(result)
+            : ResponseEntity.ok(result);
     }
 
     @GetMapping("/health")

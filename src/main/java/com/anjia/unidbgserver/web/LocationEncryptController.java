@@ -4,6 +4,8 @@ import com.anjia.unidbgserver.service.LocationEncryptService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.HashMap;
@@ -45,7 +47,8 @@ public class LocationEncryptController {
      * }
      */
     @PostMapping("/encrypt")
-    public Map<String, Object> encryptLocationData(@RequestBody String jsonData) {
+    public ResponseEntity<Map<String, Object>> encryptLocationData(@RequestBody String jsonData) {
+        boolean failed = false;
         Map<String, Object> result = new HashMap<>();
 
         try {
@@ -66,12 +69,15 @@ public class LocationEncryptController {
                 log.error("加密失败");
             }
         } catch (Exception e) {
+            failed = true;
             result.put("success", false);
             result.put("error", e.getMessage());
             log.error("加密异常", e);
         }
 
-        return result;
+        return failed || Boolean.FALSE.equals(result.get("success"))
+            ? ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(result)
+            : ResponseEntity.ok(result);
     }
 
     /**
@@ -79,7 +85,8 @@ public class LocationEncryptController {
      * POST /api/location/base64
      */
     @PostMapping("/base64")
-    public Map<String, Object> base64Encode(@RequestBody String jsonData) {
+    public ResponseEntity<Map<String, Object>> base64Encode(@RequestBody String jsonData) {
+        boolean failed = false;
         Map<String, Object> result = new HashMap<>();
 
         try {
@@ -100,12 +107,15 @@ public class LocationEncryptController {
                 log.error("编码失败");
             }
         } catch (Exception e) {
+            failed = true;
             result.put("success", false);
             result.put("error", e.getMessage());
             log.error("编码异常", e);
         }
 
-        return result;
+        return failed || Boolean.FALSE.equals(result.get("success"))
+            ? ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(result)
+            : ResponseEntity.ok(result);
     }
 
     /**
