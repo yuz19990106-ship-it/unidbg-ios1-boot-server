@@ -49,7 +49,7 @@ public class GorgonServiceWorker implements Worker, DisposableBean {
         if (this.unidbgProperties.isAsync()) {
             int effectivePoolSize = Math.max(poolSize, 1);
             this.pool = WorkerPoolFactory.create(
-                () -> new GorgonServiceWorker(unidbgProperties.copy(), this.pool),
+                () -> new GorgonServiceWorker(unidbgProperties.copy(), this.pool, sharedEngine),
                 effectivePoolSize
             );
             log.info("[UNIDBG-TRACE][GorgonWorker][INIT] mode=ASYNC_POOL poolSize={}", effectivePoolSize);
@@ -61,12 +61,16 @@ public class GorgonServiceWorker implements Worker, DisposableBean {
         }
     }
 
-    private GorgonServiceWorker(UnidbgProperties props, WorkerPool pool) {
+    private GorgonServiceWorker(UnidbgProperties props, WorkerPool pool, GraceIpaEngine sharedEngine) {
         this.pool = pool;
         this.unidbgProperties = props;
         log.info("[UNIDBG-TRACE][GorgonWorker][POOL-WORKER] dynarmic={}, verbose={}, ipa={}",
             props.isDynarmic(), props.isVerbose(), props.getIpaPath());
-        this.gorgonService = new GorgonService(props);
+        // 池内 worker 共用 Spring 注入的单线程 GraceIpaEngine（引擎本身串行执行，
+        // 每个 worker 各加载一份 ~575MB IPA 并不能提升并发，只会成倍占用内存）。
+        this.gorgonService = sharedEngine != null
+            ? new GorgonService(props, sharedEngine, false)
+            : new GorgonService(props);
     }
 
     @Async

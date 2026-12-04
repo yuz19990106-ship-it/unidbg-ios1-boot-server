@@ -48,7 +48,7 @@ public class TuringServiceWorker implements Worker, DisposableBean {
         if (this.unidbgProperties.isAsync()) {
             int effectivePoolSize = Math.max(poolSize, 1);
             this.pool = WorkerPoolFactory.create(
-                () -> new TuringServiceWorker(unidbgProperties.copy(), this.pool),
+                () -> new TuringServiceWorker(unidbgProperties.copy(), this.pool, sharedEngine),
                 effectivePoolSize
             );
             log.info("[UNIDBG-TRACE][TuringWorker][INIT] mode=ASYNC_POOL poolSize={}", effectivePoolSize);
@@ -60,12 +60,16 @@ public class TuringServiceWorker implements Worker, DisposableBean {
         }
     }
 
-    private TuringServiceWorker(UnidbgProperties props, WorkerPool pool) {
+    private TuringServiceWorker(UnidbgProperties props, WorkerPool pool, GraceIpaEngine sharedEngine) {
         this.pool = pool;
         this.unidbgProperties = props;
         log.info("[UNIDBG-TRACE][TuringWorker][POOL-WORKER] dynarmic={}, verbose={}, ipa={}",
             props.isDynarmic(), props.isVerbose(), props.getIpaPath());
-        this.turingService = new TuringService(props);
+        // 池内 worker 共用 Spring 注入的单线程 GraceIpaEngine（引擎本身串行执行，
+        // 每个 worker 各加载一份 ~575MB IPA 并不能提升并发，只会成倍占用内存）。
+        this.turingService = sharedEngine != null
+            ? new TuringService(props, sharedEngine, false)
+            : new TuringService(props);
     }
 
     @Async
