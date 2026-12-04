@@ -102,8 +102,11 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
     private Symbol autoreleasePoolPush;
     private Symbol autoreleasePoolPop;
     private volatile ObjcObject msManagerInstance;
-    private volatile boolean loadAttempted = false;
-    private volatile boolean msInitAttempted = false;
+    // 失败后允许有限次重试（瞬时 OOM / 初始化异常不应让引擎永久不可用）；仅在模拟器线程内读写。
+    private static final int MAX_LOAD_ATTEMPTS = 2;
+    private static final int MAX_MS_INIT_ATTEMPTS = 3;
+    private int loadAttempts = 0;
+    private int msInitAttempts = 0;
     private volatile long lastLoadTimeMs = -1L;
     private volatile String loadedBundleId;
     private volatile String loadedBundleVersion;
@@ -266,11 +269,12 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
     }
 
     public Emulator<DarwinFileIO> ensureEmulatorLoaded() {
-        if (emulator != null || loadAttempted) {
+        if (emulator != null || loadAttempts >= MAX_LOAD_ATTEMPTS) {
             return emulator;
         }
-        loadAttempted = true;
+        loadAttempts++;
         if (!isIpaAvailable()) {
+            loadAttempts = MAX_LOAD_ATTEMPTS; // IPA 不存在时重试没有意义
             log.warn("[UNIDBG-TRACE][Engine#{}][LOAD-SKIP] IPA file unavailable: {}",
                 engineId, ipaFile != null ? ipaFile.getAbsolutePath() : "<null>");
             return null;
@@ -348,9 +352,19 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                 engineId, loadedBundleId, loadedBundleVersion, loadedModuleCount, costMs);
         } catch (Throwable e) {
             long costMs = System.currentTimeMillis() - t0;
-            log.error("[UNIDBG-TRACE][Engine#{}][LOAD-FAIL] loadTimeMs={} error={}",
-                engineId, costMs, e.getMessage(), e);
+            log.error("[UNIDBG-TRACE][Engine#{}][LOAD-FAIL] attempt={}/{} loadTimeMs={} error={}",
+                engineId, loadAttempts, MAX_LOAD_ATTEMPTS, costMs, e.getMessage(), e);
+            // 加载中途失败：关闭已创建的半成品模拟器，避免重试时泄漏内存
+            Emulator<DarwinFileIO> partial = emulator;
             emulator = null;
+            graceModule = null;
+            loadedIpa = null;
+            if (partial != null) {
+                try {
+                    partial.close();
+                } catch (Throwable ignored) {
+                }
+            }
         }
         return emulator;
     }
@@ -949,10 +963,10 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
     }
 
     private ObjcObject ensureMsManagerInitialized(Emulator<DarwinFileIO> emu, ObjC objc) {
-        if (msManagerInstance != null || msInitAttempted) {
+        if (msManagerInstance != null || msInitAttempts >= MAX_MS_INIT_ATTEMPTS) {
             return msManagerInstance;
         }
-        msInitAttempted = true;
+        msInitAttempts++;
         try {
             ObjcClass flowMsCls = objc.lookUpClass("FlowMSManager");
             ObjcClass msMgrCls = objc.lookUpClass("MSManagerML");
@@ -995,17 +1009,19 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
 
     /**
      * 把真机设备身份注入离线 MSManagerML。缺少 device_id / install_id / session 时，
-     * getFeatureHash:Body: 只返回 8 字节 stub（x-argus/x-ladon），服务端不会把它当官方客户端。
-     * 身份来源：环境变量优先，其次 -D 系统属性，键名与真机容器一致。
+     * getFeatureHash:Body: 只返回 8 字节 stub（x-argus/x-ladon）。
+     * 身份来源：环境变量优先，其次 -D 系统属性。
+     *
+     * 只调用带参 setter（{@code setXxx:}）。16.0.0 的 MSManagerML 只有无参的
+     * {@code setDeviceID} / {@code setInstallID} / {@code setBDDeviceID}，它们自己从 App 内部取值，
+     * 不接收参数，调用它们无法注入配置的值，所以这里不再调用并误报“已注入”。
+     * 配置了值但目标没有带参 setter 时，以 WARN 明确告知“未注入”。
      */
     private void applyDeviceIdentity(ObjC objc, ObjcObject mgr) {
         String[][] mapping = {
             { "UNIDBG_MS_DEVICE_ID", "setDeviceID:" },
-            { "UNIDBG_MS_DEVICE_ID", "setDeviceID" },
             { "UNIDBG_MS_BD_DEVICE_ID", "setBDDeviceID:" },
-            { "UNIDBG_MS_BD_DEVICE_ID", "setBDDeviceID" },
             { "UNIDBG_MS_INSTALL_ID", "setInstallID:" },
-            { "UNIDBG_MS_INSTALL_ID", "setInstallID" },
             { "UNIDBG_MS_SESSION_ID", "setSessionID:" },
             { "UNIDBG_MS_CHANNEL", "setChannel:" },
         };
@@ -1017,18 +1033,12 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             }
             String selector = pair[1];
             try {
-                boolean exists = selector.endsWith(":")
-                    ? objc.respondsToSelector(cls, selector)
-                    : objc.respondsToSelector(cls, selector);
-                if (!exists) {
-                    log.info("[UNIDBG-TRACE][Engine#{}][MS-IDENTITY-SKIP] {} not implemented", engineId, selector);
+                if (!objc.respondsToSelector(cls, selector)) {
+                    log.warn("[UNIDBG-TRACE][Engine#{}][MS-IDENTITY-NOT-APPLIED] {} configured via {} but MSManagerML does not implement {}; value NOT injected",
+                        engineId, pair[0], pair[0], selector);
                     continue;
                 }
-                if (selector.endsWith(":")) {
-                    mgr.callObjc(selector, objc.newString(value.trim()));
-                } else {
-                    mgr.callObjc(selector);
-                }
+                mgr.callObjc(selector, objc.newString(value.trim()));
                 log.info("[UNIDBG-TRACE][Engine#{}][MS-IDENTITY] {} <- len={}",
                     engineId, selector, value.trim().length());
             } catch (Throwable e) {
