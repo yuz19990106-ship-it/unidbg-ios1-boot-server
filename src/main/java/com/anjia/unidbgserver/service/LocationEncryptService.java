@@ -1,5 +1,8 @@
 package com.anjia.unidbgserver.service;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 import java.nio.charset.StandardCharsets;
@@ -7,56 +10,63 @@ import java.util.Base64;
 
 @Service
 public class LocationEncryptService {
+    private static final Logger log = LoggerFactory.getLogger(LocationEncryptService.class);
 
     private static final byte XOR_KEY = (byte) 0x9d;
 
+    @Autowired(required = false)
+    private GraceIpaEngine graceIpaEngine;
+
     /**
-     * 加密位置数据
-     * 算法：单字节 XOR (key=0x9d) + Base64 编码
-     *
-     * @param jsonData JSON 格式的位置信息
-     * @return 加密后的 Base64 字符串
+     * 加密位置数据（保留输入 JSON 原始字节顺序：单字节 XOR 0x9d + Base64）
      */
     public String encryptLocationData(String jsonData) {
-        // 1. 将 JSON 字符串转为字节数组
+        long t0 = System.currentTimeMillis();
         byte[] plaintext = jsonData.getBytes(StandardCharsets.UTF_8);
 
-        // 2. 单字节 XOR 加密
         byte[] encrypted = new byte[plaintext.length];
         for (int i = 0; i < plaintext.length; i++) {
             encrypted[i] = (byte) (plaintext[i] ^ XOR_KEY);
         }
 
-        // 3. Base64 编码
-        return Base64.getEncoder().encodeToString(encrypted);
+        String out = Base64.getEncoder().encodeToString(encrypted);
+        log.debug("[UNIDBG-TRACE][Location][XOR-ENCRYPT] inChars={} outChars={} elapsedMs={}",
+            jsonData.length(), out.length(), System.currentTimeMillis() - t0);
+        return out;
     }
 
     /**
-     * 解密位置数据（用于测试验证）
-     *
-     * @param encryptedBase64 加密后的 Base64 字符串
-     * @return 解密后的 JSON 字符串
+     * 解密位置数据（Base64 + XOR 0x9d，同样可解密 16.0.0 BDLEncryptUtil 原生输出）
      */
     public String decryptLocationData(String encryptedBase64) {
-        // 1. Base64 解码
         byte[] encrypted = Base64.getDecoder().decode(encryptedBase64);
-
-        // 2. 单字节 XOR 解密
         byte[] plaintext = new byte[encrypted.length];
         for (int i = 0; i < encrypted.length; i++) {
             plaintext[i] = (byte) (encrypted[i] ^ XOR_KEY);
         }
-
-        // 3. 转为字符串
         return new String(plaintext, StandardCharsets.UTF_8);
     }
 
     /**
-     * 将字典数据转换为 Base64 编码（对应 BDLEncryptUtil.base64StringWithDictionary）
-     * @param jsonData JSON 格式的数据
-     * @return Base64 编码的字符串
+     * 将字典 JSON 转换为 Base64 编码：优先调用 16.0.0 IPA 原生 +[BDLEncryptUtil base64StringWithDictionary:]。
      */
     public String base64StringWithDictionary(String jsonData) {
-        return encryptLocationData(jsonData);
+        long t0 = System.currentTimeMillis();
+        if (graceIpaEngine != null && graceIpaEngine.isIpaAvailable()) {
+            try {
+                String nativeOut = graceIpaEngine.bdlEncryptLocationJson(jsonData);
+                if (nativeOut != null && !nativeOut.isEmpty()) {
+                    log.info("[UNIDBG-TRACE][Location][BDL-NATIVE] mode=NATIVE_16_BDLENCRYPTUTIL inChars={} outChars={} elapsedMs={}",
+                        jsonData != null ? jsonData.length() : 0, nativeOut.length(), System.currentTimeMillis() - t0);
+                    return nativeOut;
+                }
+            } catch (Exception e) {
+                log.warn("[UNIDBG-TRACE][Location][BDL-WARN] Native BDLEncryptUtil failed, fallback XOR: {}", e.getMessage());
+            }
+        }
+        String fallback = encryptLocationData(jsonData);
+        log.info("[UNIDBG-TRACE][Location][BDL-FALLBACK] mode=JAVA_XOR_0x9D inChars={} outChars={} elapsedMs={}",
+            jsonData != null ? jsonData.length() : 0, fallback.length(), System.currentTimeMillis() - t0);
+        return fallback;
     }
 }

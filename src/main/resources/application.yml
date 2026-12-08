@@ -3,9 +3,15 @@ server:
 
 application:
   unidbg:
-    dynarmic: false
-    verbose: false
+    dynarmic: ${UNIDBG_DYNARMIC:false}
+    verbose: ${UNIDBG_VERBOSE:false}
     async: false
+    preload: ${UNIDBG_PRELOAD:true}
+    ipa-path: ${UNIDBG_IPA_PATH:./research/豆包-16.0.0.ipa}
+    max-requests: ${UNIDBG_MAX_REQUESTS:0}
+  security:
+    # 可选 API Key：配置后 /api/** 需携带 X-API-Key 请求头（/health、/ready 放行）；留空则不鉴权
+    api-key: ${UNIDBG_API_KEY:}
 
 spring:
   application:

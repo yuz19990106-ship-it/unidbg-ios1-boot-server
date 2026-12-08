@@ -4,14 +4,16 @@ import com.anjia.unidbgserver.service.UnifiedCryptoService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.Map;
 
 /**
- * 统一加密 API 控制器
- * 提供一站式加密服务接口
+ * 统一加密 API 控制器（暴露一站式请求生成与 unidbg 16.0.0 运行时诊断状态）
  */
 @RestController
 @RequestMapping("/api/unified")
@@ -22,53 +24,25 @@ public class UnifiedCryptoController {
     @Autowired
     private UnifiedCryptoService unifiedCryptoService;
 
-    /**
-     * 生成完整的豆包请求
-     * POST /api/unified/request
-     *
-     * 请求体:
-     * {
-     *   "url": "https://api.doubao.com/v1/chat/send?conversation_id=123",
-     *   "body": "{\"message\":\"你好\"}",
-     *   "locationData": {
-     *     "status": {"restricted_mode": 2, "permission": 30},
-     *     "timestamp": 1786215133
-     *   }
-     * }
-     *
-     * 响应:
-     * {
-     *   "success": true,
-     *   "request": {
-     *     "url": "...",
-     *     "body": "...",
-     *     "locinfo": "...",
-     *     "headers": {
-     *       "x-gorgon": "...",
-     *       "Authorization": "...",
-     *       ...
-     *     }
-     *   },
-     *   "curlCommand": "curl -X POST ...",
-     *   "duration_ms": 15
-     * }
-     */
     @PostMapping("/request")
-    public Map<String, Object> generateCompleteRequest(@RequestBody Map<String, Object> request) {
-        Map<String, Object> result = new HashMap<>();
+    public ResponseEntity<Map<String, Object>> generateCompleteRequest(@RequestBody Map<String, Object> request) {
+        boolean failed = false;
+        Map<String, Object> result = new LinkedHashMap<>();
 
         try {
             String url = (String) request.get("url");
             String body = (String) request.get("body");
+            @SuppressWarnings("unchecked")
             Map<String, Object> locationData = (Map<String, Object>) request.get("locationData");
 
             if (url == null || url.isEmpty()) {
                 result.put("success", false);
                 result.put("error", "URL 不能为空");
-                return result;
+                return ResponseEntity.badRequest().body(result);
             }
 
-            log.info("生成完整请求 - URL: {}", url);
+            log.info("[HTTP-TRACE][POST /api/unified/request] url={} bodyLen={}",
+                url, body != null ? body.length() : 0);
 
             long startTime = System.currentTimeMillis();
             UnifiedCryptoService.DoubaoRequest doubaoRequest =
@@ -80,36 +54,29 @@ public class UnifiedCryptoController {
             result.put("curlCommand", doubaoRequest.toCurlCommand());
             result.put("duration_ms", duration);
 
-            log.info("请求生成成功，耗时 {} ms", duration);
-
+            log.info("[HTTP-TRACE][POST /api/unified/request] status=OK durationMs={}", duration);
         } catch (Exception e) {
+            failed = true;
             result.put("success", false);
             result.put("error", e.getMessage());
-            log.error("请求生成失败", e);
+            log.error("[HTTP-TRACE][POST /api/unified/request] status=ERROR err={}", e.getMessage(), e);
         }
 
-        return result;
+        return failed || Boolean.FALSE.equals(result.get("success"))
+            ? ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(result)
+            : ResponseEntity.ok(result);
     }
 
-    /**
-     * 快速生成 Gorgon 签名
-     * POST /api/unified/gorgon
-     *
-     * 请求体:
-     * {
-     *   "url": "https://api.doubao.com/endpoint",
-     *   "body": "{\"key\":\"value\"}"
-     * }
-     */
     @PostMapping("/gorgon")
-    public Map<String, Object> generateGorgonOnly(@RequestBody Map<String, String> request) {
-        Map<String, Object> result = new HashMap<>();
+    public ResponseEntity<Map<String, Object>> generateGorgonOnly(@RequestBody Map<String, String> request) {
+        boolean failed = false;
+        Map<String, Object> result = new LinkedHashMap<>();
 
         try {
             String url = request.get("url");
             String body = request.getOrDefault("body", "");
 
-            log.info("生成 Gorgon 签名 - URL: {}", url);
+            log.info("[HTTP-TRACE][POST /api/unified/gorgon] url={} bodyLen={}", url, body.length());
 
             long startTime = System.currentTimeMillis();
             Map<String, String> gorgonHeaders = unifiedCryptoService.generateGorgonOnly(url, body);
@@ -119,33 +86,28 @@ public class UnifiedCryptoController {
             result.put("headers", gorgonHeaders);
             result.put("duration_ms", duration);
 
-            log.info("Gorgon 签名生成成功，耗时 {} ms", duration);
-
+            log.info("[HTTP-TRACE][POST /api/unified/gorgon] status=OK keys={} durationMs={}",
+                gorgonHeaders.keySet(), duration);
         } catch (Exception e) {
+            failed = true;
             result.put("success", false);
             result.put("error", e.getMessage());
-            log.error("Gorgon 签名生成失败", e);
+            log.error("[HTTP-TRACE][POST /api/unified/gorgon] status=ERROR err={}", e.getMessage(), e);
         }
 
-        return result;
+        return failed || Boolean.FALSE.equals(result.get("success"))
+            ? ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(result)
+            : ResponseEntity.ok(result);
     }
 
-    /**
-     * 快速加密位置信息
-     * POST /api/unified/location
-     *
-     * 请求体:
-     * {
-     *   "status": {"restricted_mode": 2, "permission": 30},
-     *   "timestamp": 1786215133
-     * }
-     */
     @PostMapping("/location")
-    public Map<String, Object> encryptLocation(@RequestBody Map<String, Object> locationData) {
-        Map<String, Object> result = new HashMap<>();
+    public ResponseEntity<Map<String, Object>> encryptLocation(@RequestBody Map<String, Object> locationData) {
+        boolean failed = false;
+        Map<String, Object> result = new LinkedHashMap<>();
 
         try {
-            log.info("加密位置信息");
+            log.info("[HTTP-TRACE][POST /api/unified/location] keys={}",
+                locationData != null ? locationData.keySet() : "null");
 
             long startTime = System.currentTimeMillis();
             String encrypted = unifiedCryptoService.encryptLocation(locationData);
@@ -155,73 +117,76 @@ public class UnifiedCryptoController {
             result.put("locinfo", encrypted);
             result.put("duration_ms", duration);
 
-            log.info("位置信息加密成功，耗时 {} ms", duration);
-
+            log.info("[HTTP-TRACE][POST /api/unified/location] status=OK outLen={} durationMs={}",
+                encrypted != null ? encrypted.length() : 0, duration);
         } catch (Exception e) {
+            failed = true;
             result.put("success", false);
             result.put("error", e.getMessage());
-            log.error("位置信息加密失败", e);
+            log.error("[HTTP-TRACE][POST /api/unified/location] status=ERROR err={}", e.getMessage(), e);
         }
 
-        return result;
+        return failed || Boolean.FALSE.equals(result.get("success"))
+            ? ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(result)
+            : ResponseEntity.ok(result);
     }
 
-    /**
-     * 健康检查
-     * GET /api/unified/health
-     */
     @GetMapping("/health")
     public Map<String, Object> health() {
-        Map<String, Object> result = new HashMap<>();
+        Map<String, Object> result = new LinkedHashMap<>();
         result.put("service", "UnifiedCryptoService");
         result.put("status", "running");
         result.put("features", new String[]{
-            "locinfo 加密",
-            "Gorgon 签名族 (7个字段)",
-            "AWS V4 签名",
-            "完整请求生成"
+            "16.0.0 IPA 原生 BDTGAES256GCM 加解密",
+            "16.0.0 IPA 原生 MSManagerML 签名族 (x-gorgon/x-argus/x-ladon/x-medusa/x-helios/x-khronos)",
+            "16.0.0 IPA 原生 BDLEncryptUtil 位置编码",
+            "Apple libcompression LZFSE/BVX2/tc 解压",
+            "TTTopSignature AWS V4 签名"
         });
+        result.put("unidbgEngine", unifiedCryptoService.getEngineDiagnostics());
         result.put("timestamp", System.currentTimeMillis());
         return result;
     }
 
-    /**
-     * 服务统计
-     * GET /api/unified/stats
-     */
+    @GetMapping("/ready")
+    public ResponseEntity<Map<String, Object>> ready() {
+        boolean ready = unifiedCryptoService.isEngineReady();
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("status", ready ? "ready" : "not_ready");
+        result.put("unidbgEngine", unifiedCryptoService.getEngineDiagnostics());
+        result.put("timestamp", System.currentTimeMillis());
+        return ready
+            ? ResponseEntity.ok(result)
+            : ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(result);
+    }
+
     @GetMapping("/stats")
     public Map<String, Object> stats() {
-        Map<String, Object> result = new HashMap<>();
+        Map<String, Object> result = new LinkedHashMap<>();
 
-        Map<String, String> algorithms = new HashMap<>();
-        algorithms.put("locinfo", "XOR 0x9d + Base64");
-        algorithms.put("x-gorgon", "MD5 + CRC16 + 版本号");
-        algorithms.put("x-khronos", "Unix 时间戳");
-        algorithms.put("x-ladon", "SHA-1 Base64");
-        algorithms.put("x-argus", "AES-128-CBC (162字节)");
-        algorithms.put("x-medusa", "固定模板加密 (621字节)");
-        algorithms.put("x-ss-stub", "MD5 大写");
-        algorithms.put("x-helios", "SHA-256 混合 (36字节)");
-        algorithms.put("TTTopSignature", "AWS Signature V4");
+        Map<String, String> algorithms = new LinkedHashMap<>();
+        algorithms.put("ttEncrypt", "Grace 16.0.0 +[BDTGAES256GCM encryptData:key:error:] (0xbd01)");
+        algorithms.put("locinfo", "Grace 16.0.0 +[BDLEncryptUtil base64StringWithDictionary:] (XOR 0x9d + Base64)");
+        algorithms.put("x-gorgon", "Grace 16.0.0 -[MSManagerML getFeatureHash:Body:]");
+        algorithms.put("x-khronos", "Grace 16.0.0 -[MSManagerML getFeatureHash:Body:]");
+        algorithms.put("x-ladon", "Grace 16.0.0 -[MSManagerML getFeatureHash:Body:]");
+        algorithms.put("x-argus", "Grace 16.0.0 -[MSManagerML getFeatureHash:Body:]");
+        algorithms.put("x-medusa", "Grace 16.0.0 -[MSManagerML getFeatureHash:Body:]");
+        algorithms.put("x-helios", "Grace 16.0.0 -[MSManagerML getFeatureHash:Body:]");
+        algorithms.put("x-ss-stub", "MD5 Uppercase Hex");
+        algorithms.put("TTTopSignature", "AWS Signature V4 / Grace 16.0.0 TTTopSignature");
 
         result.put("algorithms", algorithms);
-        result.put("totalFields", 9);
-        result.put("verified", 8);
-        result.put("pending", 1);
-
+        result.put("unidbgEngine", unifiedCryptoService.getEngineDiagnostics());
+        result.put("totalFields", algorithms.size());
         return result;
     }
 
-    /**
-     * 使用示例
-     * GET /api/unified/example
-     */
     @GetMapping("/example")
     public Map<String, Object> example() {
         Map<String, Object> result = new HashMap<>();
 
         try {
-            // 示例请求
             Map<String, Object> exampleRequest = new HashMap<>();
             exampleRequest.put("url", "https://api.doubao.com/v1/chat/send?conversation_id=123");
             exampleRequest.put("body", "{\"message\":\"你好，豆包！\"}");
@@ -239,19 +204,17 @@ public class UnifiedCryptoController {
 
             result.put("endpoint", "POST /api/unified/request");
             result.put("example_request", exampleRequest);
-            result.put("description", "生成完整的豆包请求，包含所有加密字段和签名");
+            result.put("description", "生成完整的豆包请求，包含所有 16.0.0 原生加密字段和签名");
 
-            // cURL 示例
             String exampleJson = new com.fasterxml.jackson.databind.ObjectMapper()
                 .writerWithDefaultPrettyPrinter()
                 .writeValueAsString(exampleRequest);
 
-            String curlExample = "curl -X POST http://localhost:8090/api/unified/request \\\n" +
+            String curlExample = "curl -X POST http://localhost:9999/api/unified/request \\\n" +
                 "  -H \"Content-Type: application/json\" \\\n" +
                 "  -d '" + exampleJson.replace("\n", "\n      ") + "'";
 
             result.put("curl_example", curlExample);
-
         } catch (Exception e) {
             result.put("error", e.getMessage());
         }

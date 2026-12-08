@@ -1,6 +1,8 @@
 package com.anjia.unidbgserver.service;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
@@ -15,11 +17,11 @@ import java.util.Map;
 import java.util.TimeZone;
 
 /**
- * 统一加密服务
- * 整合所有豆包加密字段生成功能
+ * 统一加密服务（整合 16.0.0 IPA 原生 BDLEncryptUtil、MSManagerML 签名族与 TTTopSignature AWS V4 签名）。
  */
 @Service
 public class UnifiedCryptoService {
+    private static final Logger log = LoggerFactory.getLogger(UnifiedCryptoService.class);
 
     private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
 
@@ -32,28 +34,42 @@ public class UnifiedCryptoService {
     @Autowired
     private GorgonServiceWorker gorgonServiceWorker;
 
+    @Autowired(required = false)
+    private GraceIpaEngine graceIpaEngine;
+
     public DoubaoRequest generateCompleteRequest(String url, String body, Map<String, Object> locationData)
             throws Exception {
-
+        long t0 = System.currentTimeMillis();
         String safeBody = body != null ? body : "";
+
+        log.info("[UNIDBG-TRACE][Unified][START] url={} bodyLen={} hasLocation={}",
+            url, safeBody.length(), locationData != null && !locationData.isEmpty());
 
         DoubaoRequest request = new DoubaoRequest();
         request.setUrl(url);
         request.setBody(safeBody);
 
-        // 1. 加密 locinfo（如果提供了位置数据）
+        // 1. 加密 locinfo（优先调用 16.0.0 IPA 原生 BDLEncryptUtil）
         if (locationData != null && !locationData.isEmpty()) {
+            long locStart = System.currentTimeMillis();
             String locationJson = OBJECT_MAPPER.writeValueAsString(locationData);
-            String encryptedLocinfo = locationEncryptService.encryptLocationData(locationJson);
+            String encryptedLocinfo = locationEncryptService.base64StringWithDictionary(locationJson);
             request.setLocinfo(encryptedLocinfo);
+            log.info("[UNIDBG-TRACE][Unified][STEP-1-LOCINFO] locChars={} elapsedMs={}",
+                encryptedLocinfo != null ? encryptedLocinfo.length() : 0,
+                System.currentTimeMillis() - locStart);
         }
 
-        // 2. 生成 Gorgon 签名族
+        // 2. 生成 Gorgon / MetaSec 签名族（16.0.0 IPA 原生 MSManagerML）
+        long gorgonStart = System.currentTimeMillis();
         byte[] bodyBytes = safeBody.getBytes(StandardCharsets.UTF_8);
         Map<String, String> gorgonHeaders = gorgonServiceWorker.getGorgon(url, bodyBytes).get();
         request.setGorgonHeaders(gorgonHeaders);
+        log.info("[UNIDBG-TRACE][Unified][STEP-2-GORGON] headerCount={} keys={} elapsedMs={}",
+            gorgonHeaders.size(), gorgonHeaders.keySet(), System.currentTimeMillis() - gorgonStart);
 
         // 3. 生成 AWS V4 签名
+        long sigStart = System.currentTimeMillis();
         String dateTime = getCurrentDateTime();
         String host = extractHost(url);
         String contentType = "application/json; charset=utf-8";
@@ -72,6 +88,8 @@ public class UnifiedCryptoService {
             dateTime
         );
         request.setAuthorization(authHeader);
+        log.info("[UNIDBG-TRACE][Unified][STEP-3-AWSV4] host={} dateTime={} elapsedMs={}",
+            host, dateTime, System.currentTimeMillis() - sigStart);
 
         // 4. 组装完整的请求头（必须包含参与 SignedHeaders 的 host / content-type / x-date）
         Map<String, String> completeHeaders = new LinkedHashMap<>();
@@ -83,6 +101,8 @@ public class UnifiedCryptoService {
         completeHeaders.put("User-Agent", "Doubao/16.0.0");
 
         request.setHeaders(completeHeaders);
+        log.info("[UNIDBG-TRACE][Unified][DONE] totalHeaders={} totalElapsedMs={}",
+            completeHeaders.size(), System.currentTimeMillis() - t0);
         return request;
     }
 
@@ -95,7 +115,24 @@ public class UnifiedCryptoService {
         String locationJson = OBJECT_MAPPER.writeValueAsString(
             locationData != null ? locationData : new HashMap<String, Object>()
         );
-        return locationEncryptService.encryptLocationData(locationJson);
+        return locationEncryptService.base64StringWithDictionary(locationJson);
+    }
+
+    public boolean isEngineReady() {
+        return graceIpaEngine != null && graceIpaEngine.isReady();
+    }
+
+    public Map<String, Object> getEngineDiagnostics() {
+        if (graceIpaEngine == null) {
+            Map<String, Object> empty = new LinkedHashMap<>();
+            empty.put("ipaAvailable", false);
+            empty.put("emulatorLoaded", false);
+            empty.put("ready", false);
+            empty.put("needsRestart", false);
+            empty.put("maxRequests", 0L);
+            return empty;
+        }
+        return graceIpaEngine.getRuntimeDiagnostics();
     }
 
     private String getCurrentDateTime() {
@@ -125,9 +162,6 @@ public class UnifiedCryptoService {
         }
     }
 
-    /**
-     * 解析原始查询参数并解码一次，保留空值与包含 '='（如 Base64）的参数值，避免后续二次 URL 编码。
-     */
     static Map<String, String> extractQueryParams(String url) {
         Map<String, String> params = new LinkedHashMap<>();
         try {

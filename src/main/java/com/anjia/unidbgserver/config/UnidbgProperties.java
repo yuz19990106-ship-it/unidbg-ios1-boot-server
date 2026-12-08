@@ -25,16 +25,28 @@ public class UnidbgProperties {
     boolean async = false;
 
     /**
+     * 启动时是否预热加载 IPA 与原生签名引擎
+     */
+    boolean preload = true;
+
+    /**
      * IPA 文件的绝对路径
      */
     String ipaPath;
+
+    /**
+     * 引擎最大请求数上限（0 表示不限制）；达到上限后引擎报告 needsRestart=true，便于容器优雅轮换
+     */
+    private long maxRequests = 0;
 
     public UnidbgProperties copy() {
         UnidbgProperties copy = new UnidbgProperties();
         copy.setDynarmic(this.dynarmic);
         copy.setVerbose(this.verbose);
         copy.setAsync(this.async);
+        copy.setPreload(this.preload);
         copy.setIpaPath(this.ipaPath);
+        copy.setMaxRequests(this.maxRequests);
         return copy;
     }
 
@@ -63,11 +75,27 @@ public class UnidbgProperties {
         this.async = async;
     }
 
+    public boolean isPreload() {
+        return preload;
+    }
+
+    public void setPreload(boolean preload) {
+        this.preload = preload;
+    }
+
     public String getIpaPath() {
         return ipaPath;
     }
 
     public void setIpaPath(String ipaPath) {
         this.ipaPath = ipaPath;
+    }
+
+    public long getMaxRequests() {
+        return maxRequests;
+    }
+
+    public void setMaxRequests(long maxRequests) {
+        this.maxRequests = maxRequests;
     }
 }

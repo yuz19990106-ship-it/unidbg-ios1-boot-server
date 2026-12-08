@@ -33,33 +33,45 @@ public class TTEncryptServiceWorker implements Worker, DisposableBean {
     }
 
     public TTEncryptServiceWorker(UnidbgProperties unidbgProperties) {
-        this(unidbgProperties, 4);
+        this(unidbgProperties, 4, null);
+    }
+
+    public TTEncryptServiceWorker(UnidbgProperties unidbgProperties, int poolSize) {
+        this(unidbgProperties, poolSize, null);
     }
 
     @Autowired
     public TTEncryptServiceWorker(
         UnidbgProperties unidbgProperties,
-        @Value("${spring.task.execution.pool.core-size:4}") int poolSize
+        @Value("${spring.task.execution.pool.core-size:4}") int poolSize,
+        GraceIpaEngine sharedEngine
     ) {
         this.unidbgProperties = unidbgProperties;
         if (this.unidbgProperties.isAsync()) {
             int effectivePoolSize = Math.max(poolSize, 1);
             this.pool = WorkerPoolFactory.create(
-                () -> new TTEncryptServiceWorker(unidbgProperties.copy(), this.pool),
+                () -> new TTEncryptServiceWorker(unidbgProperties.copy(), this.pool, sharedEngine),
                 effectivePoolSize
             );
-            log.info("TTEncrypt 线程池大小: {}", effectivePoolSize);
+            log.info("[UNIDBG-TRACE][TTEncryptWorker][INIT] mode=ASYNC_POOL poolSize={}", effectivePoolSize);
         } else {
-            this.ttEncryptService = new TTEncryptService(unidbgProperties);
+            this.ttEncryptService = sharedEngine != null
+                ? new TTEncryptService(unidbgProperties, sharedEngine, false)
+                : new TTEncryptService(unidbgProperties);
+            log.info("[UNIDBG-TRACE][TTEncryptWorker][INIT] mode=SHARED_SINGLETON sharedEngine={}", sharedEngine != null);
         }
     }
 
-    private TTEncryptServiceWorker(UnidbgProperties props, WorkerPool pool) {
+    private TTEncryptServiceWorker(UnidbgProperties props, WorkerPool pool, GraceIpaEngine sharedEngine) {
         this.pool = pool;
         this.unidbgProperties = props;
-        log.info("TTEncrypt worker 启动: dynarmic={}, verbose={}, ipa={}",
+        log.info("[UNIDBG-TRACE][TTEncryptWorker][POOL-WORKER] dynarmic={}, verbose={}, ipa={}",
             props.isDynarmic(), props.isVerbose(), props.getIpaPath());
-        this.ttEncryptService = new TTEncryptService(props);
+        // 池内 worker 共用 Spring 注入的单线程 GraceIpaEngine（引擎本身串行执行，
+        // 每个 worker 各加载一份 ~575MB IPA 并不能提升并发，只会成倍占用内存）。
+        this.ttEncryptService = sharedEngine != null
+            ? new TTEncryptService(props, sharedEngine, false)
+            : new TTEncryptService(props);
     }
 
     private <T> T executeWithWorker(Function<TTEncryptService, T> action) throws InterruptedException {

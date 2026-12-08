@@ -32,9 +32,12 @@ public class TTEncryptController {
      */
     @PostMapping(value = "encrypt", consumes = MediaType.TEXT_PLAIN_VALUE)
     public String encrypt(@RequestBody(required = false) String body) throws Exception {
+        long t0 = System.currentTimeMillis();
         byte[] result = ttEncryptServiceWorker.ttEncrypt(null, body).get();
         String encoded = Base64.getEncoder().encodeToString(result);
-        log.info("encrypt body.len={}, result.len={}", body != null ? body.length() : 0, result.length);
+        String magic = result.length >= 2 ? String.format("0x%02x%02x", result[0] & 0xFF, result[1] & 0xFF) : "none";
+        log.info("[HTTP-TRACE][POST /api/tt-encrypt/encrypt] bodyLen={} outBytes={} magic={} durationMs={}",
+            body != null ? body.length() : 0, result.length, magic, System.currentTimeMillis() - t0);
         return encoded;
     }
 
@@ -54,9 +57,12 @@ public class TTEncryptController {
      */
     @PostMapping(value = "decrypt", consumes = MediaType.TEXT_PLAIN_VALUE)
     public String decrypt(@RequestBody String body) throws Exception {
+        long t0 = System.currentTimeMillis();
         byte[] encrypted = Base64.getDecoder().decode(body.trim());
         byte[] plaintext = ttEncryptServiceWorker.ttDecrypt(encrypted).get();
-        log.info("decrypt encrypted.len={}, plaintext.len={}", encrypted.length, plaintext.length);
+        String magic = encrypted.length >= 2 ? String.format("0x%02x%02x", encrypted[0] & 0xFF, encrypted[1] & 0xFF) : "none";
+        log.info("[HTTP-TRACE][POST /api/tt-encrypt/decrypt] encBytes={} plainBytes={} magic={} durationMs={}",
+            encrypted.length, plaintext.length, magic, System.currentTimeMillis() - t0);
         return new String(plaintext, StandardCharsets.UTF_8);
     }
 
@@ -70,9 +76,11 @@ public class TTEncryptController {
      */
     @PostMapping(value = "tc-decrypt", consumes = MediaType.TEXT_PLAIN_VALUE)
     public String tcDecrypt(@RequestBody String body) throws Exception {
+        long t0 = System.currentTimeMillis();
         byte[] encrypted = Base64.getDecoder().decode(body.trim());
         byte[] plaintext = ttEncryptServiceWorker.tcDecrypt(encrypted).get();
-        log.info("tc-decrypt encrypted.len={}, plaintext.len={}", encrypted.length, plaintext.length);
+        log.info("[HTTP-TRACE][POST /api/tt-encrypt/tc-decrypt] encBytes={} plainBytes={} durationMs={}",
+            encrypted.length, plaintext.length, System.currentTimeMillis() - t0);
         return new String(plaintext, StandardCharsets.UTF_8);
     }
 
