@@ -70,9 +70,10 @@ class ApiKeyFilterTest {
     }
 
     @Test
-    void enabled_allowsHealthAndNonApiPaths() throws Exception {
+    void enabled_allowsHealthReadyAndNonApiPaths() throws Exception {
         ApiKeyFilter f = new ApiKeyFilter("s3cret");
         assertTrue(run(f, "/api/unified/health", null).reached);
+        assertTrue(run(f, "/api/unified/ready", null).reached);
         assertTrue(run(f, "/api/bvx2/health", null).reached);
         assertTrue(run(f, "/actuator/info", null).reached);
         // /stats 暴露内部诊断，必须鉴权

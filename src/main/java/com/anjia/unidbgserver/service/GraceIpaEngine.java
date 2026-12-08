@@ -52,6 +52,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -94,7 +95,9 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
     private final AtomicLong bdlLocationCalls = new AtomicLong(0);
     private final AtomicLong topSignatureCalls = new AtomicLong(0);
     private final AtomicLong degradedHeaderCalls = new AtomicLong(0);
+    private final AtomicBoolean degradedWarnLogged = new AtomicBoolean(false);
     private final Map<String, Boolean> resolvedObjcClasses = new ConcurrentHashMap<>();
+    private final Map<String, ObjcClass> objcClassCache = new ConcurrentHashMap<>();
 
     private volatile Emulator<DarwinFileIO> emulator;
     private volatile LoadedIpa loadedIpa;
@@ -192,6 +195,26 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         return ipaFile != null && ipaFile.isFile();
     }
 
+    public boolean needsRestart() {
+        return props.getMaxRequests() > 0 && callSeq.get() >= props.getMaxRequests();
+    }
+
+    public boolean isReady() {
+        return isEmulatorLoaded() && msManagerInstance != null && !needsRestart();
+    }
+
+    private ObjcClass lookupCachedClass(ObjC objc, String className) {
+        ObjcClass cached = objcClassCache.get(className);
+        if (cached != null) {
+            return cached;
+        }
+        ObjcClass cls = objc.lookUpClass(className);
+        if (cls != null) {
+            objcClassCache.put(className, cls);
+        }
+        return cls;
+    }
+
     public <T> T executeOnEmulatorThread(String opName, Callable<T> task) {
         long reqId = callSeq.incrementAndGet();
         long submitAt = System.currentTimeMillis();
@@ -201,7 +224,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             return emulatorExecutor.submit(() -> {
                 long startAt = System.currentTimeMillis();
                 long queueMs = startAt - submitAt;
-                log.info("[UNIDBG-TRACE][Engine#{}][REQ#{}][START] op={} queueWaitMs={}",
+                log.debug("[UNIDBG-TRACE][Engine#{}][REQ#{}][START] op={} queueWaitMs={}",
                     engineId, reqId, opName, queueMs);
                 try {
                     T res = task.call();
@@ -211,8 +234,13 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                     } else {
                         nativeNullOrFallbackCount.incrementAndGet();
                     }
-                    log.info("[UNIDBG-TRACE][Engine#{}][REQ#{}][DONE] op={} execMs={} success={}",
-                        engineId, reqId, opName, execMs, res != null);
+                    if (execMs > 1000L) {
+                        log.warn("[UNIDBG-TRACE][Engine#{}][REQ#{}][SLOW] op={} execMs={} queueWaitMs={} success={}",
+                            engineId, reqId, opName, execMs, queueMs, res != null);
+                    } else {
+                        log.debug("[UNIDBG-TRACE][Engine#{}][REQ#{}][DONE] op={} execMs={} success={}",
+                            engineId, reqId, opName, execMs, res != null);
+                    }
                     return res;
                 } catch (Throwable t) {
                     long execMs = System.currentTimeMillis() - startAt;
@@ -300,7 +328,12 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                 public void configure(Emulator<DarwinFileIO> emu, String executableBundlePath,
                                       File rootDir, String bundleIdentifier) {
                     emu.getSyscallHandler().setEnableThreadDispatcher(true);
-                    emu.getBackend().registerEmuCountHook(10_000_000L);
+                    try {
+                        emu.getBackend().registerEmuCountHook(10_000_000L);
+                    } catch (UnsupportedOperationException e) {
+                        log.debug("[UNIDBG-TRACE][Engine#{}][CONFIGURE] Backend {} does not support registerEmuCountHook, skipping",
+                            engineId, props.isDynarmic() ? "dynarmic" : "unicorn2");
+                    }
                     MachOLoader mem = (MachOLoader) emu.getMemory();
                     mem.setObjcRuntime(true);
                     mem.setCallInitFunction(true);
@@ -359,6 +392,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             emulator = null;
             graceModule = null;
             loadedIpa = null;
+            objcClassCache.clear();
             if (partial != null) {
                 try {
                     partial.close();
@@ -558,7 +592,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             "BDTuring"
         };
         for (String clsName : keyClasses) {
-            ObjcClass cls = objc.lookUpClass(clsName);
+            ObjcClass cls = lookupCachedClass(objc, clsName);
             resolvedObjcClasses.put(clsName, cls != null);
             log.info("[UNIDBG-TRACE][Engine#{}][CLASS-PROBE] class={} resolved={} ptr={}",
                 engineId, clsName, cls != null, cls != null ? cls.getPointer() : "null");
@@ -687,7 +721,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             long pool = pushAutoreleasePool(emu);
             try {
                 ObjC objc = ObjC.getInstance(emu);
-                ObjcClass cls = objc.lookUpClass("BDTGAES256GCM");
+                ObjcClass cls = lookupCachedClass(objc, "BDTGAES256GCM");
                 if (cls == null) {
                     log.warn("[UNIDBG-TRACE][Engine#{}][BDTGAES256GCM] Class not found", engineId);
                     return null;
@@ -702,7 +736,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                 }
                 NSData outData = res.toNSData();
                 byte[] outBytes = outData != null ? outData.getBytes() : null;
-                log.info("[UNIDBG-TRACE][Engine#{}][BDTGAES256GCM] encryptData ok: inLen={} outLen={} magic=0x{}{}",
+                log.debug("[UNIDBG-TRACE][Engine#{}][BDTGAES256GCM] encryptData ok: inLen={} outLen={} magic=0x{}{}",
                     engineId,
                     plaintext.length,
                     outBytes != null ? outBytes.length : -1,
@@ -731,7 +765,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             long pool = pushAutoreleasePool(emu);
             try {
                 ObjC objc = ObjC.getInstance(emu);
-                ObjcClass cls = objc.lookUpClass("BDTGAES256GCM");
+                ObjcClass cls = lookupCachedClass(objc, "BDTGAES256GCM");
                 if (cls == null) {
                     return null;
                 }
@@ -745,7 +779,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                 }
                 NSData outData = res.toNSData();
                 byte[] plain = outData != null ? outData.getBytes() : null;
-                log.info("[UNIDBG-TRACE][Engine#{}][BDTGAES256GCM] decryptData ok: encLen={} plainLen={}",
+                log.debug("[UNIDBG-TRACE][Engine#{}][BDTGAES256GCM] decryptData ok: encLen={} plainLen={}",
                     engineId, encrypted.length, plain != null ? plain.length : -1);
                 return plain;
             } finally {
@@ -770,8 +804,8 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             long pool = pushAutoreleasePool(emu);
             try {
                 ObjC objc = ObjC.getInstance(emu);
-                ObjcClass bdlCls = objc.lookUpClass("BDLEncryptUtil");
-                ObjcClass jsonCls = objc.lookUpClass("NSJSONSerialization");
+                ObjcClass bdlCls = lookupCachedClass(objc, "BDLEncryptUtil");
+                ObjcClass jsonCls = lookupCachedClass(objc, "NSJSONSerialization");
                 if (bdlCls == null || jsonCls == null) {
                     log.warn("[UNIDBG-TRACE][Engine#{}][BDLEncryptUtil] Missing class bdl={} json={}",
                         engineId, bdlCls != null, jsonCls != null);
@@ -790,7 +824,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                 }
                 NSString nsStr = encodedObj.toNSString();
                 String encoded = nsStr != null ? nsStr.getString() : null;
-                log.info("[UNIDBG-TRACE][Engine#{}][BDLEncryptUtil] base64StringWithDictionary ok: inLen={} outLen={}",
+                log.debug("[UNIDBG-TRACE][Engine#{}][BDLEncryptUtil] base64StringWithDictionary ok: inLen={} outLen={}",
                     engineId, jsonData.length(), encoded != null ? encoded.length() : -1);
                 return encoded;
             } finally {
@@ -824,7 +858,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             ObjC objc = null;
             try {
                 objc = ObjC.getInstance(emu);
-                ObjcClass cls = objc.lookUpClass("TTTopSignature");
+                ObjcClass cls = lookupCachedClass(objc, "TTTopSignature");
                 if (cls == null) {
                     log.warn("[UNIDBG-TRACE][Engine#{}][TTTopSignature] Class not found", engineId);
                     return null;
@@ -859,7 +893,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                     return null;
                 }
                 Map<String, String> signedMap = nsDictionaryToMap(objc, outDict);
-                log.info("[UNIDBG-TRACE][Engine#{}][TTTopSignature] signerHeaders ok: keys={}",
+                log.debug("[UNIDBG-TRACE][Engine#{}][TTTopSignature] signerHeaders ok: keys={}",
                     engineId, signedMap.keySet());
                 return signedMap.isEmpty() ? null : signedMap;
             } finally {
@@ -875,7 +909,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
     }
 
     private ObjcObject mapToNSDictionary(ObjC objc, Map<String, String> map) {
-        ObjcClass dictCls = objc.lookUpClass("NSMutableDictionary");
+        ObjcClass dictCls = lookupCachedClass(objc, "NSMutableDictionary");
         ObjcObject dict = dictCls.callObjc("dictionaryWithCapacity:", (long) map.size());
         for (Map.Entry<String, String> e : map.entrySet()) {
             if (e.getKey() != null && e.getValue() != null) {
@@ -922,7 +956,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                 if (gorgonPreview != null && gorgonPreview.length() > 16) {
                     gorgonPreview = gorgonPreview.substring(0, 16) + "...";
                 }
-                log.info("[UNIDBG-TRACE][Engine#{}][MSManagerML] getFeatureHash:Body: ok keys={} x-gorgon={} x-khronos={} bodyBytes={}",
+                log.debug("[UNIDBG-TRACE][Engine#{}][MSManagerML] getFeatureHash:Body: ok keys={} x-gorgon={} x-khronos={} bodyBytes={}",
                     engineId, headers.keySet(), gorgonPreview, headers.get("x-khronos"), safeBody.length);
 
                 // Degraded-signature detection. With the offline default MSManagerML init
@@ -935,8 +969,13 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                 int ladonLen = ladon == null ? -1 : ladon.length();
                 if (isDegradedSignature(headers)) {
                     degradedHeaderCalls.incrementAndGet();
-                    log.warn("[UNIDBG-TRACE][Engine#{}][DEGRADED] device-bound headers are stubs: x-argus.len={} (expect>={}), x-ladon.len={} (expect>={}); MSManagerML offline init has no device identity",
-                        engineId, argusLen, EXPECTED_ARGUS_MIN_LEN, ladonLen, EXPECTED_LADON_MIN_LEN);
+                    if (degradedWarnLogged.compareAndSet(false, true)) {
+                        log.warn("[UNIDBG-TRACE][Engine#{}][DEGRADED] device-bound headers are stubs: x-argus.len={} (expect>={}), x-ladon.len={} (expect>={}); MSManagerML offline init has no device identity (further occurrences logged at DEBUG)",
+                            engineId, argusLen, EXPECTED_ARGUS_MIN_LEN, ladonLen, EXPECTED_LADON_MIN_LEN);
+                    } else {
+                        log.debug("[UNIDBG-TRACE][Engine#{}][DEGRADED] device-bound headers are stubs: x-argus.len={} (expect>={}), x-ladon.len={} (expect>={})",
+                            engineId, argusLen, EXPECTED_ARGUS_MIN_LEN, ladonLen, EXPECTED_LADON_MIN_LEN);
+                    }
                 }
                 return headers.isEmpty() ? null : headers;
             } finally {
@@ -968,6 +1007,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         }
         msInitAttempts++;
         try {
+            installIdentityGetterOverrides(emu, objc);
             ObjcClass flowMsCls = objc.lookUpClass("FlowMSManager");
             ObjcClass msMgrCls = objc.lookUpClass("MSManagerML");
             log.info("[UNIDBG-TRACE][Engine#{}][MS-INIT] FlowMSManager={} MSManagerML={}",
@@ -982,7 +1022,6 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                 );
                 if (mgr != null) {
                     msManagerInstance = objc.retain(mgr);
-                    applyDeviceIdentity(objc, msManagerInstance);
                     log.info("[UNIDBG-TRACE][Engine#{}][MS-INIT] FlowMSManager initialized MSManagerML ptr={}",
                         engineId, msManagerInstance.getPointer());
                     return msManagerInstance;
@@ -994,7 +1033,6 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                 ObjcObject mgr = msMgrCls.callObjc("get:", appId);
                 if (mgr != null) {
                     msManagerInstance = objc.retain(mgr);
-                    applyDeviceIdentity(objc, msManagerInstance);
                     log.info("[UNIDBG-TRACE][Engine#{}][MS-INIT] +[MSManagerML get:] succeeded ptr={}",
                         engineId, msManagerInstance.getPointer());
                     return msManagerInstance;
@@ -1007,45 +1045,79 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         return null;
     }
 
+    private volatile boolean identityOverridesInstalled = false;
+    // 保存 NSString 引用，避免被释放（getter 返回的是同一个对象）。
+    private final java.util.List<ObjcObject> identityValues = new java.util.ArrayList<>();
+
     /**
-     * 把真机设备身份注入离线 MSManagerML。缺少 device_id / install_id / session 时，
-     * getFeatureHash:Body: 只返回 8 字节 stub（x-argus/x-ladon）。
-     * 身份来源：环境变量优先，其次 -D 系统属性。
+     * 把真机设备身份注入离线签名流程。
      *
-     * 只调用带参 setter（{@code setXxx:}）。16.0.0 的 MSManagerML 只有无参的
-     * {@code setDeviceID} / {@code setInstallID} / {@code setBDDeviceID}，它们自己从 App 内部取值，
-     * 不接收参数，调用它们无法注入配置的值，所以这里不再调用并误报“已注入”。
-     * 配置了值但目标没有带参 setter 时，以 WARN 明确告知“未注入”。
+     * 实测（见 docs/GORGON_NATIVE_ANALYSIS.md“身份来源追踪”）：签名流程向 {@code MSConfigML}
+     * 读取 deviceID / BDDeviceID / installID / sessionID / channel / appID；{@code MSManagerML}
+     * 上没有对应的带参 setter，所以这里替换 {@code MSConfigML} 的 getter 实现，让它返回配置的值。
+     * 必须在 MSManagerML 初始化之前安装，因为初始化阶段就会读取这些值。
+     *
+     * 身份来源：环境变量优先，其次 -D 系统属性。没有配置任何值时不安装任何 hook，行为不变。
+     * 注意：目前只确认注入会影响 x-gorgon；x-argus / x-ladon 仍是 8 字节 stub（可能还缺注册数据）。
      */
-    private void applyDeviceIdentity(ObjC objc, ObjcObject mgr) {
+    private void installIdentityGetterOverrides(Emulator<DarwinFileIO> emu, ObjC objc) {
+        if (identityOverridesInstalled) {
+            return;
+        }
         String[][] mapping = {
-            { "UNIDBG_MS_DEVICE_ID", "setDeviceID:" },
-            { "UNIDBG_MS_BD_DEVICE_ID", "setBDDeviceID:" },
-            { "UNIDBG_MS_INSTALL_ID", "setInstallID:" },
-            { "UNIDBG_MS_SESSION_ID", "setSessionID:" },
-            { "UNIDBG_MS_CHANNEL", "setChannel:" },
+            { "UNIDBG_MS_DEVICE_ID", "deviceID" },
+            { "UNIDBG_MS_BD_DEVICE_ID", "BDDeviceID" },
+            { "UNIDBG_MS_INSTALL_ID", "installID" },
+            { "UNIDBG_MS_SESSION_ID", "sessionID" },
+            { "UNIDBG_MS_CHANNEL", "channel" },
         };
-        ObjcClass cls = mgr.getObjClass();
+        boolean any = false;
+        for (String[] pair : mapping) {
+            String v = envOrProperty(pair[0]);
+            if (v != null && !v.trim().isEmpty()) {
+                any = true;
+            }
+        }
+        if (!any) {
+            identityOverridesInstalled = true;
+            return;
+        }
+        ObjcClass cfgCls = objc.lookUpClass("MSConfigML");
+        if (cfgCls == null) {
+            log.warn("[UNIDBG-TRACE][Engine#{}][MS-IDENTITY-NOT-APPLIED] MSConfigML class not found; configured identity NOT injected", engineId);
+            return;
+        }
+        IHookZz hookZz = HookZz.getInstance(emu);
         for (String[] pair : mapping) {
             String value = envOrProperty(pair[0]);
             if (value == null || value.trim().isEmpty()) {
                 continue;
             }
-            String selector = pair[1];
             try {
-                if (!objc.respondsToSelector(cls, selector)) {
-                    log.warn("[UNIDBG-TRACE][Engine#{}][MS-IDENTITY-NOT-APPLIED] {} configured via {} but MSManagerML does not implement {}; value NOT injected",
-                        engineId, pair[0], pair[0], selector);
+                NSString ns = objc.newString(value.trim());
+                ObjcObject val = objc.retain(ObjcObject.create(emu, ns.getPointer()));
+                identityValues.add(val);
+                final long valPtr = UnidbgPointer.nativeValue(val.getPointer());
+                UnidbgPointer imp = objc.getMethodImplementation(cfgCls, pair[1]);
+                if (imp == null) {
+                    log.warn("[UNIDBG-TRACE][Engine#{}][MS-IDENTITY-NOT-APPLIED] {} configured via {} but MSConfigML has no -{}; value NOT injected",
+                        engineId, pair[0], pair[0], pair[1]);
                     continue;
                 }
-                mgr.callObjc(selector, objc.newString(value.trim()));
-                log.info("[UNIDBG-TRACE][Engine#{}][MS-IDENTITY] {} <- len={}",
-                    engineId, selector, value.trim().length());
-            } catch (Throwable e) {
-                log.warn("[UNIDBG-TRACE][Engine#{}][MS-IDENTITY-WARN] {} failed: {}",
-                    engineId, selector, e.getMessage());
+                hookZz.replace(imp.peer, new ReplaceCallback() {
+                    @Override
+                    public HookStatus onCall(Emulator<?> e, long originFunction) {
+                        return HookStatus.LR(e, valPtr);
+                    }
+                });
+                log.info("[UNIDBG-TRACE][Engine#{}][MS-IDENTITY] -[MSConfigML {}] overridden via {} (len={})",
+                    engineId, pair[1], pair[0], value.trim().length());
+            } catch (Throwable t) {
+                log.warn("[UNIDBG-TRACE][Engine#{}][MS-IDENTITY-WARN] override of {} failed: {}",
+                    engineId, pair[1], t.getMessage());
             }
         }
+        identityOverridesInstalled = true;
     }
 
     private static String envOrProperty(String key) {
@@ -1085,6 +1157,9 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         diag.put("ipaAvailable", isIpaAvailable());
         diag.put("emulatorLoaded", emulator != null);
         diag.put("msManagerInitialized", msManagerInstance != null);
+        diag.put("ready", isReady());
+        diag.put("needsRestart", needsRestart());
+        diag.put("maxRequests", props.getMaxRequests());
         diag.put("bundleIdentifier", loadedBundleId);
         diag.put("bundleVersion", loadedBundleVersion);
         diag.put("backend", props.isDynarmic() ? "dynarmic" : "unicorn2");
@@ -1124,6 +1199,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                             log.warn("[UNIDBG-TRACE][Engine#{}][CLOSE-WARN] {}", engineId, e.getMessage());
                         } finally {
                             emulator = null;
+                            objcClassCache.clear();
                         }
                     }
                 }).get();

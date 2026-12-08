@@ -4,15 +4,38 @@ services:
       context: .
       dockerfile: Dockerfile
     image: unidbg-ios16-server:local
-    container_name: unidbg-ios16-server
-    ports:
-      - "${SERVER_PORT:-9999}:9999"
+    expose:
+      - "9999"
+    deploy:
+      replicas: ${REPLICAS:-2}
+      resources:
+        limits:
+          memory: ${MEMORY_LIMIT:-4G}
     environment:
       SPRING_PROFILES_ACTIVE: dev
       UNIDBG_IPA_PATH: /app/data/ios/doubao-16.0.0.ipa
-      UNIDBG_PRELOAD: "true"
+      UNIDBG_DYNARMIC: "${UNIDBG_DYNARMIC:-false}"
+      UNIDBG_PRELOAD: "${UNIDBG_PRELOAD:-true}"
       UNIDBG_VERBOSE: "${UNIDBG_VERBOSE:-false}"
-      JAVA_OPTS: "-Xms1g -Xmx3g -XX:+UseG1GC -Dfile.encoding=UTF-8 -Djava.security.egd=file:/dev/./urandom"
+      UNIDBG_MAX_REQUESTS: "${UNIDBG_MAX_REQUESTS:-0}"
+      UNIDBG_API_KEY: "${UNIDBG_API_KEY:-}"
+      UNIDBG_MS_DEVICE_ID: "${UNIDBG_MS_DEVICE_ID:-}"
+      UNIDBG_MS_BD_DEVICE_ID: "${UNIDBG_MS_BD_DEVICE_ID:-}"
+      UNIDBG_MS_INSTALL_ID: "${UNIDBG_MS_INSTALL_ID:-}"
+      UNIDBG_MS_SESSION_ID: "${UNIDBG_MS_SESSION_ID:-}"
+      UNIDBG_MS_CHANNEL: "${UNIDBG_MS_CHANNEL:-}"
+      JAVA_OPTS: "${JAVA_OPTS:--Xms512m -Xmx2g -XX:+UseG1GC -Dfile.encoding=UTF-8 -Djava.security.egd=file:/dev/./urandom}"
     volumes:
       - ${LOCAL_IPA_FILE:-./research/豆包-16.0.0.ipa}:/app/data/ios/doubao-16.0.0.ipa:ro
+    restart: unless-stopped
+
+  nginx:
+    image: nginx:1.27-alpine
+    ports:
+      - "${SERVER_PORT:-9999}:9999"
+    volumes:
+      - ./deploy/nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      unidbg-ios16-server:
+        condition: service_healthy
     restart: unless-stopped

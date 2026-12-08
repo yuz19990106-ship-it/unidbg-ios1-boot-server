@@ -118,11 +118,18 @@ public class UnifiedCryptoService {
         return locationEncryptService.base64StringWithDictionary(locationJson);
     }
 
+    public boolean isEngineReady() {
+        return graceIpaEngine != null && graceIpaEngine.isReady();
+    }
+
     public Map<String, Object> getEngineDiagnostics() {
         if (graceIpaEngine == null) {
             Map<String, Object> empty = new LinkedHashMap<>();
             empty.put("ipaAvailable", false);
             empty.put("emulatorLoaded", false);
+            empty.put("ready", false);
+            empty.put("needsRestart", false);
+            empty.put("maxRequests", 0L);
             return empty;
         }
         return graceIpaEngine.getRuntimeDiagnostics();

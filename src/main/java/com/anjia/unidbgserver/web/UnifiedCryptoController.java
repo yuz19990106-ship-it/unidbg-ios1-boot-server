@@ -148,6 +148,18 @@ public class UnifiedCryptoController {
         return result;
     }
 
+    @GetMapping("/ready")
+    public ResponseEntity<Map<String, Object>> ready() {
+        boolean ready = unifiedCryptoService.isEngineReady();
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("status", ready ? "ready" : "not_ready");
+        result.put("unidbgEngine", unifiedCryptoService.getEngineDiagnostics());
+        result.put("timestamp", System.currentTimeMillis());
+        return ready
+            ? ResponseEntity.ok(result)
+            : ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(result);
+    }
+
     @GetMapping("/stats")
     public Map<String, Object> stats() {
         Map<String, Object> result = new LinkedHashMap<>();

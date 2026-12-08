@@ -14,6 +14,7 @@ import java.util.HashMap;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -54,6 +55,24 @@ class ErrorStatusCodeTest {
             .perform(post("/api/unified/request").contentType(MediaType.APPLICATION_JSON).content("{}"))
             .andExpect(status().isBadRequest())
             .andExpect(jsonPath("$.success").value(false));
+    }
+
+    @Test
+    void unifiedReadyReflectsEngineReadiness() throws Exception {
+        UnifiedCryptoService svc = mock(UnifiedCryptoService.class);
+        when(svc.getEngineDiagnostics()).thenReturn(new HashMap<String, Object>());
+
+        when(svc.isEngineReady()).thenReturn(false);
+        mvc(new UnifiedCryptoController(), "unifiedCryptoService", svc)
+            .perform(get("/api/unified/ready"))
+            .andExpect(status().isServiceUnavailable())
+            .andExpect(jsonPath("$.status").value("not_ready"));
+
+        when(svc.isEngineReady()).thenReturn(true);
+        mvc(new UnifiedCryptoController(), "unifiedCryptoService", svc)
+            .perform(get("/api/unified/ready"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.status").value("ready"));
     }
 
     @Test

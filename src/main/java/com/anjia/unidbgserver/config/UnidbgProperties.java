@@ -34,6 +34,11 @@ public class UnidbgProperties {
      */
     String ipaPath;
 
+    /**
+     * 引擎最大请求数上限（0 表示不限制）；达到上限后引擎报告 needsRestart=true，便于容器优雅轮换
+     */
+    private long maxRequests = 0;
+
     public UnidbgProperties copy() {
         UnidbgProperties copy = new UnidbgProperties();
         copy.setDynarmic(this.dynarmic);
@@ -41,6 +46,7 @@ public class UnidbgProperties {
         copy.setAsync(this.async);
         copy.setPreload(this.preload);
         copy.setIpaPath(this.ipaPath);
+        copy.setMaxRequests(this.maxRequests);
         return copy;
     }
 
@@ -83,5 +89,13 @@ public class UnidbgProperties {
 
     public void setIpaPath(String ipaPath) {
         this.ipaPath = ipaPath;
+    }
+
+    public long getMaxRequests() {
+        return maxRequests;
+    }
+
+    public void setMaxRequests(long maxRequests) {
+        this.maxRequests = maxRequests;
     }
 }
