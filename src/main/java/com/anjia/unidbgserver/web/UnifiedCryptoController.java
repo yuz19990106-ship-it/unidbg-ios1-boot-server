@@ -1,6 +1,9 @@
 package com.anjia.unidbgserver.web;
 
+import com.anjia.unidbgserver.service.OutboundHttpClientService;
 import com.anjia.unidbgserver.service.UnifiedCryptoService;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -8,8 +11,11 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -20,9 +26,17 @@ import java.util.Map;
 public class UnifiedCryptoController {
 
     private static final Logger log = LoggerFactory.getLogger(UnifiedCryptoController.class);
+    private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
+    private static final String DEFAULT_SHARE_URL =
+        "https://api0-normal-hl.doubao.com/im/message/share/save"
+        + "?aid=482431&app_name=nova_ai&version_name=16.0.0&version_code=16.0.0"
+        + "&update_version_code=16000047&device_platform=iphone&channel=App%20Store&region=CN&language=zh";
 
     @Autowired
     private UnifiedCryptoService unifiedCryptoService;
+
+    @Autowired(required = false)
+    private OutboundHttpClientService outboundHttpClientService;
 
     @PostMapping("/request")
     public ResponseEntity<Map<String, Object>> generateCompleteRequest(@RequestBody Map<String, Object> request) {
@@ -30,36 +44,250 @@ public class UnifiedCryptoController {
         Map<String, Object> result = new LinkedHashMap<>();
 
         try {
-            String url = (String) request.get("url");
-            String body = (String) request.get("body");
-            @SuppressWarnings("unchecked")
-            Map<String, Object> locationData = (Map<String, Object>) request.get("locationData");
-
-            if (url == null || url.isEmpty()) {
+            Object rawUrl = request != null ? request.get("url") : null;
+            if (rawUrl != null && !(rawUrl instanceof String)) {
+                result.put("success", false);
+                result.put("error", "字段 'url' 必须是字符串");
+                return ResponseEntity.badRequest().body(result);
+            }
+            String url = (String) rawUrl;
+            if (url == null || url.trim().isEmpty()) {
                 result.put("success", false);
                 result.put("error", "URL 不能为空");
                 return ResponseEntity.badRequest().body(result);
             }
 
-            log.info("[HTTP-TRACE][POST /api/unified/request] url={} bodyLen={}",
-                url, body != null ? body.length() : 0);
+            Object rawBody = request.get("body");
+            if (rawBody != null && !(rawBody instanceof String)) {
+                result.put("success", false);
+                result.put("error", "字段 'body' 必须是字符串");
+                return ResponseEntity.badRequest().body(result);
+            }
+            String body = (String) rawBody;
+
+            Object rawLocationData = request.get("locationData");
+            if (rawLocationData != null && !(rawLocationData instanceof Map)) {
+                result.put("success", false);
+                result.put("error", "字段 'locationData' 必须是对象");
+                return ResponseEntity.badRequest().body(result);
+            }
+            @SuppressWarnings("unchecked")
+            Map<String, Object> locationData = (Map<String, Object>) rawLocationData;
+
+            Object rawMethod = request.get("method");
+            if (rawMethod != null && !(rawMethod instanceof String)) {
+                result.put("success", false);
+                result.put("error", "字段 'method' 必须是字符串");
+                return ResponseEntity.badRequest().body(result);
+            }
+            String method = (rawMethod == null || ((String) rawMethod).trim().isEmpty())
+                ? "POST"
+                : ((String) rawMethod).trim().toUpperCase();
+
+            Object rawExtraHeaders = request.get("headers");
+            if (rawExtraHeaders != null && !(rawExtraHeaders instanceof Map)) {
+                result.put("success", false);
+                result.put("error", "字段 'headers' 必须是对象");
+                return ResponseEntity.badRequest().body(result);
+            }
+
+            boolean send = !Boolean.FALSE.equals(request.get("send"));
+
+            boolean includeAwsV4 = !Boolean.FALSE.equals(request.get("includeAwsV4"));
+            String cookie = extractCookie(request.get("cookie"), rawExtraHeaders);
+
+            log.info("[HTTP-TRACE][POST /api/unified/request] method={} url={} bodyLen={} send={} hasCookie={} includeAwsV4={}",
+                method, url, body != null ? body.length() : 0, send, cookie != null && !cookie.isEmpty(), includeAwsV4);
 
             long startTime = System.currentTimeMillis();
-            UnifiedCryptoService.DoubaoRequest doubaoRequest =
-                unifiedCryptoService.generateCompleteRequest(url, body, locationData);
+            UnifiedCryptoService.DoubaoRequest doubaoRequest = (!includeAwsV4 || (cookie != null && !cookie.isEmpty()))
+                ? unifiedCryptoService.generateCompleteRequest(url, body, locationData, cookie, includeAwsV4)
+                : unifiedCryptoService.generateCompleteRequest(url, body, locationData);
+
+            if (rawExtraHeaders instanceof Map || (cookie != null && !cookie.isEmpty())) {
+                Map<String, String> mergedHeaders = new LinkedHashMap<>(doubaoRequest.getHeaders());
+                if (cookie != null && !cookie.isEmpty()) {
+                    putHeaderCaseInsensitive(mergedHeaders, "Cookie", cookie);
+                }
+                if (rawExtraHeaders instanceof Map) {
+                    for (Map.Entry<?, ?> entry : ((Map<?, ?>) rawExtraHeaders).entrySet()) {
+                        if (entry.getKey() != null && entry.getValue() != null) {
+                            putHeaderCaseInsensitive(mergedHeaders,
+                                String.valueOf(entry.getKey()), String.valueOf(entry.getValue()));
+                        }
+                    }
+                }
+                doubaoRequest.setHeaders(mergedHeaders);
+            }
+
+            if (send) {
+                OutboundHttpClientService client = outboundHttpClientService != null
+                    ? outboundHttpClientService
+                    : new OutboundHttpClientService();
+                byte[] bodyBytes = doubaoRequest.getBody() != null
+                    ? doubaoRequest.getBody().getBytes(StandardCharsets.UTF_8)
+                    : new byte[0];
+                OutboundHttpClientService.OutboundResponse upstream =
+                    client.send(method, url, doubaoRequest.getHeaders(), bodyBytes);
+                result.put("upstream", upstream.toMap());
+            }
+
             long duration = System.currentTimeMillis() - startTime;
 
             result.put("success", true);
+            result.put("sent", send);
             result.put("request", doubaoRequest.toMap());
             result.put("curlCommand", doubaoRequest.toCurlCommand());
             result.put("duration_ms", duration);
 
-            log.info("[HTTP-TRACE][POST /api/unified/request] status=OK durationMs={}", duration);
+            log.info("[HTTP-TRACE][POST /api/unified/request] status=OK sent={} durationMs={}", send, duration);
         } catch (Exception e) {
             failed = true;
             result.put("success", false);
             result.put("error", e.getMessage());
             log.error("[HTTP-TRACE][POST /api/unified/request] status=ERROR err={}", e.getMessage(), e);
+        }
+
+        return failed || Boolean.FALSE.equals(result.get("success"))
+            ? ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(result)
+            : ResponseEntity.ok(result);
+    }
+
+    /**
+     * 构造并发送会话分享链接接口（对应 POST /im/message/share/save）。
+     */
+    @PostMapping("/share")
+    public ResponseEntity<Map<String, Object>> createShareLink(@RequestBody Map<String, Object> request) {
+        boolean failed = false;
+        Map<String, Object> result = new LinkedHashMap<>();
+
+        try {
+            Object rawConvId = request != null ? (request.containsKey("conv_id") ? request.get("conv_id") : request.get("convId")) : null;
+            if (rawConvId != null && !(rawConvId instanceof String)) {
+                result.put("success", false);
+                result.put("error", "字段 'conv_id' 必须是字符串");
+                return ResponseEntity.badRequest().body(result);
+            }
+            String convId = (String) rawConvId;
+            if (convId == null || convId.trim().isEmpty()) {
+                result.put("success", false);
+                result.put("error", "conv_id 不能为空");
+                return ResponseEntity.badRequest().body(result);
+            }
+
+            Object rawMsgList = request.containsKey("message_id_list")
+                ? request.get("message_id_list")
+                : request.get("messageIdList");
+            List<String> messageIdList = new ArrayList<>();
+            if (rawMsgList != null) {
+                if (!(rawMsgList instanceof List)) {
+                    result.put("success", false);
+                    result.put("error", "字段 'message_id_list' 必须是数组");
+                    return ResponseEntity.badRequest().body(result);
+                }
+                for (Object item : (List<?>) rawMsgList) {
+                    if (item != null) {
+                        messageIdList.add(String.valueOf(item));
+                    }
+                }
+            }
+
+            boolean shareTotal = Boolean.TRUE.equals(
+                request.containsKey("share_total_conversation")
+                    ? request.get("share_total_conversation")
+                    : request.get("shareTotalConversation"));
+            if (!shareTotal && messageIdList.isEmpty()) {
+                result.put("success", false);
+                result.put("error", "当 share_total_conversation 为 false 时，message_id_list 不能为空");
+                return ResponseEntity.badRequest().body(result);
+            }
+
+            Object rawEnableTitle = request.containsKey("enable_generate_title")
+                ? request.get("enable_generate_title")
+                : request.get("enableGenerateTitle");
+            boolean enableGenerateTitle = !Boolean.FALSE.equals(rawEnableTitle);
+
+            Object rawAllowSeo = request.containsKey("is_allow_seo")
+                ? request.get("is_allow_seo")
+                : request.get("isAllowSeo");
+            boolean isAllowSeo = Boolean.TRUE.equals(rawAllowSeo);
+
+            Object rawUrl = request.get("url");
+            if (rawUrl != null && !(rawUrl instanceof String)) {
+                result.put("success", false);
+                result.put("error", "字段 'url' 必须是字符串");
+                return ResponseEntity.badRequest().body(result);
+            }
+            String targetUrl = (rawUrl == null || ((String) rawUrl).trim().isEmpty())
+                ? DEFAULT_SHARE_URL
+                : ((String) rawUrl).trim();
+
+            Object rawExtraHeaders = request.get("headers");
+            if (rawExtraHeaders != null && !(rawExtraHeaders instanceof Map)) {
+                result.put("success", false);
+                result.put("error", "字段 'headers' 必须是对象");
+                return ResponseEntity.badRequest().body(result);
+            }
+
+            boolean send = !Boolean.FALSE.equals(request.get("send"));
+
+            Map<String, Object> sharePayload = new LinkedHashMap<>();
+            sharePayload.put("message_id_list", messageIdList);
+            sharePayload.put("enable_generate_title", enableGenerateTitle);
+            sharePayload.put("is_allow_seo", isAllowSeo);
+            sharePayload.put("share_total_conversation", shareTotal);
+            sharePayload.put("conv_id", convId.trim());
+            String bodyJson = OBJECT_MAPPER.writeValueAsString(sharePayload);
+
+            log.info("[HTTP-TRACE][POST /api/unified/share] convId={} msgCount={} shareTotal={} send={}",
+                convId, messageIdList.size(), shareTotal, send);
+
+            long startTime = System.currentTimeMillis();
+            UnifiedCryptoService.DoubaoRequest doubaoRequest =
+                unifiedCryptoService.generateCompleteRequest(targetUrl, bodyJson, null);
+
+            if (rawExtraHeaders instanceof Map) {
+                Map<String, String> mergedHeaders = new LinkedHashMap<>(doubaoRequest.getHeaders());
+                for (Map.Entry<?, ?> entry : ((Map<?, ?>) rawExtraHeaders).entrySet()) {
+                    if (entry.getKey() != null && entry.getValue() != null) {
+                        mergedHeaders.put(String.valueOf(entry.getKey()), String.valueOf(entry.getValue()));
+                    }
+                }
+                doubaoRequest.setHeaders(mergedHeaders);
+            }
+
+            if (send) {
+                OutboundHttpClientService client = outboundHttpClientService != null
+                    ? outboundHttpClientService
+                    : new OutboundHttpClientService();
+                OutboundHttpClientService.OutboundResponse upstream = client.send(
+                    "POST", targetUrl, doubaoRequest.getHeaders(), bodyJson.getBytes(StandardCharsets.UTF_8));
+                result.put("upstream", upstream.toMap());
+                try {
+                    JsonNode root = OBJECT_MAPPER.readTree(upstream.getBodyText());
+                    JsonNode data = root.path("data");
+                    if (data.isObject()) {
+                        if (data.hasNonNull("share_url")) result.put("share_url", data.get("share_url").asText());
+                        if (data.hasNonNull("qr_code_url")) result.put("qr_code_url", data.get("qr_code_url").asText());
+                        if (data.hasNonNull("share_id")) result.put("share_id", data.get("share_id").asText());
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+
+            long duration = System.currentTimeMillis() - startTime;
+            result.put("success", true);
+            result.put("sent", send);
+            result.put("request", doubaoRequest.toMap());
+            result.put("curlCommand", doubaoRequest.toCurlCommand());
+            result.put("duration_ms", duration);
+
+            log.info("[HTTP-TRACE][POST /api/unified/share] status=OK sent={} durationMs={}", send, duration);
+        } catch (Exception e) {
+            failed = true;
+            result.put("success", false);
+            result.put("error", e.getMessage());
+            log.error("[HTTP-TRACE][POST /api/unified/share] status=ERROR err={}", e.getMessage(), e);
         }
 
         return failed || Boolean.FALSE.equals(result.get("success"))
@@ -73,8 +301,16 @@ public class UnifiedCryptoController {
         Map<String, Object> result = new LinkedHashMap<>();
 
         try {
-            String url = request.get("url");
-            String body = request.getOrDefault("body", "");
+            String url = request != null ? request.get("url") : null;
+            if (url == null || url.trim().isEmpty()) {
+                result.put("success", false);
+                result.put("error", "URL 不能为空");
+                return ResponseEntity.badRequest().body(result);
+            }
+            String body = request.get("body");
+            if (body == null) {
+                body = "";
+            }
 
             log.info("[HTTP-TRACE][POST /api/unified/gorgon] url={} bodyLen={}", url, body.length());
 
@@ -220,5 +456,37 @@ public class UnifiedCryptoController {
         }
 
         return result;
+    }
+
+    private static void putHeaderCaseInsensitive(Map<String, String> target, String key, String value) {
+        String existingKey = null;
+        for (String k : target.keySet()) {
+            if (k != null && k.equalsIgnoreCase(key)) {
+                existingKey = k;
+                break;
+            }
+        }
+        if (existingKey != null && !existingKey.equals(key)) {
+            target.remove(existingKey);
+        }
+        target.put(key, value);
+    }
+
+    private static String extractCookie(Object rawCookie, Object rawExtraHeaders) {
+        if (rawCookie instanceof String && !((String) rawCookie).trim().isEmpty()) {
+            return ((String) rawCookie).trim();
+        }
+        if (rawExtraHeaders instanceof Map) {
+            for (Map.Entry<?, ?> entry : ((Map<?, ?>) rawExtraHeaders).entrySet()) {
+                if (entry.getKey() != null && "cookie".equalsIgnoreCase(String.valueOf(entry.getKey()))
+                        && entry.getValue() != null) {
+                    String val = String.valueOf(entry.getValue()).trim();
+                    if (!val.isEmpty()) {
+                        return val;
+                    }
+                }
+            }
+        }
+        return null;
     }
 }

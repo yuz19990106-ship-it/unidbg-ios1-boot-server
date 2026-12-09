@@ -22,13 +22,13 @@ public class TuringController {
      * body: raw request body bytes
      * returns: x-argus header value as plain string
      */
-    @PostMapping(value = "argus", consumes = MediaType.TEXT_PLAIN_VALUE)
+    @PostMapping(value = "argus")
     public String argus(
         @RequestParam String url,
-        @RequestBody(required = false) String body
+        @RequestBody(required = false) byte[] body
     ) throws Exception {
         long t0 = System.currentTimeMillis();
-        byte[] bodyBytes = body != null ? body.getBytes(StandardCharsets.UTF_8) : new byte[0];
+        byte[] bodyBytes = body != null ? body : new byte[0];
         String argus = turingServiceWorker.getArgus(url, bodyBytes).get();
         log.info("[HTTP-TRACE][POST /api/turing/argus] url={} bodyBytes={} argusLen={} durationMs={}",
             url.length() > 64 ? url.substring(0, 64) + "..." : url,

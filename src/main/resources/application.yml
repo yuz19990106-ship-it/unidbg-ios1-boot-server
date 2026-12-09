@@ -12,6 +12,13 @@ application:
   security:
     # 可选 API Key：配置后 /api/** 需携带 X-API-Key 请求头（/health、/ready 放行）；留空则不鉴权
     api-key: ${UNIDBG_API_KEY:}
+  logging:
+    # 调试日志总开关：非 dev 环境默认关闭；dev 调试环境默认打开（见 application-dev.yml）
+    enabled: ${UNIDBG_DEBUG_LOG:false}
+    http: ${UNIDBG_DEBUG_LOG_HTTP:true}
+    include-query: ${UNIDBG_DEBUG_LOG_QUERY:true}
+    slow-threshold-ms: ${UNIDBG_DEBUG_LOG_SLOW_MS:1000}
+    max-payload-preview: ${UNIDBG_DEBUG_LOG_MAX_PREVIEW:256}
 
 spring:
   application:

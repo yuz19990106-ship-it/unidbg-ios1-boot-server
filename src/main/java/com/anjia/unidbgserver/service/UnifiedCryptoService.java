@@ -39,11 +39,24 @@ public class UnifiedCryptoService {
 
     public DoubaoRequest generateCompleteRequest(String url, String body, Map<String, Object> locationData)
             throws Exception {
+        return generateCompleteRequest(url, body, locationData, null, true);
+    }
+
+    public DoubaoRequest generateCompleteRequest(String url, String body, Map<String, Object> locationData,
+                                                 String cookie)
+            throws Exception {
+        return generateCompleteRequest(url, body, locationData, cookie, true);
+    }
+
+    public DoubaoRequest generateCompleteRequest(String url, String body, Map<String, Object> locationData,
+                                                 String cookie, boolean includeAwsV4)
+            throws Exception {
         long t0 = System.currentTimeMillis();
         String safeBody = body != null ? body : "";
 
-        log.info("[UNIDBG-TRACE][Unified][START] url={} bodyLen={} hasLocation={}",
-            url, safeBody.length(), locationData != null && !locationData.isEmpty());
+        log.info("[UNIDBG-TRACE][Unified][START] url={} bodyLen={} hasLocation={} hasCookie={} includeAwsV4={}",
+            url, safeBody.length(), locationData != null && !locationData.isEmpty(),
+            cookie != null && !cookie.isEmpty(), includeAwsV4);
 
         DoubaoRequest request = new DoubaoRequest();
         request.setUrl(url);
@@ -63,42 +76,52 @@ public class UnifiedCryptoService {
         // 2. 生成 Gorgon / MetaSec 签名族（16.0.0 IPA 原生 MSManagerML）
         long gorgonStart = System.currentTimeMillis();
         byte[] bodyBytes = safeBody.getBytes(StandardCharsets.UTF_8);
-        Map<String, String> gorgonHeaders = gorgonServiceWorker.getGorgon(url, bodyBytes).get();
+        Map<String, String> gorgonHeaders = (cookie != null && !cookie.isEmpty())
+            ? gorgonServiceWorker.getGorgon(url, bodyBytes, cookie).get()
+            : gorgonServiceWorker.getGorgon(url, bodyBytes).get();
         request.setGorgonHeaders(gorgonHeaders);
         log.info("[UNIDBG-TRACE][Unified][STEP-2-GORGON] headerCount={} keys={} elapsedMs={}",
             gorgonHeaders.size(), gorgonHeaders.keySet(), System.currentTimeMillis() - gorgonStart);
 
-        // 3. 生成 AWS V4 签名
-        long sigStart = System.currentTimeMillis();
-        String dateTime = getCurrentDateTime();
+        // 3. 组装请求头；AWS V4 签名按需附加（真机 HAR 豆包业务接口不含 Authorization / x-date）
         String host = extractHost(url);
         String contentType = "application/json; charset=utf-8";
-
-        Map<String, String> signedHeaderMap = new HashMap<>();
-        signedHeaderMap.put("host", host);
-        signedHeaderMap.put("content-type", contentType);
-        signedHeaderMap.put("x-date", dateTime);
-
-        String authHeader = signatureService.generateAuthorizationHeader(
-            "POST",
-            extractPath(url),
-            extractQueryParams(url),
-            signedHeaderMap,
-            safeBody,
-            dateTime
-        );
-        request.setAuthorization(authHeader);
-        log.info("[UNIDBG-TRACE][Unified][STEP-3-AWSV4] host={} dateTime={} elapsedMs={}",
-            host, dateTime, System.currentTimeMillis() - sigStart);
-
-        // 4. 组装完整的请求头（必须包含参与 SignedHeaders 的 host / content-type / x-date）
         Map<String, String> completeHeaders = new LinkedHashMap<>();
         completeHeaders.putAll(gorgonHeaders);
         completeHeaders.put("Host", host);
-        completeHeaders.put("x-date", dateTime);
-        completeHeaders.put("Authorization", authHeader);
+
+        if (includeAwsV4) {
+            long sigStart = System.currentTimeMillis();
+            String dateTime = getCurrentDateTime();
+            Map<String, String> signedHeaderMap = new HashMap<>();
+            signedHeaderMap.put("host", host);
+            signedHeaderMap.put("content-type", contentType);
+            signedHeaderMap.put("x-date", dateTime);
+
+            String authHeader = signatureService.generateAuthorizationHeader(
+                "POST",
+                extractPath(url),
+                extractQueryParams(url),
+                signedHeaderMap,
+                safeBody,
+                dateTime
+            );
+            request.setAuthorization(authHeader);
+            completeHeaders.put("x-date", dateTime);
+            completeHeaders.put("Authorization", authHeader);
+            log.info("[UNIDBG-TRACE][Unified][STEP-3-AWSV4] host={} dateTime={} elapsedMs={}",
+                host, dateTime, System.currentTimeMillis() - sigStart);
+        }
         completeHeaders.put("Content-Type", contentType);
-        completeHeaders.put("User-Agent", "Doubao/16.0.0");
+
+        // 16.0.0 标准链路头（对齐 HAR #14 chat/completion），User-Agent 由 addCommonHeaders 覆盖
+        DoubaoV16RequestSupport.addCommonHeaders(completeHeaders,
+            DoubaoV16RequestSupport.DEFAULT_IOS_VERSION, false);
+        if (host != null && host.contains("doubao.com")) {
+            DoubaoV16RequestSupport.addDeviceContextHeaders(completeHeaders,
+                DoubaoV16RequestSupport.DEFAULT_DEVICE_MODEL,
+                DoubaoV16RequestSupport.DEFAULT_IOS_VERSION);
+        }
 
         request.setHeaders(completeHeaders);
         log.info("[UNIDBG-TRACE][Unified][DONE] totalHeaders={} totalElapsedMs={}",
@@ -223,18 +246,25 @@ public class UnifiedCryptoService {
         public Map<String, String> getHeaders() { return headers; }
         public void setHeaders(Map<String, String> headers) { this.headers = headers; }
 
+        private static String shellQuote(String s) {
+            if (s == null) {
+                return "";
+            }
+            return s.replace("'", "'\\''");
+        }
+
         public String toCurlCommand() {
             StringBuilder curl = new StringBuilder();
-            curl.append("curl -X POST '").append(url).append("' \\\n");
+            curl.append("curl -X POST '").append(shellQuote(url)).append("' \\\n");
 
             if (headers != null) {
                 headers.forEach((key, value) ->
-                    curl.append("  -H '").append(key).append(": ").append(value).append("' \\\n")
+                    curl.append("  -H '").append(shellQuote(key)).append(": ").append(shellQuote(value)).append("' \\\n")
                 );
             }
 
             if (body != null) {
-                curl.append("  -d '").append(body.replace("'", "'\\''")).append("'");
+                curl.append("  -d '").append(shellQuote(body)).append("'");
             }
 
             return curl.toString();

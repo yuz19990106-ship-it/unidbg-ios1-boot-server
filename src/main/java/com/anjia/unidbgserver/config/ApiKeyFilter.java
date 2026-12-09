@@ -1,5 +1,7 @@
 package com.anjia.unidbgserver.config;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 import org.springframework.web.filter.OncePerRequestFilter;
@@ -20,6 +22,7 @@ import java.security.MessageDigest;
  */
 @Component
 public class ApiKeyFilter extends OncePerRequestFilter {
+    private static final Logger log = LoggerFactory.getLogger(ApiKeyFilter.class);
     public static final String HEADER = "X-API-Key";
 
     private final byte[] expected;
@@ -27,6 +30,7 @@ public class ApiKeyFilter extends OncePerRequestFilter {
     public ApiKeyFilter(@Value("${application.security.api-key:}") String apiKey) {
         String k = apiKey == null ? "" : apiKey.trim();
         this.expected = k.isEmpty() ? null : k.getBytes(StandardCharsets.UTF_8);
+        log.info("[API-KEY-FILTER] initialized enabled={}", this.expected != null);
     }
 
     public boolean isEnabled() {
@@ -49,9 +53,12 @@ public class ApiKeyFilter extends OncePerRequestFilter {
         // 常量时间比较，避免通过响应时间逐字节猜测 key
         if (provided != null
                 && MessageDigest.isEqual(expected, provided.getBytes(StandardCharsets.UTF_8))) {
+            log.debug("[API-KEY-FILTER] authorized method={} uri={}", request.getMethod(), request.getRequestURI());
             chain.doFilter(request, response);
             return;
         }
+        log.warn("[API-KEY-FILTER] rejected unauthorized request method={} uri={} remote={} hasHeader={}",
+            request.getMethod(), request.getRequestURI(), request.getRemoteAddr(), provided != null);
         response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
         response.setContentType("application/json;charset=UTF-8");
         response.getWriter().write("{\"error\":\"unauthorized\",\"message\":\"missing or invalid " + HEADER + "\"}");

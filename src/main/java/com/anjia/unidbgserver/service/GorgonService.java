@@ -71,10 +71,8 @@ public class GorgonService {
                 if (nativeHeaders != null && nativeHeaders.containsKey("x-gorgon")) {
                     Map<String, String> merged = new LinkedHashMap<>(nativeHeaders);
                     if (!merged.containsKey("x-ss-stub")) {
-                        byte[] stubSource = b.length > 0
-                            ? b
-                            : ((url != null ? url : "") + merged.getOrDefault("x-khronos", "")).getBytes(StandardCharsets.UTF_8);
-                        merged.put("x-ss-stub", md5UpperHex(stubSource));
+                        // 对齐 16.0.0 HAR：x-ss-stub 为请求体原始字节的 MD5（空体为 MD5("") = D41D8CD98F00B204E9800998ECF8427E）
+                        merged.put("x-ss-stub", md5UpperHex(b));
                     }
                     String gorgonVal = merged.get("x-gorgon");
                     // 自检：16.0.0 原生 x-gorgon 必为 52 位十六进制、且以版本前缀 8404 开头。

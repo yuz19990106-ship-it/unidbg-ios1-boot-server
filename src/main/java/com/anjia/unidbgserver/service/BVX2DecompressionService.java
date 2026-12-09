@@ -4,10 +4,10 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
-import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
 import java.util.zip.DataFormatException;
+import java.util.zip.GZIPInputStream;
 import java.util.zip.Inflater;
 
 /**
@@ -20,6 +20,7 @@ import java.util.zip.Inflater;
 public class BVX2DecompressionService {
 
     private static final Logger log = LoggerFactory.getLogger(BVX2DecompressionService.class);
+    static final int MAX_DECOMPRESSED_CAP = 16 * 1024 * 1024;
 
     /**
      * 解压 BVX2 数据
@@ -28,11 +29,11 @@ public class BVX2DecompressionService {
      * @return 解压后的数据
      */
     public byte[] decompress(byte[] compressed) {
-        log.debug("尝试解压 BVX2 数据，长度: {}", compressed.length);
-
-        if (compressed.length < 4) {
+        if (compressed == null || compressed.length < 4) {
             throw new IllegalArgumentException("Data too short for BVX2 format");
         }
+
+        log.debug("尝试解压 BVX2 数据，长度: {}", compressed.length);
 
         // 显示前16字节
         StringBuilder hexStr = new StringBuilder();
@@ -51,6 +52,8 @@ public class BVX2DecompressionService {
                 log.info("✓ 使用 Raw DEFLATE 解压成功，大小: {}", result.length);
                 return result;
             }
+        } catch (IllegalStateException e) {
+            throw e;
         } catch (Exception e) {
             log.debug("Raw DEFLATE 失败: {}", e.getMessage());
             lastException = e;
@@ -63,6 +66,8 @@ public class BVX2DecompressionService {
                 log.info("✓ 使用 ZLIB DEFLATE 解压成功，大小: {}", result.length);
                 return result;
             }
+        } catch (IllegalStateException e) {
+            throw e;
         } catch (Exception e) {
             log.debug("ZLIB DEFLATE 失败: {}", e.getMessage());
             lastException = e;
@@ -75,6 +80,8 @@ public class BVX2DecompressionService {
                 log.info("✓ 使用 GZIP 解压成功，大小: {}", result.length);
                 return result;
             }
+        } catch (IllegalStateException e) {
+            throw e;
         } catch (Exception e) {
             log.debug("GZIP 失败: {}", e.getMessage());
             lastException = e;
@@ -91,6 +98,8 @@ public class BVX2DecompressionService {
                     log.info("✓ 跳过4字节头部后使用 Raw DEFLATE 解压成功，大小: {}", result.length);
                     return result;
                 }
+            } catch (IllegalStateException e) {
+                throw e;
             } catch (Exception e) {
                 log.debug("跳过头部后 DEFLATE 失败: {}", e.getMessage());
                 lastException = e;
@@ -109,54 +118,45 @@ public class BVX2DecompressionService {
      * 尝试使用 Raw DEFLATE 解压
      */
     private byte[] tryRawDeflate(byte[] data) throws DataFormatException {
-        Inflater inflater = new Inflater(true); // nowrap=true for raw DEFLATE
-        try {
-            inflater.setInput(data);
-
-            ByteArrayOutputStream outputStream = new ByteArrayOutputStream();
-            byte[] buffer = new byte[4096];
-
-            while (!inflater.finished()) {
-                int count = inflater.inflate(buffer);
-                if (count == 0) {
-                    break;
-                }
-                outputStream.write(buffer, 0, count);
-            }
-
-            byte[] result = outputStream.toByteArray();
-            if (result.length > 0) {
-                return result;
-            }
-
-            return null;
-        } finally {
-            inflater.end();
-        }
+        return tryInflate(data, true);
     }
 
     /**
      * 尝试使用 ZLIB DEFLATE 解压
      */
     private byte[] tryZlibDeflate(byte[] data) throws DataFormatException {
-        Inflater inflater = new Inflater(false); // nowrap=false for ZLIB
+        return tryInflate(data, false);
+    }
+
+    /**
+     * 通用 Inflater 解压逻辑，校验流完整性并限制最大解压字节数
+     */
+    private byte[] tryInflate(byte[] data, boolean nowrap) throws DataFormatException {
+        Inflater inflater = new Inflater(nowrap);
         try {
             inflater.setInput(data);
 
             ByteArrayOutputStream outputStream = new ByteArrayOutputStream();
             byte[] buffer = new byte[4096];
+            int totalBytes = 0;
 
             while (!inflater.finished()) {
                 int count = inflater.inflate(buffer);
                 if (count == 0) {
+                    if (inflater.needsInput() || inflater.needsDictionary()) {
+                        return null;
+                    }
                     break;
+                }
+                totalBytes += count;
+                if (totalBytes > MAX_DECOMPRESSED_CAP) {
+                    throw new IllegalStateException("Decompressed output exceeds safety cap");
                 }
                 outputStream.write(buffer, 0, count);
             }
 
-            byte[] result = outputStream.toByteArray();
-            if (result.length > 0) {
-                return result;
+            if (inflater.finished() && outputStream.size() > 0) {
+                return outputStream.toByteArray();
             }
 
             return null;
@@ -169,19 +169,26 @@ public class BVX2DecompressionService {
      * 尝试使用 GZIP 解压
      */
     private byte[] tryGzip(byte[] data) {
-        try {
-            java.io.ByteArrayInputStream bis = new java.io.ByteArrayInputStream(data);
-            java.util.zip.GZIPInputStream gis = new java.util.zip.GZIPInputStream(bis);
+        try (ByteArrayInputStream bis = new ByteArrayInputStream(data);
+             GZIPInputStream gis = new GZIPInputStream(bis)) {
             ByteArrayOutputStream outputStream = new ByteArrayOutputStream();
-
             byte[] buffer = new byte[4096];
+            int totalBytes = 0;
             int len;
-            while ((len = gis.read(buffer)) > 0) {
+            while ((len = gis.read(buffer)) != -1) {
+                if (len == 0) {
+                    continue;
+                }
+                totalBytes += len;
+                if (totalBytes > MAX_DECOMPRESSED_CAP) {
+                    throw new IllegalStateException("Decompressed output exceeds safety cap");
+                }
                 outputStream.write(buffer, 0, len);
             }
 
-            gis.close();
-            return outputStream.toByteArray();
+            return outputStream.size() > 0 ? outputStream.toByteArray() : null;
+        } catch (IllegalStateException e) {
+            throw e;
         } catch (Exception e) {
             return null;
         }

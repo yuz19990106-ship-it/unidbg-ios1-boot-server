@@ -51,9 +51,11 @@ public class UnidbgServerApplication {
         log.info("\n----------------------------------------------------------\n\t"
                 + "应用: \t\t{} 已启动!\n\t"
                 + "地址: \t\thttp://{}:{}{}\n\t"
+                + "接口文档: \thttp://{}:{}{}docs  (OpenAPI: http://{}:{}{}openapi.json)\n\t"
                 + "演示访问: \tcurl http://{}:{}{}api/tt-encrypt/encrypt (linux)\n\t"
                 + "演示访问: \thttp://{}:{}{}api/tt-encrypt/encrypt (windows: 浏览器直接打开)\n\t"
                 + "常见问题: \thttps://github.com/anjia0532/unidbg-boot-server/blob/main/QA.md\n\t"
+                + "调试日志: \tenabled={} (UNIDBG_DEBUG_LOG), level={}\n\t"
                 + "配置文件: \t{}\n----------------------------------------------------------",
             StringUtils.defaultIfBlank(env.getProperty(SPRING_APPLICATION_NAME), DEFAULT_APPLICATION_NAME),
             hostAddress,
@@ -65,6 +67,14 @@ public class UnidbgServerApplication {
             hostAddress,
             serverPort,
             contextPath,
+            hostAddress,
+            serverPort,
+            contextPath,
+            hostAddress,
+            serverPort,
+            contextPath,
+            env.getProperty("application.logging.enabled", "false"),
+            env.getProperty("logging.level.com.anjia.unidbgserver", "INFO"),
             profiles);
         log.info("\n----------------------------------------------------------\n");
     }

@@ -5,6 +5,7 @@ import com.anjia.unidbgserver.service.TTEncryptServiceWorker;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
@@ -57,7 +58,10 @@ public class BVX2Controller {
 
         try {
             String dataStr = request.get("data");
-            String encoding = request.getOrDefault("encoding", "base64");
+            String encoding = request.get("encoding");
+            if (encoding == null || encoding.trim().isEmpty()) {
+                encoding = "base64";
+            }
 
             if (dataStr == null || dataStr.isEmpty()) {
                 response.put("success", false);
@@ -83,6 +87,8 @@ public class BVX2Controller {
             try {
                 decompressed = bvx2DecompressionService.decompress(bvx2Data);
                 log.info("✓ 使用纯 Java 解压成功！原始大小: {}, 解压后: {}", bvx2Data.length, decompressed.length);
+            } catch (IllegalStateException e1) {
+                throw e1;
             } catch (Exception e1) {
                 log.warn("纯 Java 解压失败: {}, 尝试 unidbg...", e1.getMessage());
 
@@ -113,6 +119,11 @@ public class BVX2Controller {
 
             return ResponseEntity.ok(response);
 
+        } catch (IllegalStateException e) {
+            log.warn("BVX2 解压超出安全限制: {}", e.getMessage());
+            response.put("success", false);
+            response.put("error", e.getMessage());
+            return ResponseEntity.status(HttpStatus.PAYLOAD_TOO_LARGE).body(response);
         } catch (IllegalArgumentException e) {
             response.put("success", false);
             response.put("error", e.getMessage());
@@ -202,6 +213,8 @@ public class BVX2Controller {
             try {
                 decompressed = bvx2DecompressionService.decompress(bvx2Data);
                 log.info("✓ 使用纯 Java 解压成功！BVX2 大小: {}, 解压后: {}", bvx2Data.length, decompressed.length);
+            } catch (IllegalStateException e1) {
+                throw e1;
             } catch (Exception e1) {
                 log.warn("纯 Java 解压失败: {}, 尝试 unidbg...", e1.getMessage());
 
@@ -232,6 +245,11 @@ public class BVX2Controller {
 
             return ResponseEntity.ok(response);
 
+        } catch (IllegalStateException e) {
+            log.warn("TLV+BVX2 解压超出安全限制: {}", e.getMessage());
+            response.put("success", false);
+            response.put("error", e.getMessage());
+            return ResponseEntity.status(HttpStatus.PAYLOAD_TOO_LARGE).body(response);
         } catch (IllegalArgumentException e) {
             response.put("success", false);
             response.put("error", e.getMessage());

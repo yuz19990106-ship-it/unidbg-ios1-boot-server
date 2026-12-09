@@ -6,7 +6,9 @@ import org.slf4j.LoggerFactory;
 import com.anjia.unidbgserver.service.TTEncryptServiceWorker;
 import lombok.SneakyThrows;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
 import javax.annotation.Resource;
@@ -30,7 +32,7 @@ public class TTEncryptController {
      * body: 待签名的原始请求体（字符串或 JSON）
      * 返回: Base64 编码的签名结果
      */
-    @PostMapping(value = "encrypt", consumes = MediaType.TEXT_PLAIN_VALUE)
+    @PostMapping(value = "encrypt")
     public String encrypt(@RequestBody(required = false) String body) throws Exception {
         long t0 = System.currentTimeMillis();
         byte[] result = ttEncryptServiceWorker.ttEncrypt(null, body).get();
@@ -55,8 +57,11 @@ public class TTEncryptController {
      * body: Base64 编码的加密数据（即 encrypt 接口的输出）
      * 返回: 原始明文字符串
      */
-    @PostMapping(value = "decrypt", consumes = MediaType.TEXT_PLAIN_VALUE)
+    @PostMapping(value = "decrypt")
     public String decrypt(@RequestBody String body) throws Exception {
+        if (body == null || body.trim().isEmpty()) {
+            throw new IllegalArgumentException("body must not be empty");
+        }
         long t0 = System.currentTimeMillis();
         byte[] encrypted = Base64.getDecoder().decode(body.trim());
         byte[] plaintext = ttEncryptServiceWorker.ttDecrypt(encrypted).get();
@@ -74,8 +79,11 @@ public class TTEncryptController {
      * tc 协议格式: [2字节 "tc"] + [2字节版本] + [4字节元数据] + [bvx2 压缩数据]
      * 使用 Apple libcompression.dylib 进行解压
      */
-    @PostMapping(value = "tc-decrypt", consumes = MediaType.TEXT_PLAIN_VALUE)
+    @PostMapping(value = "tc-decrypt")
     public String tcDecrypt(@RequestBody String body) throws Exception {
+        if (body == null || body.trim().isEmpty()) {
+            throw new IllegalArgumentException("body must not be empty");
+        }
         long t0 = System.currentTimeMillis();
         byte[] encrypted = Base64.getDecoder().decode(body.trim());
         byte[] plaintext = ttEncryptServiceWorker.tcDecrypt(encrypted).get();
@@ -89,9 +97,7 @@ public class TTEncryptController {
      */
     @GetMapping(value = "tc-decrypt")
     public String tcDecryptGet(@RequestParam(required = false, defaultValue = "") String body) throws Exception {
-        byte[] encrypted = Base64.getDecoder().decode(body.trim());
-        byte[] plaintext = ttEncryptServiceWorker.tcDecrypt(encrypted).get();
-        return new String(plaintext, StandardCharsets.UTF_8);
+        return tcDecrypt(body);
     }
 
     /**
@@ -104,8 +110,11 @@ public class TTEncryptController {
      * - 算法: AES-128-CTR
      * - 结果: Protobuf 二进制数据
      */
-    @PostMapping(value = "ac-response-decrypt", consumes = MediaType.TEXT_PLAIN_VALUE)
+    @PostMapping(value = "ac-response-decrypt")
     public String acResponseDecrypt(@RequestBody String body) throws Exception {
+        if (body == null || body.trim().isEmpty()) {
+            throw new IllegalArgumentException("body must not be empty");
+        }
         String base64Data = body.trim();
         log.info("ac-response-decrypt request, base64 length={}", base64Data.length());
 
@@ -129,8 +138,11 @@ public class TTEncryptController {
      * body: Base64 编码的 bvx2 压缩数据
      * 返回: 解压后的原始数据（Base64 编码）
      */
-    @PostMapping(value = "bvx2-decompress", consumes = MediaType.TEXT_PLAIN_VALUE)
+    @PostMapping(value = "bvx2-decompress")
     public String bvx2Decompress(@RequestBody String body) throws Exception {
+        if (body == null || body.trim().isEmpty()) {
+            throw new IllegalArgumentException("body must not be empty");
+        }
         byte[] compressed = Base64.getDecoder().decode(body.trim());
         byte[] decompressed = ttEncryptServiceWorker.decompressBVX2(compressed).get();
         log.info("bvx2-decompress compressed.len={}, decompressed.len={}", compressed.length, decompressed.length);
@@ -143,5 +155,12 @@ public class TTEncryptController {
     @GetMapping(value = "bvx2-decompress")
     public String bvx2DecompressGet(@RequestParam(required = false, defaultValue = "") String body) throws Exception {
         return bvx2Decompress(body);
+    }
+
+    @ExceptionHandler(IllegalArgumentException.class)
+    public ResponseEntity<String> handleIllegalArgument(IllegalArgumentException e) {
+        return ResponseEntity.status(HttpStatus.BAD_REQUEST)
+            .contentType(MediaType.TEXT_PLAIN)
+            .body("Bad Request: " + e.getMessage());
     }
 }

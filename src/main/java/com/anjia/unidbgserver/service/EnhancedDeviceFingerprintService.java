@@ -1,5 +1,7 @@
 package com.anjia.unidbgserver.service;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 
 import java.util.UUID;
@@ -12,6 +14,8 @@ import java.util.Map;
  */
 @Service
 public class EnhancedDeviceFingerprintService {
+
+    private static final Logger log = LoggerFactory.getLogger(EnhancedDeviceFingerprintService.class);
 
     // KeyChain模拟存储
     private final Map<String, Object> keyChainStorage = new ConcurrentHashMap<>();
@@ -62,31 +66,23 @@ public class EnhancedDeviceFingerprintService {
     private void initializeKeyChain() {
         keyChainStorage.put("com.bytedance.safeguard.service", generateSafeguardData());
         keyChainStorage.put("kBDCommonClientABStorageManagerServerSettingFeatureUserDefaultKey", "{}");
-        System.out.println("[EnhancedDeviceFingerprint] KeyChain存储初始化完成");
+        log.info("[EnhancedDeviceFingerprint] KeyChain存储初始化完成");
     }
 
     public String generateIDFV() {
-        String stored = (String) keyChainStorage.get("IDFV");
-        if (stored != null) {
-            return stored;
-        }
-
-        String idfv = UUID.randomUUID().toString().toUpperCase();
-        keyChainStorage.put("IDFV", idfv);
-        System.out.println("[EnhancedDeviceFingerprint] 生成新的IDFV: " + idfv);
-        return idfv;
+        return (String) keyChainStorage.computeIfAbsent("IDFV", k -> {
+            String idfv = UUID.randomUUID().toString().toUpperCase();
+            log.info("[EnhancedDeviceFingerprint] 生成新的IDFV: {}", idfv);
+            return idfv;
+        });
     }
 
     public String generateOpenUDID() {
-        String stored = (String) keyChainStorage.get("OpenUDID");
-        if (stored != null) {
-            return stored;
-        }
-
-        String openudid = UUID.randomUUID().toString().replace("-", "").toLowerCase();
-        keyChainStorage.put("OpenUDID", openudid);
-        System.out.println("[EnhancedDeviceFingerprint] 生成新的OpenUDID: " + openudid);
-        return openudid;
+        return (String) keyChainStorage.computeIfAbsent("OpenUDID", k -> {
+            String openudid = UUID.randomUUID().toString().replace("-", "").toLowerCase();
+            log.info("[EnhancedDeviceFingerprint] 生成新的OpenUDID: {}", openudid);
+            return openudid;
+        });
     }
 
     public String generateClientUDID() {
@@ -136,11 +132,8 @@ public class EnhancedDeviceFingerprintService {
         fingerprint.setDeviceId(baseId + (long)(Math.random() * 9999999999L));
         fingerprint.setInstallId(fingerprint.getDeviceId() + 4096);
 
-        System.out.println("[EnhancedDeviceFingerprint] 生成完整设备指纹:");
-        System.out.println("  IDFV: " + fingerprint.getIdfv());
-        System.out.println("  OpenUDID: " + fingerprint.getOpenudid());
-        System.out.println("  ClientUDID: " + fingerprint.getClientudid());
-        System.out.println("  Device ID: " + fingerprint.getDeviceId());
+        log.info("[EnhancedDeviceFingerprint] 生成完整设备指纹: IDFV={}, OpenUDID={}, ClientUDID={}, Device ID={}",
+                fingerprint.getIdfv(), fingerprint.getOpenudid(), fingerprint.getClientudid(), fingerprint.getDeviceId());
 
         return fingerprint;
     }
@@ -148,6 +141,6 @@ public class EnhancedDeviceFingerprintService {
     public void resetFingerprint() {
         keyChainStorage.remove("IDFV");
         keyChainStorage.remove("OpenUDID");
-        System.out.println("[EnhancedDeviceFingerprint] 设备指纹已重置");
+        log.info("[EnhancedDeviceFingerprint] 设备指纹已重置");
     }
 }

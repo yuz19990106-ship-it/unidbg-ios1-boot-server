@@ -81,6 +81,45 @@ public class LocationEncryptController {
     }
 
     /**
+     * 解密 location 数据（Base64 + XOR 0x9d）
+     * POST /api/location/decrypt
+     */
+    @PostMapping("/decrypt")
+    public ResponseEntity<Map<String, Object>> decryptLocationData(@RequestBody(required = false) String encryptedBase64) {
+        Map<String, Object> result = new HashMap<>();
+
+        if (encryptedBase64 == null || encryptedBase64.trim().isEmpty()) {
+            result.put("success", false);
+            result.put("error", "Encrypted Base64 payload must not be blank");
+            return ResponseEntity.badRequest().body(result);
+        }
+
+        try {
+            log.info("收到 location 解密请求");
+
+            long startTime = System.currentTimeMillis();
+            String decrypted = locationEncryptService.decryptLocationData(encryptedBase64.trim());
+            long duration = System.currentTimeMillis() - startTime;
+
+            result.put("success", true);
+            result.put("decrypted", decrypted);
+            result.put("duration_ms", duration);
+            log.info("解密成功，耗时 {} ms", duration);
+            return ResponseEntity.ok(result);
+        } catch (IllegalArgumentException e) {
+            result.put("success", false);
+            result.put("error", e.getMessage());
+            log.warn("解密参数无效: {}", e.getMessage());
+            return ResponseEntity.badRequest().body(result);
+        } catch (Exception e) {
+            result.put("success", false);
+            result.put("error", e.getMessage());
+            log.error("解密异常", e);
+            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(result);
+        }
+    }
+
+    /**
      * base64 编码（对应 BDLEncryptUtil.base64StringWithDictionary）
      * POST /api/location/base64
      */

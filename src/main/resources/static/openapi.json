@@ -1,0 +1,552 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "unidbg-ios-boot-server API",
+    "version": "16.0.0",
+    "description": "基于 Spring Boot + unidbg-ios 0.9.9 的豆包 iOS 16.0.0 原生签名与加解密服务接口文档。支持在线调试与一键导出至 Apifox / Postman。"
+  },
+  "servers": [
+    {
+      "url": "http://127.0.0.1:9999",
+      "description": "本地默认服务"
+    }
+  ],
+  "components": {
+    "securitySchemes": {
+      "ApiKeyAuth": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-API-Key",
+        "description": "配置环境变量 UNIDBG_API_KEY 后生效；*/health 与 */ready 自动放行。"
+      }
+    }
+  },
+  "tags": [
+    { "name": "Unified", "description": "统一门面：一站式请求构造、健康探活与引擎诊断" },
+    { "name": "Gorgon", "description": "MetaSec 原生六元组签名（x-gorgon / x-argus / x-ladon / x-medusa / x-helios / x-khronos）" },
+    { "name": "Turing", "description": "单独签发新鲜 x-argus 令牌" },
+    { "name": "TTEncrypt", "description": "原生 0xBD01 AES-256-GCM 加解密、TC 帧解密、AC 响应解密与 libcompression 解压" },
+    { "name": "Location", "description": "定位字典加密（原生 BDLEncryptUtil / XOR 0x9d）" },
+    { "name": "Signature", "description": "纯 Java AWS Signature V4（TTTopSignature）" },
+    { "name": "BVX2", "description": "BVX2 / GZIP / ZLIB / TLV 数据解压" },
+    { "name": "EnhancedDevice", "description": "iOS 仿真设备指纹与设备注册测试" }
+  ],
+  "paths": {
+    "/api/unified/request": {
+      "post": {
+        "tags": ["Unified"],
+        "summary": "一站式签名并真实发送请求",
+        "description": "串行编排定位加密（BDLEncryptUtil）+ MetaSec 签名族（MSManagerML）+ AWS V4 签名，默认直接向目标 url 发送真实 HTTP 请求并返回 upstream 响应（传 send: false 可仅生成不发送）。",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "example": {
+                "method": "POST",
+                "url": "https://api.doubao.com/v1/chat/send?aid=482431&conversation_id=123",
+                "body": "{\"message\":\"你好，豆包！\"}",
+                "headers": {},
+                "send": true,
+                "locationData": {
+                  "status": {
+                    "restricted_mode": 2,
+                    "permission": 30,
+                    "is_bluetooth_open": true,
+                    "system_region": "CN"
+                  },
+                  "timestamp": 1786212669
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": { "description": "发送成功，返回 upstream 真实响应、headers、locinfo 与 curlCommand" },
+          "400": { "description": "缺少 url 或字段类型非法" },
+          "500": { "description": "签名或上游请求异常" }
+        }
+      }
+    },
+    "/api/unified/share": {
+      "post": {
+        "tags": ["Unified"],
+        "summary": "生成会话分享链接（/im/message/share/save）",
+        "description": "自动拼装 /im/message/share/save 请求体并完成 MetaSec + AWS V4 签名；默认发送真实请求并解析返回 share_url、qr_code_url 与 share_id（可通过 headers 传入 Cookie，或传 send: false 仅签名不发送）。",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "example": {
+                "conv_id": "38448569884954626",
+                "message_id_list": [
+                  "64079914664965634",
+                  "64079914664969986"
+                ],
+                "enable_generate_title": true,
+                "is_allow_seo": false,
+                "share_total_conversation": false,
+                "url": "https://api0-normal-hl.doubao.com/im/message/share/save?aid=482431&version_name=16.0.0&update_version_code=16000047&device_platform=iphone",
+                "headers": {},
+                "send": true
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": { "description": "成功，返回 upstream 真实响应及解析出的 share_url / qr_code_url / share_id" },
+          "400": { "description": "缺少 conv_id 或 message_id_list 参数非法" },
+          "500": { "description": "签名或上游请求异常" }
+        }
+      }
+    },
+    "/api/unified/gorgon": {
+      "post": {
+        "tags": ["Unified"],
+        "summary": "生成 MetaSec 签名头（JSON 入参）",
+        "description": "仅生成 Gorgon / MetaSec 签名族，支持 body 为空或 null。",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "example": {
+                "url": "https://api.doubao.com/v1/test?aid=482431",
+                "body": "{\"test\":\"data\"}"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": { "description": "签名成功" },
+          "400": { "description": "URL 不能为空" }
+        }
+      }
+    },
+    "/api/unified/location": {
+      "post": {
+        "tags": ["Unified"],
+        "summary": "加密定位字典（locinfo）",
+        "description": "优先调用 16.0.0 IPA 原生 BDLEncryptUtil 加密定位字典 JSON。",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "example": {
+                "status": { "permission": 30, "system_region": "CN" },
+                "timestamp": 1786212669
+              }
+            }
+          }
+        },
+        "responses": { "200": { "description": "返回加密后的 locinfo Base64 字符串" } }
+      }
+    },
+    "/api/unified/health": {
+      "get": {
+        "tags": ["Unified"],
+        "summary": "服务健康检查与引擎诊断",
+        "description": "始终放行（免 API Key），返回功能清单与 GraceIpaEngine 诊断信息。",
+        "responses": { "200": { "description": "服务运行中" } }
+      }
+    },
+    "/api/unified/ready": {
+      "get": {
+        "tags": ["Unified"],
+        "summary": "就绪探针（Docker / Nginx 健康检查）",
+        "description": "模拟器已加载且未触发 maxRequests 轮换时返回 200，否则返回 503。",
+        "responses": {
+          "200": { "description": "已就绪" },
+          "503": { "description": "未就绪或待轮换重启" }
+        }
+      }
+    },
+    "/api/unified/stats": {
+      "get": {
+        "tags": ["Unified"],
+        "summary": "算法清单与引擎调用统计",
+        "responses": { "200": { "description": "返回算法列表与调用计数" } }
+      }
+    },
+    "/api/unified/example": {
+      "get": {
+        "tags": ["Unified"],
+        "summary": "获取统一请求示例与 curl 模板",
+        "responses": { "200": { "description": "返回示例请求体" } }
+      }
+    },
+    "/api/gorgon/sign": {
+      "post": {
+        "tags": ["Gorgon"],
+        "summary": "生成签名头（支持原始二进制请求体）",
+        "description": "直接按原始字节签名，避免二进制请求体（tc / ttEncrypt）被 UTF-8 破坏。响应头 X-Sign-Mode 标识 NATIVE / NATIVE_DEGRADED / JAVA_FALLBACK。",
+        "parameters": [
+          { "name": "url", "in": "query", "required": true, "schema": { "type": "string" }, "example": "https://api.doubao.com/v1/test?aid=482431", "description": "完整目标 URL（建议携带 aid=482431）" },
+          { "name": "cookie", "in": "query", "required": false, "schema": { "type": "string" }, "description": "可选 Cookie（仅 Java 降级路径使用；日志中会自动脱敏）" }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": { "example": "{\"test\":\"data\"}" },
+            "application/octet-stream": { "example": "raw binary bytes" }
+          }
+        },
+        "responses": { "200": { "description": "返回 x-gorgon / x-khronos / x-argus / x-ladon / x-medusa / x-helios / x-ss-stub" } }
+      },
+      "get": {
+        "tags": ["Gorgon"],
+        "summary": "快速生成签名头（GET 调试）",
+        "parameters": [
+          { "name": "url", "in": "query", "required": true, "schema": { "type": "string" }, "example": "https://api.doubao.com/v1/test?aid=482431" },
+          { "name": "body", "in": "query", "required": false, "schema": { "type": "string" }, "example": "{\"test\":1}" },
+          { "name": "cookie", "in": "query", "required": false, "schema": { "type": "string" } }
+        ],
+        "responses": { "200": { "description": "返回签名头 JSON 与 X-Sign-Mode 响应头" } }
+      }
+    },
+    "/api/turing/argus": {
+      "post": {
+        "tags": ["Turing"],
+        "summary": "生成新鲜 x-argus 令牌（POST）",
+        "description": "支持 application/json、text/plain 与 application/octet-stream（原始字节）请求体，按原始字节参与签名。",
+        "parameters": [
+          { "name": "url", "in": "query", "required": true, "schema": { "type": "string" }, "example": "https://api.doubao.com/v1/test?aid=482431" }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": { "example": "{\"hello\":\"world\"}" },
+            "text/plain": { "example": "{\"hello\":\"world\"}" },
+            "application/octet-stream": { "example": "raw binary bytes" }
+          }
+        },
+        "responses": { "200": { "description": "纯文本 x-argus 值" } }
+      },
+      "get": {
+        "tags": ["Turing"],
+        "summary": "生成新鲜 x-argus 令牌（GET 调试）",
+        "parameters": [
+          { "name": "url", "in": "query", "required": true, "schema": { "type": "string" }, "example": "https://api.doubao.com/v1/test?aid=482431" },
+          { "name": "body", "in": "query", "required": false, "schema": { "type": "string" }, "example": "hello" }
+        ],
+        "responses": { "200": { "description": "纯文本 x-argus 值" } }
+      }
+    },
+    "/api/tt-encrypt/encrypt": {
+      "post": {
+        "tags": ["TTEncrypt"],
+        "summary": "加密请求体（原生 0xBD01 AES-256-GCM）",
+        "description": "支持灵活 Content-Type（text/plain、application/json、application/octet-stream 等任意类型）。",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "text/plain": { "example": "hello_doubao_16" },
+            "application/json": { "example": "{\"hello\":\"doubao_16\"}" },
+            "application/octet-stream": { "example": "raw binary bytes" }
+          }
+        },
+        "responses": {
+          "200": { "description": "Base64 编码的密文" },
+          "400": { "description": "无效请求体（空请求体或输入格式非法）" }
+        }
+      },
+      "get": {
+        "tags": ["TTEncrypt"],
+        "summary": "加密请求体（GET 快速测试）",
+        "parameters": [
+          { "name": "body", "in": "query", "required": false, "schema": { "type": "string" }, "example": "hello_doubao_16" }
+        ],
+        "responses": { "200": { "description": "Base64 编码的密文" } }
+      }
+    },
+    "/api/tt-encrypt/decrypt": {
+      "post": {
+        "tags": ["TTEncrypt"],
+        "summary": "解密 0xBD01 / 0x01BD 密文",
+        "description": "传入 /api/tt-encrypt/encrypt 输出的 Base64 密文，还原 UTF-8 明文；支持灵活 Content-Type（text/plain、application/json、application/octet-stream 等）。",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "text/plain": { "example": "（粘贴 /api/tt-encrypt/encrypt 返回的 Base64）" },
+            "application/json": { "example": "（粘贴 /api/tt-encrypt/encrypt 返回的 Base64）" },
+            "application/octet-stream": { "example": "raw binary bytes" }
+          }
+        },
+        "responses": {
+          "200": { "description": "解密后的明文字符串" },
+          "400": { "description": "无效 Base64、空请求体或非法头部魔数" }
+        }
+      }
+    },
+    "/api/tt-encrypt/tc-decrypt": {
+      "post": {
+        "tags": ["TTEncrypt"],
+        "summary": "解密 tc 协议帧（POST）",
+        "description": "格式：[2B 'tc'] + [2B 版本] + [4B 元数据] + [BVX2/LZFSE/DEFLATE 压缩数据]，输入 Base64；支持灵活 Content-Type（text/plain、application/json、application/octet-stream 等）。",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "text/plain": { "example": "dGMFEAAAAAGrVkosUrJSys8uUaoFAA==" },
+            "application/json": { "example": "dGMFEAAAAAGrVkosUrJSys8uUaoFAA==" },
+            "application/octet-stream": { "example": "raw binary bytes" }
+          }
+        },
+        "responses": {
+          "200": { "description": "解压后的明文字符串" },
+          "400": { "description": "无效 Base64、空请求体或非法头部魔数" }
+        }
+      },
+      "get": {
+        "tags": ["TTEncrypt"],
+        "summary": "解密 tc 协议帧（GET）",
+        "parameters": [
+          { "name": "body", "in": "query", "required": true, "schema": { "type": "string" }, "example": "dGMFEAAAAAGrVkosUrJSys8uUaoFAA==" }
+        ],
+        "responses": { "200": { "description": "解压后的明文字符串" } }
+      }
+    },
+    "/api/tt-encrypt/ac-response-decrypt": {
+      "post": {
+        "tags": ["TTEncrypt"],
+        "summary": "解密 log.snssdk.com 0xac00 响应（POST）",
+        "description": "AES-128-CTR 解密 0xac00 响应体，返回 Protobuf 十六进制字符串；支持灵活 Content-Type（text/plain、application/json、application/octet-stream 等）。",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "text/plain": { "example": "rAAUABERERERERERERERERERERERERERIiIiIiIiIiIiIiIiIiIiIg==" },
+            "application/json": { "example": "rAAUABERERERERERERERERERERERERERIiIiIiIiIiIiIiIiIiIiIg==" },
+            "application/octet-stream": { "example": "raw binary bytes" }
+          }
+        },
+        "responses": {
+          "200": { "description": "解密后的十六进制字符串" },
+          "400": { "description": "无效 Base64、空请求体或非法头部魔数" }
+        }
+      },
+      "get": {
+        "tags": ["TTEncrypt"],
+        "summary": "解密 log.snssdk.com 0xac00 响应（GET）",
+        "parameters": [
+          { "name": "body", "in": "query", "required": true, "schema": { "type": "string" }, "example": "rAAUABERERERERERERERERERERERERERIiIiIiIiIiIiIiIiIiIiIg==" }
+        ],
+        "responses": { "200": { "description": "解密后的十六进制字符串" } }
+      }
+    },
+    "/api/tt-encrypt/bvx2-decompress": {
+      "post": {
+        "tags": ["TTEncrypt"],
+        "summary": "原生 libcompression 解压 BVX2 / ZLIB（POST）",
+        "description": "支持灵活 Content-Type（text/plain、application/json、application/octet-stream 等）。",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "text/plain": { "example": "eJyrVkosUrJSys8uUaoFAA+mA1w=" },
+            "application/json": { "example": "eJyrVkosUrJSys8uUaoFAA+mA1w=" },
+            "application/octet-stream": { "example": "raw binary bytes" }
+          }
+        },
+        "responses": {
+          "200": { "description": "解压后的 Base64 字符串" },
+          "400": { "description": "无效 Base64、空请求体或非法头部魔数" }
+        }
+      },
+      "get": {
+        "tags": ["TTEncrypt"],
+        "summary": "原生 libcompression 解压 BVX2 / ZLIB（GET）",
+        "parameters": [
+          { "name": "body", "in": "query", "required": true, "schema": { "type": "string" }, "example": "eJyrVkosUrJSys8uUaoFAA+mA1w=" }
+        ],
+        "responses": { "200": { "description": "解压后的 Base64 字符串" } }
+      }
+    },
+    "/api/location/encrypt": {
+      "post": {
+        "tags": ["Location"],
+        "summary": "定位 JSON 加密（XOR 0x9d + Base64）",
+        "requestBody": {
+          "required": true,
+          "content": { "text/plain": { "example": "{\"permission\":30,\"system_region\":\"CN\"}" } }
+        },
+        "responses": { "200": { "description": "返回 encrypted 与 duration_ms" } }
+      }
+    },
+    "/api/location/base64": {
+      "post": {
+        "tags": ["Location"],
+        "summary": "定位字典加密（优先原生 BDLEncryptUtil）",
+        "requestBody": {
+          "required": true,
+          "content": { "text/plain": { "example": "{\"permission\":30,\"system_region\":\"CN\"}" } }
+        },
+        "responses": { "200": { "description": "返回 encoded 与 duration_ms" } }
+      }
+    },
+    "/api/location/decrypt": {
+      "post": {
+        "tags": ["Location"],
+        "summary": "解密定位数据（Base64 + XOR 0x9d）",
+        "description": "解密 /api/location/encrypt 或 /api/location/base64 产出的 Base64 字符串，还原原始 JSON。",
+        "requestBody": {
+          "required": true,
+          "content": { "text/plain": { "example": "5r/t+O/w9O7u9PLzv6eureA=" } }
+        },
+        "responses": {
+          "200": { "description": "返回 decrypted 与 duration_ms" },
+          "400": { "description": "无效 Base64 或空请求体" }
+        }
+      }
+    },
+    "/api/location/health": {
+      "get": {
+        "tags": ["Location"],
+        "summary": "定位服务健康检查",
+        "responses": { "200": { "description": "running" } }
+      }
+    },
+    "/api/signature/generate": {
+      "post": {
+        "tags": ["Signature"],
+        "summary": "生成 AWS Signature V4 签名与授权头",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "example": {
+                "method": "POST",
+                "uri": "/api/endpoint",
+                "queryParams": { "a": "1" },
+                "headers": { "host": "api.doubao.com", "content-type": "application/json" },
+                "payload": "{\"key\":\"value\"}"
+              }
+            }
+          }
+        },
+        "responses": { "200": { "description": "返回 signature、authorization 与 dateTime" } }
+      }
+    },
+    "/api/signature/authorization": {
+      "post": {
+        "tags": ["Signature"],
+        "summary": "仅生成 AWS V4 Authorization 头",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "example": {
+                "method": "POST",
+                "uri": "/api/endpoint",
+                "headers": { "host": "api.doubao.com" },
+                "payload": "{}"
+              }
+            }
+          }
+        },
+        "responses": { "200": { "description": "返回 authorization 与 dateTime" } }
+      }
+    },
+    "/api/signature/config": {
+      "post": {
+        "tags": ["Signature"],
+        "summary": "动态更新全局 AWS V4 密钥与区域（需开启 API Key）",
+        "description": "原子更新 accessKey / secretKey / regionName / serviceName；未配置 UNIDBG_API_KEY 时返回 403。",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "example": {
+                "accessKey": "AKIAIOSFODNN7EXAMPLE",
+                "secretKey": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+                "regionName": "cn-north-1",
+                "serviceName": "execute-api"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": { "description": "更新成功" },
+          "403": { "description": "未启用 UNIDBG_API_KEY 鉴权" }
+        }
+      }
+    },
+    "/api/signature/health": {
+      "get": {
+        "tags": ["Signature"],
+        "summary": "AWS V4 签名服务健康检查",
+        "responses": { "200": { "description": "running" } }
+      }
+    },
+    "/api/bvx2/decompress": {
+      "post": {
+        "tags": ["BVX2"],
+        "summary": "解压 BVX2 / GZIP / ZLIB 数据",
+        "description": "先走纯 Java（含 16MB 安全上限与完整性校验），失败后自动回退 unidbg + libcompression。",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "example": {
+                "data": "H4sIAAAAAAAA/6tWykjNyclXslJKqizSUUpJrQQAZo+5XBUAAAA=",
+                "encoding": "base64"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": { "description": "返回 decompressed 与 decompressedHex" },
+          "413": { "description": "解压结果超过 16MB 安全上限（已直接拦截，不再回退模拟器）" }
+        }
+      }
+    },
+    "/api/bvx2/decompress-tlv": {
+      "post": {
+        "tags": ["BVX2"],
+        "summary": "解压 TLV + BVX2 数据",
+        "description": "解析 Tag (0x02 / 0x12) + 单字节或 Varint 长度后解压载荷。",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "example": {
+                "data": "AikfiwgAAAAAAAA/6tWykjNyclXslJKqizSUUpJrQQAZo+5XBUAAAA="
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": { "description": "返回 tlvTag、tlvLength 与解压内容" },
+          "413": { "description": "解压结果超过 16MB 安全上限（已直接拦截，不再回退模拟器）" }
+        }
+      }
+    },
+    "/api/bvx2/health": {
+      "get": {
+        "tags": ["BVX2"],
+        "summary": "BVX2 解压服务健康检查",
+        "responses": { "200": { "description": "ok" } }
+      }
+    },
+    "/api/enhanced/fingerprint": {
+      "get": {
+        "tags": ["EnhancedDevice"],
+        "summary": "生成 iOS 仿真设备指纹",
+        "responses": { "200": { "description": "返回 idfv / openudid / clientudid / device_id / install_id" } }
+      }
+    },
+    "/api/enhanced/register": {
+      "post": {
+        "tags": ["EnhancedDevice"],
+        "summary": "生成指纹、加密签名并真实发送设备注册请求",
+        "description": "真实 POST 到 https://api5-normal-gl.doubao.com/service/2/device_register/ 并返回 upstream 响应状态码、响应头与响应体。",
+        "responses": {
+          "200": { "description": "已发送，返回 upstream 真实响应与指纹摘要" },
+          "500": { "description": "构造或发送失败" }
+        }
+      }
+    },
+    "/api/enhanced/reset": {
+      "post": {
+        "tags": ["EnhancedDevice"],
+        "summary": "重置当前缓存的 IDFV / OpenUDID",
+        "responses": { "200": { "description": "重置成功" } }
+      }
+    }
+  }
+}

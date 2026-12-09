@@ -1,0 +1,1099 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>unidbg-ios-boot-server · 本地接口文档与调试台</title>
+<style>
+  :root {
+    --bg: #0f172a;
+    --panel: #1e293b;
+    --panel-2: #162033;
+    --border: #334155;
+    --text: #f1f5f9;
+    --muted: #94a3b8;
+    --accent: #3b82f6;
+    --accent-hover: #2563eb;
+    --ok: #10b981;
+    --warn: #f59e0b;
+    --err: #ef4444;
+    --code-bg: #0b1220;
+    --get-bg: rgba(16, 185, 129, 0.16);
+    --get-fg: #34d399;
+    --post-bg: rgba(59, 130, 246, 0.18);
+    --post-fg: #60a5fa;
+  }
+  body.light {
+    --bg: #f8fafc;
+    --panel: #ffffff;
+    --panel-2: #f1f5f9;
+    --border: #e2e8f0;
+    --text: #0f172a;
+    --muted: #64748b;
+    --accent: #2563eb;
+    --accent-hover: #1d4ed8;
+    --code-bg: #f8fafc;
+    --get-bg: rgba(16, 185, 129, 0.12);
+    --get-fg: #059669;
+    --post-bg: rgba(37, 99, 235, 0.12);
+    --post-fg: #2563eb;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    height: 100vh;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    font-size: 13px;
+  }
+  code, pre, textarea, .mono {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+  .topbar {
+    height: 54px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 0 16px;
+    flex-shrink: 0;
+  }
+  .brand {
+    font-weight: 700;
+    font-size: 15px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    white-space: nowrap;
+  }
+  .brand .ver {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: var(--post-bg);
+    color: var(--post-fg);
+  }
+  .top-inputs {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex: 1;
+    min-width: 0;
+  }
+  .field-inline {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 4px 8px;
+  }
+  .field-inline label {
+    font-size: 11px;
+    color: var(--muted);
+    white-space: nowrap;
+  }
+  .field-inline input {
+    background: transparent;
+    border: none;
+    color: var(--text);
+    outline: none;
+    font-size: 12px;
+    width: 170px;
+  }
+  .status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .status-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--muted);
+  }
+  .status-dot.ok { background: var(--ok); }
+  .status-dot.err { background: var(--err); }
+  .btn {
+    border: 1px solid var(--border);
+    background: var(--panel-2);
+    color: var(--text);
+    padding: 6px 11px;
+    border-radius: 6px;
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .btn:hover { border-color: var(--accent); }
+  .btn-primary {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #fff;
+  }
+  .btn-primary:hover { background: var(--accent-hover); }
+
+  .main {
+    flex: 1;
+    display: flex;
+    min-height: 0;
+  }
+  .sidebar {
+    width: 310px;
+    background: var(--panel);
+    border-right: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    flex-shrink: 0;
+  }
+  .search-box {
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--border);
+  }
+  .search-box input {
+    width: 100%;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 7px 10px;
+    color: var(--text);
+    font-size: 12.5px;
+    outline: none;
+  }
+  .search-box input:focus { border-color: var(--accent); }
+  .nav-list {
+    flex: 1;
+    overflow-y: auto;
+    padding: 8px;
+  }
+  .tag-group { margin-bottom: 10px; }
+  .tag-title {
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--muted);
+    padding: 6px 8px 4px;
+    display: flex;
+    justify-content: space-between;
+  }
+  .ep-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 8px;
+    border-radius: 6px;
+    cursor: pointer;
+    margin-bottom: 2px;
+    border: 1px solid transparent;
+  }
+  .ep-item:hover { background: var(--panel-2); }
+  .ep-item.active {
+    background: var(--panel-2);
+    border-color: var(--accent);
+  }
+  .method {
+    font-size: 10px;
+    font-weight: 700;
+    padding: 2px 5px;
+    border-radius: 4px;
+    min-width: 40px;
+    text-align: center;
+    text-transform: uppercase;
+  }
+  .method.get { background: var(--get-bg); color: var(--get-fg); }
+  .method.post { background: var(--post-bg); color: var(--post-fg); }
+  .ep-meta { min-width: 0; flex: 1; }
+  .ep-path {
+    font-size: 12px;
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .ep-sum {
+    font-size: 11px;
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .workspace {
+    flex: 1;
+    overflow-y: auto;
+    padding: 20px 24px 40px;
+    min-width: 0;
+  }
+  .ep-header {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin-bottom: 8px;
+  }
+  .ep-header .method { font-size: 12px; padding: 4px 9px; }
+  .ep-header .full-path { font-size: 16px; font-weight: 700; }
+  .ep-desc {
+    color: var(--muted);
+    font-size: 13px;
+    margin-bottom: 16px;
+    line-height: 1.55;
+  }
+  .grid-2 {
+    display: grid;
+    grid-template-columns: 1.05fr 1fr;
+    gap: 16px;
+    align-items: start;
+  }
+  @media (max-width: 1050px) { .grid-2 { grid-template-columns: 1fr; } }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 14px 16px;
+    margin-bottom: 14px;
+  }
+  .card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 10px;
+    gap: 8px;
+  }
+  .card-title { font-size: 13px; font-weight: 700; }
+  .param-row {
+    display: grid;
+    grid-template-columns: 130px 1fr;
+    gap: 8px;
+    align-items: center;
+    margin-bottom: 8px;
+  }
+  .param-name { font-size: 12px; font-weight: 600; }
+  .param-name .req { color: var(--err); margin-left: 2px; }
+  .input, select, textarea {
+    width: 100%;
+    background: var(--code-bg);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    color: var(--text);
+    padding: 7px 9px;
+    font-size: 12px;
+    outline: none;
+  }
+  .input:focus, select:focus, textarea:focus { border-color: var(--accent); }
+  textarea { min-height: 150px; resize: vertical; line-height: 1.5; }
+  pre {
+    background: var(--code-bg);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 10px 12px;
+    overflow-x: auto;
+    font-size: 12px;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    word-break: break-all;
+  }
+  .resp-meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 10px;
+    font-size: 12px;
+  }
+  .pill {
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+  }
+  .pill.ok { color: var(--ok); border-color: var(--ok); }
+  .pill.warn { color: var(--warn); border-color: var(--warn); }
+  .pill.err { color: var(--err); border-color: var(--err); }
+  .resp-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12px;
+  }
+  .resp-table td, .resp-table th {
+    text-align: left;
+    padding: 6px 8px;
+    border-bottom: 1px solid var(--border);
+  }
+  .resp-table th { color: var(--muted); font-weight: 600; }
+  .history-item {
+    display: flex;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 5px 8px;
+    border-radius: 6px;
+    font-size: 11.5px;
+    background: var(--panel-2);
+    margin-bottom: 5px;
+  }
+  .nav-tabs {
+    display: inline-flex;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 2px;
+    gap: 2px;
+  }
+  .nav-tab {
+    border: none;
+    background: transparent;
+    color: var(--muted);
+    padding: 4px 11px;
+    border-radius: 5px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .nav-tab.active {
+    background: var(--accent);
+    color: #fff;
+  }
+  .har-view {
+    flex: 1;
+    overflow-y: auto;
+    padding: 20px 26px 48px;
+    display: none;
+  }
+  .har-view.active { display: block; }
+  .har-wrap { max-width: 1180px; margin: 0 auto; }
+  .har-summary-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px;
+    margin-bottom: 16px;
+  }
+  @media (max-width: 900px) { .har-summary-grid { grid-template-columns: 1fr; } }
+  .har-ch-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+    margin-bottom: 16px;
+  }
+  @media (max-width: 960px) { .har-ch-grid { grid-template-columns: 1fr; } }
+  .har-filter-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+    margin-bottom: 12px;
+  }
+  .har-chip {
+    border: 1px solid var(--border);
+    background: var(--panel-2);
+    color: var(--text);
+    padding: 4px 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    cursor: pointer;
+  }
+  .har-chip.active {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #fff;
+  }
+  .har-ep-card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 13px 15px;
+    margin-bottom: 10px;
+  }
+  .har-ep-top {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 6px;
+  }
+  .har-ep-samples {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+    margin-top: 8px;
+  }
+  @media (max-width: 900px) { .har-ep-samples { grid-template-columns: 1fr; } }
+  .tl-item {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    margin-bottom: 7px;
+    overflow: hidden;
+  }
+  .tl-summary {
+    list-style: none;
+    cursor: pointer;
+    padding: 9px 12px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 7px;
+    font-size: 12px;
+  }
+  .tl-summary::-webkit-details-marker { display: none; }
+  .tl-summary:hover { background: var(--panel-2); }
+  .tl-seq {
+    font-weight: 700;
+    color: var(--accent);
+    min-width: 30px;
+  }
+  .tl-offset {
+    font-size: 11px;
+    color: var(--muted);
+    min-width: 68px;
+  }
+  .tl-body {
+    border-top: 1px solid var(--border);
+    padding: 10px 12px 12px;
+    background: var(--panel-2);
+  }
+  .muted { color: var(--muted); }
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <span>unidbg-ios API 管理台</span>
+    <span class="ver" id="specVersion">16.0.0</span>
+  </div>
+  <div class="nav-tabs" role="tablist">
+    <button class="nav-tab active" id="tabApiBtn">接口调试台</button>
+    <button class="nav-tab" id="tabHarBtn">抓包与解密解析</button>
+  </div>
+  <div class="top-inputs">
+    <div class="field-inline">
+      <label for="baseUrl">Base URL</label>
+      <input id="baseUrl" class="mono" />
+    </div>
+    <div class="field-inline">
+      <label for="apiKey">X-API-Key</label>
+      <input id="apiKey" class="mono" type="password" placeholder="可选（未开启则留空）" />
+    </div>
+    <button class="status-pill" id="readyBtn" title="点击刷新就绪状态">
+      <span class="status-dot" id="readyDot"></span>
+      <span id="readyText">检测中...</span>
+    </button>
+  </div>
+  <button class="btn" id="exportBtn">导出 OpenAPI JSON</button>
+  <button class="btn" id="themeBtn">浅色/深色</button>
+</header>
+
+<div class="main">
+  <aside class="sidebar">
+    <div class="search-box">
+      <input id="searchInput" placeholder="搜索接口路径、名称或分组..." />
+    </div>
+    <div class="nav-list" id="navList"></div>
+  </aside>
+
+  <section class="workspace" id="workspace">
+    <div class="muted">正在加载 OpenAPI 规范...</div>
+  </section>
+</div>
+
+<section class="har-view" id="harView">
+  <div class="har-wrap" id="harWrap">
+    <div class="muted">正在加载抓包与协议解析文档...</div>
+  </div>
+</section>
+
+<script>
+(function() {
+  const state = {
+    spec: null,
+    endpoints: [],
+    selected: null,
+    history: []
+  };
+
+  const baseUrlEl = document.getElementById("baseUrl");
+  const apiKeyEl = document.getElementById("apiKey");
+  const searchEl = document.getElementById("searchInput");
+  const navEl = document.getElementById("navList");
+  const wsEl = document.getElementById("workspace");
+  const readyDot = document.getElementById("readyDot");
+  const readyText = document.getElementById("readyText");
+
+  const defaultOrigin = (location.origin && location.origin.startsWith("http"))
+    ? location.origin
+    : "http://127.0.0.1:9999";
+  baseUrlEl.value = localStorage.getItem("unidbg_docs_base") || defaultOrigin;
+  apiKeyEl.value = localStorage.getItem("unidbg_docs_apikey") || "";
+  if (localStorage.getItem("unidbg_docs_theme") === "light") {
+    document.body.classList.add("light");
+  }
+
+  baseUrlEl.addEventListener("change", () => {
+    localStorage.setItem("unidbg_docs_base", baseUrlEl.value.trim());
+    checkReady();
+    renderCurl();
+  });
+  apiKeyEl.addEventListener("input", () => {
+    localStorage.setItem("unidbg_docs_apikey", apiKeyEl.value);
+    renderCurl();
+  });
+  document.getElementById("themeBtn").addEventListener("click", () => {
+    document.body.classList.toggle("light");
+    localStorage.setItem("unidbg_docs_theme", document.body.classList.contains("light") ? "light" : "dark");
+  });
+  document.getElementById("readyBtn").addEventListener("click", checkReady);
+  document.getElementById("exportBtn").addEventListener("click", () => {
+    window.open("/openapi.json", "_blank");
+  });
+  searchEl.addEventListener("input", renderNav);
+
+  async function checkReady() {
+    const base = baseUrlEl.value.trim().replace(/\/+$/, "");
+    readyDot.className = "status-dot";
+    readyText.textContent = "检测中...";
+    try {
+      const r = await fetch(base + "/api/unified/ready");
+      const j = await r.json().catch(() => ({}));
+      if (r.ok && j.status === "ready") {
+        readyDot.className = "status-dot ok";
+        readyText.textContent = "IPA 就绪 (" + (j.unidbgEngine && j.unidbgEngine.bundleVersion || "OK") + ")";
+      } else {
+        readyDot.className = "status-dot err";
+        readyText.textContent = "未就绪 (" + r.status + ")";
+      }
+    } catch (e) {
+      readyDot.className = "status-dot err";
+      readyText.textContent = "无法连接";
+    }
+  }
+
+  async function init() {
+    try {
+      const resp = await fetch("/openapi.json");
+      state.spec = await resp.json();
+      document.getElementById("specVersion").textContent = (state.spec.info && state.spec.info.version) || "1.0";
+      const list = [];
+      for (const [path, methods] of Object.entries(state.spec.paths || {})) {
+        for (const [method, op] of Object.entries(methods)) {
+          list.push({
+            id: method.toUpperCase() + " " + path,
+            method: method.toLowerCase(),
+            path,
+            tag: (op.tags && op.tags[0]) || "Default",
+            summary: op.summary || path,
+            description: op.description || "",
+            parameters: op.parameters || [],
+            requestBody: op.requestBody || null,
+            responses: op.responses || {}
+          });
+        }
+      }
+      state.endpoints = list;
+      renderNav();
+      if (list.length) selectEndpoint(list[0]);
+      checkReady();
+    } catch (e) {
+      wsEl.innerHTML = `<div class="card"><div class="card-title">加载 /openapi.json 失败</div><pre>${escapeHtml(String(e))}</pre></div>`;
+    }
+  }
+
+  function renderNav() {
+    const q = searchEl.value.trim().toLowerCase();
+    const groups = new Map();
+    for (const tagObj of (state.spec && state.spec.tags) || []) {
+      groups.set(tagObj.name, []);
+    }
+    for (const ep of state.endpoints) {
+      if (q && !(ep.path.toLowerCase().includes(q) || ep.summary.toLowerCase().includes(q) || ep.tag.toLowerCase().includes(q))) {
+        continue;
+      }
+      if (!groups.has(ep.tag)) groups.set(ep.tag, []);
+      groups.get(ep.tag).push(ep);
+    }
+    let html = "";
+    for (const [tag, eps] of groups.entries()) {
+      if (!eps.length) continue;
+      html += `<div class="tag-group"><div class="tag-title"><span>${escapeHtml(tag)}</span><span>${eps.length}</span></div>`;
+      for (const ep of eps) {
+        const active = state.selected && state.selected.id === ep.id ? " active" : "";
+        html += `<div class="ep-item${active}" data-id="${escapeHtml(ep.id)}">
+          <span class="method ${ep.method}">${ep.method}</span>
+          <div class="ep-meta">
+            <div class="ep-path mono">${escapeHtml(ep.path)}</div>
+            <div class="ep-sum">${escapeHtml(ep.summary)}</div>
+          </div>
+        </div>`;
+      }
+      html += `</div>`;
+    }
+    navEl.innerHTML = html || `<div class="muted" style="padding:12px;">无匹配接口</div>`;
+    navEl.querySelectorAll(".ep-item").forEach(el => {
+      el.addEventListener("click", () => {
+        const ep = state.endpoints.find(x => x.id === el.dataset.id);
+        if (ep) selectEndpoint(ep);
+      });
+    });
+  }
+
+  function selectEndpoint(ep) {
+    state.selected = ep;
+    renderNav();
+    const contentTypes = ep.requestBody && ep.requestBody.content ? Object.keys(ep.requestBody.content) : [];
+    const defaultCt = contentTypes[0] || "";
+    let defaultBody = "";
+    if (defaultCt) {
+      const ex = ep.requestBody.content[defaultCt].example;
+      if (ex !== undefined) {
+        defaultBody = typeof ex === "string" ? ex : JSON.stringify(ex, null, 2);
+      }
+    }
+
+    const paramsHtml = ep.parameters.length
+      ? ep.parameters.map(p => `
+        <div class="param-row">
+          <div class="param-name mono">${escapeHtml(p.name)}${p.required ? '<span class="req">*</span>' : ''}</div>
+          <div>
+            <input class="input mono param-input" data-name="${escapeHtml(p.name)}" value="${escapeHtml(p.example !== undefined ? String(p.example) : '')}" placeholder="${escapeHtml(p.description || p.in)}" />
+          </div>
+        </div>`).join("")
+      : `<div class="muted">无 Query 参数</div>`;
+
+    const bodyHtml = ep.method === "post" ? `
+      <div class="card">
+        <div class="card-head">
+          <span class="card-title">请求体 (Body)</span>
+          <select id="ctSelect" style="width:auto;">
+            ${(contentTypes.length ? contentTypes : ["application/json", "text/plain"]).map(ct => `<option value="${ct}" ${ct === defaultCt ? "selected" : ""}>${ct}</option>`).join("")}
+          </select>
+        </div>
+        <textarea id="bodyInput" class="mono" placeholder="输入请求体内容...">${escapeHtml(defaultBody)}</textarea>
+      </div>` : "";
+
+    const respDocRows = Object.entries(ep.responses).map(([code, r]) =>
+      `<tr><td class="mono">${escapeHtml(code)}</td><td>${escapeHtml(r.description || "")}</td></tr>`
+    ).join("");
+
+    wsEl.innerHTML = `
+      <div class="ep-header">
+        <span class="method ${ep.method}">${ep.method}</span>
+        <span class="full-path mono">${escapeHtml(ep.path)}</span>
+        <button class="btn btn-primary" id="sendBtn" style="margin-left:auto;">发送请求</button>
+      </div>
+      <div class="ep-desc">${escapeHtml(ep.summary)}${ep.description ? " — " + escapeHtml(ep.description) : ""}</div>
+
+      <div class="grid-2">
+        <div>
+          <div class="card">
+            <div class="card-head"><span class="card-title">Query 参数</span></div>
+            ${paramsHtml}
+          </div>
+          ${bodyHtml}
+          <div class="card">
+            <div class="card-head">
+              <span class="card-title">cURL 命令</span>
+              <button class="btn" id="copyCurlBtn">复制 cURL</button>
+            </div>
+            <pre id="curlPreview"></pre>
+          </div>
+          <div class="card">
+            <div class="card-head"><span class="card-title">响应说明</span></div>
+            <table class="resp-table">
+              <thead><tr><th style="width:80px;">状态码</th><th>说明</th></tr></thead>
+              <tbody>${respDocRows}</tbody>
+            </table>
+          </div>
+        </div>
+
+        <div>
+          <div class="card">
+            <div class="card-head"><span class="card-title">实时响应结果</span></div>
+            <div class="resp-meta" id="respMeta"><span class="muted">点击右上角“发送请求”开始本地调试</span></div>
+            <pre id="respBody" style="min-height:220px;">(等待请求)</pre>
+          </div>
+          <div class="card">
+            <div class="card-head"><span class="card-title">响应头 (Headers)</span></div>
+            <pre id="respHeaders">(等待请求)</pre>
+          </div>
+          <div class="card">
+            <div class="card-head"><span class="card-title">最近调试记录</span></div>
+            <div id="historyList"><span class="muted">暂无记录</span></div>
+          </div>
+        </div>
+      </div>
+    `;
+
+    wsEl.querySelectorAll(".param-input").forEach(i => i.addEventListener("input", renderCurl));
+    const bodyEl = document.getElementById("bodyInput");
+    const ctEl = document.getElementById("ctSelect");
+    if (bodyEl) bodyEl.addEventListener("input", renderCurl);
+    if (ctEl) ctEl.addEventListener("change", renderCurl);
+    document.getElementById("sendBtn").addEventListener("click", sendRequest);
+    document.getElementById("copyCurlBtn").addEventListener("click", () => {
+      navigator.clipboard.writeText(document.getElementById("curlPreview").textContent || "");
+    });
+    renderCurl();
+    renderHistory();
+  }
+
+  function buildTargetUrl() {
+    const ep = state.selected;
+    const base = baseUrlEl.value.trim().replace(/\/+$/, "");
+    const qs = [];
+    wsEl.querySelectorAll(".param-input").forEach(i => {
+      const val = i.value;
+      if (val !== "") {
+        qs.push(encodeURIComponent(i.dataset.name) + "=" + encodeURIComponent(val));
+      }
+    });
+    return base + ep.path + (qs.length ? "?" + qs.join("&") : "");
+  }
+
+  function renderCurl() {
+    const ep = state.selected;
+    const preview = document.getElementById("curlPreview");
+    if (!ep || !preview) return;
+    const url = buildTargetUrl();
+    const parts = [`curl -X ${ep.method.toUpperCase()} '${url.replace(/'/g, "'\\''")}'`];
+    const key = apiKeyEl.value.trim();
+    if (key) parts.push(`  -H 'X-API-Key: ${key.replace(/'/g, "'\\''")}'`);
+    const ctEl = document.getElementById("ctSelect");
+    const bodyEl = document.getElementById("bodyInput");
+    if (ep.method === "post" && bodyEl && bodyEl.value !== "") {
+      if (ctEl && ctEl.value) parts.push(`  -H 'Content-Type: ${ctEl.value}'`);
+      parts.push(`  -d '${bodyEl.value.replace(/'/g, "'\\''")}'`);
+    }
+    preview.textContent = parts.join(" \\\n");
+  }
+
+  async function sendRequest() {
+    const ep = state.selected;
+    const sendBtn = document.getElementById("sendBtn");
+    const respMeta = document.getElementById("respMeta");
+    const respBody = document.getElementById("respBody");
+    const respHeaders = document.getElementById("respHeaders");
+    const url = buildTargetUrl();
+    const headers = {};
+    const key = apiKeyEl.value.trim();
+    if (key) headers["X-API-Key"] = key;
+
+    const initOpts = { method: ep.method.toUpperCase(), headers };
+    const bodyEl = document.getElementById("bodyInput");
+    const ctEl = document.getElementById("ctSelect");
+    if (ep.method === "post" && bodyEl && bodyEl.value !== "") {
+      if (ctEl && ctEl.value) headers["Content-Type"] = ctEl.value;
+      initOpts.body = bodyEl.value;
+    }
+
+    sendBtn.disabled = true;
+    sendBtn.textContent = "请求中...";
+    const t0 = performance.now();
+    try {
+      const r = await fetch(url, initOpts);
+      const ms = Math.round(performance.now() - t0);
+      const text = await r.text();
+      const statusCls = r.status >= 500 ? "err" : (r.status >= 400 ? "warn" : "ok");
+      const reqId = r.headers.get("x-request-id") || "-";
+      const signMode = r.headers.get("x-sign-mode");
+
+      respMeta.innerHTML = `
+        <span class="pill ${statusCls}">HTTP ${r.status}</span>
+        <span class="pill">${ms} ms</span>
+        <span class="pill mono">reqId: ${escapeHtml(reqId)}</span>
+        ${signMode ? `<span class="pill mono">X-Sign-Mode: ${escapeHtml(signMode)}</span>` : ""}
+      `;
+
+      let formatted = text;
+      try { formatted = JSON.stringify(JSON.parse(text), null, 2); } catch (_) {}
+      respBody.textContent = formatted || "(空响应)";
+
+      const hdrLines = [];
+      r.headers.forEach((v, k) => hdrLines.push(`${k}: ${v}`));
+      respHeaders.textContent = hdrLines.join("\n") || "(无)";
+
+      state.history.unshift({ method: ep.method.toUpperCase(), path: ep.path, status: r.status, ms, reqId });
+      if (state.history.length > 8) state.history.pop();
+      renderHistory();
+    } catch (e) {
+      respMeta.innerHTML = `<span class="pill err">网络错误</span>`;
+      respBody.textContent = String(e);
+      respHeaders.textContent = "-";
+    } finally {
+      sendBtn.disabled = false;
+      sendBtn.textContent = "发送请求";
+    }
+  }
+
+  function renderHistory() {
+    const el = document.getElementById("historyList");
+    if (!el) return;
+    if (!state.history.length) {
+      el.innerHTML = `<span class="muted">暂无记录</span>`;
+      return;
+    }
+    el.innerHTML = state.history.map(h => `
+      <div class="history-item mono">
+        <span>${h.method} ${escapeHtml(h.path)}</span>
+        <span>${h.status} · ${h.ms}ms · ${escapeHtml(h.reqId)}</span>
+      </div>
+    `).join("");
+  }
+
+  function escapeHtml(s) {
+    return String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  }
+
+  // ---- Tab 切换与 HAR 抓包解析文档 ----
+  const mainEl = document.querySelector(".main");
+  const harViewEl = document.getElementById("harView");
+  const harWrapEl = document.getElementById("harWrap");
+  const tabApiBtn = document.getElementById("tabApiBtn");
+  const tabHarBtn = document.getElementById("tabHarBtn");
+  let harData = null;
+  let harGroup = "全部";
+  let harQuery = "";
+  let activeTlId = "cold_1309";
+  let tlCategory = "全部";
+  let tlQuery = "";
+
+  function switchTab(which) {
+    const isHar = which === "har";
+    tabApiBtn.classList.toggle("active", !isHar);
+    tabHarBtn.classList.toggle("active", isHar);
+    mainEl.style.display = isHar ? "none" : "flex";
+    harViewEl.classList.toggle("active", isHar);
+    if (isHar && !harData) loadHarAnalysis();
+  }
+  tabApiBtn.addEventListener("click", () => switchTab("api"));
+  tabHarBtn.addEventListener("click", () => switchTab("har"));
+
+  async function loadHarAnalysis() {
+    try {
+      const r = await fetch("/docs/har-analysis.json");
+      harData = await r.json();
+      renderHarView();
+    } catch (e) {
+      harWrapEl.innerHTML = `<div class="card"><div class="card-title">加载 har-analysis.json 失败</div><pre>${escapeHtml(String(e))}</pre></div>`;
+    }
+  }
+
+  function renderHarView() {
+    if (!harData) return;
+    const groups = ["全部", ...Array.from(new Set((harData.endpoints || []).map(x => x.group)))];
+    const filtered = (harData.endpoints || []).filter(ep => {
+      if (harGroup !== "全部" && ep.group !== harGroup) return false;
+      if (harQuery) {
+        const hay = (ep.host + ep.path + " " + ep.summary + " " + ep.reqSample + " " + ep.respSample).toLowerCase();
+        if (!hay.includes(harQuery)) return false;
+      }
+      return true;
+    });
+
+    const capturesHtml = (harData.summary && harData.summary.captures || []).map(c => `
+      <div class="card" style="margin-bottom:0;">
+        <div class="card-head">
+          <span class="card-title">${escapeHtml(c.name)}</span>
+          <span class="pill ok">${c.totalEntries} 条请求</span>
+        </div>
+        <div class="muted" style="margin-bottom:6px;">${escapeHtml(c.decrypted)}</div>
+        <div style="font-size:12.5px;">${escapeHtml(c.highlights)}</div>
+      </div>
+    `).join("");
+
+    const changesHtml = (harData.summary && harData.summary.keyChangesV16 || []).map(s => `<li style="margin:4px 0 4px 18px;">${escapeHtml(s)}</li>`).join("");
+
+    const channelsHtml = (harData.encryptedChannels || []).map(ch => `
+      <div class="card" style="margin-bottom:0;">
+        <div class="card-head">
+          <span class="card-title mono" style="font-size:12.5px;">${escapeHtml(ch.name)}</span>
+          <span class="pill">${escapeHtml(ch.category)}</span>
+        </div>
+        <div class="resp-meta">
+          <span class="pill">封装: ${escapeHtml(ch.wrapper)}</span>
+          <span class="pill mono">Magic: ${escapeHtml(ch.magic)}</span>
+          <span class="pill">熵: ${escapeHtml(ch.entropy)}</span>
+        </div>
+        <ul style="font-size:12px;color:var(--muted);margin:0 0 8px 18px;line-height:1.55;">
+          ${(ch.fields || []).map(f => `<li>${escapeHtml(f)}</li>`).join("")}
+        </ul>
+        <div style="font-size:12px;">${escapeHtml(ch.note)}</div>
+      </div>
+    `).join("");
+
+    const epsHtml = filtered.map(ep => `
+      <div class="har-ep-card">
+        <div class="har-ep-top">
+          <span class="method ${ep.method.toLowerCase()}">${escapeHtml(ep.method)}</span>
+          <span class="mono" style="font-weight:700;font-size:13px;">${escapeHtml(ep.host + ep.path)}</span>
+          <span class="pill ok">${escapeHtml(ep.status)}</span>
+          <span class="pill">${escapeHtml(ep.group)}</span>
+          <span class="pill mono">MetaSec ${escapeHtml(ep.sigs)}</span>
+          <span class="pill">${escapeHtml(ep.reqFormat)} → ${escapeHtml(ep.respFormat)}</span>
+        </div>
+        <div class="muted" style="font-size:12.5px;">${escapeHtml(ep.summary)}</div>
+        <div class="har-ep-samples">
+          <div>
+            <div class="muted" style="font-size:11px;margin-bottom:4px;">请求体 / 解密后明文</div>
+            <pre>${escapeHtml(ep.reqSample)}</pre>
+          </div>
+          <div>
+            <div class="muted" style="font-size:11px;margin-bottom:4px;">响应结构示例</div>
+            <pre>${escapeHtml(ep.respSample)}</pre>
+          </div>
+        </div>
+      </div>
+    `).join("");
+
+    const timelines = harData.timelines || [];
+    const activeTl = timelines.find(t => t.id === activeTlId) || timelines[0] || null;
+    const tlCats = activeTl ? ["全部", ...Array.from(new Set(activeTl.items.map(x => x.category)))] : ["全部"];
+    const tlFiltered = activeTl ? activeTl.items.filter(it => {
+      if (tlCategory !== "全部" && it.category !== tlCategory) return false;
+      if (tlQuery) {
+        const hay = (it.host + it.path + " " + it.category + " " + it.reqFormat + " " + it.reqDecoded + " " + it.respDecoded).toLowerCase();
+        if (!hay.includes(tlQuery)) return false;
+      }
+      return true;
+    }) : [];
+
+    const tlRowsHtml = tlFiltered.map(it => {
+      const offsetStr = "+" + (it.offsetMs / 1000).toFixed(2) + "s";
+      const stCls = it.status >= 400 || it.status === 0 ? "err" : "ok";
+      const badges = [
+        `<span class="pill">${escapeHtml(it.category)}</span>`,
+        `<span class="pill mono">Sig ${escapeHtml(it.sigs)}</span>`,
+        it.hasCookie ? `<span class="pill">Cookie</span>` : "",
+        it.hasDtrait ? `<span class="pill warn">dtrait</span>` : "",
+        it.hasTicketGuard ? `<span class="pill warn">ticket-guard</span>` : ""
+      ].filter(Boolean).join("");
+      return `
+        <details class="tl-item">
+          <summary class="tl-summary">
+            <span class="tl-seq mono">#${String(it.seq).padStart(2, "0")}</span>
+            <span class="tl-offset mono" title="${escapeHtml(it.time)}">${offsetStr}</span>
+            <span class="method ${it.method.toLowerCase()}">${escapeHtml(it.method)}</span>
+            <span class="pill ${stCls} mono">${it.status}</span>
+            <span class="mono" style="font-weight:600;word-break:break-all;">${escapeHtml(it.host + it.path)}</span>
+            <span style="margin-left:auto;display:inline-flex;gap:5px;flex-wrap:wrap;align-items:center;">
+              ${badges}
+              <span class="pill mono">${escapeHtml(it.reqFormat)} → ${escapeHtml(it.respFormat)}</span>
+              <span class="muted mono">${it.durationMs}ms</span>
+            </span>
+          </summary>
+          <div class="tl-body">
+            <div class="muted mono" style="font-size:11px;margin-bottom:8px;">
+              时间: ${escapeHtml(it.time)} (+${it.offsetMs}ms) · HAR序号 #${it.harIndex} · 耗时 ${it.durationMs}ms · 请求 ${it.reqBytes}B / 响应 ${it.respBytes}B
+            </div>
+            <div class="har-ep-samples">
+              <div>
+                <div class="muted" style="font-size:11px;margin-bottom:4px;">请求体 / 解密解析（${escapeHtml(it.reqFormat)}）</div>
+                <pre>${escapeHtml(it.reqDecoded)}</pre>
+              </div>
+              <div>
+                <div class="muted" style="font-size:11px;margin-bottom:4px;">响应体 / 解密解析（${escapeHtml(it.respFormat)}）</div>
+                <pre>${escapeHtml(it.respDecoded)}</pre>
+              </div>
+            </div>
+          </div>
+        </details>
+      `;
+    }).join("");
+
+    harWrapEl.innerHTML = `
+      <div class="card">
+        <div class="card-head">
+          <span class="card-title" style="font-size:15px;">豆包 ${escapeHtml(harData.appVersion)} 真机抓包与协议解析档案</span>
+          <span class="pill mono">更新日期: ${escapeHtml(harData.updatedAt)}</span>
+        </div>
+        <div class="har-summary-grid">${capturesHtml}</div>
+        <div style="margin-top:12px;font-size:12.5px;">
+          <div style="font-weight:700;margin-bottom:4px;">v16.0.0 协议关键变化</div>
+          <ul style="color:var(--muted);line-height:1.55;">${changesHtml}</ul>
+        </div>
+      </div>
+
+      <h3 style="font-size:14px;margin:16px 0 10px;">一、按加载时间顺序全量请求时间线（点击任意行展开解密/解析内容）</h3>
+      <div class="har-filter-bar">
+        ${timelines.map(t => `<button class="har-chip${activeTl && t.id === activeTl.id ? " active" : ""}" data-tl="${escapeHtml(t.id)}">${escapeHtml(t.title)}（${t.apiCount} 条）</button>`).join("")}
+        <button class="btn" id="tlExpandAllBtn" style="margin-left:auto;">展开全部</button>
+        <button class="btn" id="tlCollapseAllBtn">收起全部</button>
+      </div>
+      ${activeTl ? `<div class="muted mono" style="font-size:11.5px;margin-bottom:8px;">时间范围: ${escapeHtml(activeTl.startTime)} ~ ${escapeHtml(activeTl.endTime)} · 已剔除 CONNECT 隧道与静态 CDN，当前显示 ${tlFiltered.length} / ${activeTl.apiCount} 条 API 请求</div>` : ""}
+      <div class="har-filter-bar">
+        ${tlCats.map(c => `<button class="har-chip${c === tlCategory ? " active" : ""}" data-tlcat="${escapeHtml(c)}">${escapeHtml(c)}</button>`).join("")}
+        <input id="tlSearch" class="input" style="max-width:280px;margin-left:auto;" placeholder="按路径、解密字段（如 is_vpn / tc / PB）搜索..." value="${escapeHtml(tlQuery)}" />
+      </div>
+      <div id="tlContainer">${tlRowsHtml || '<div class="muted">无匹配请求</div>'}</div>
+
+      <h3 style="font-size:14px;margin:22px 0 10px;">二、二进制与加密通道解析（6 类）</h3>
+      <div class="har-ch-grid">${channelsHtml}</div>
+
+      <h3 style="font-size:14px;margin:18px 0 10px;">三、核心接口结构速查（${filtered.length} / ${(harData.endpoints || []).length}）</h3>
+      <div class="har-filter-bar">
+        ${groups.map(g => `<button class="har-chip${g === harGroup ? " active" : ""}" data-g="${escapeHtml(g)}">${escapeHtml(g)}</button>`).join("")}
+        <input id="harSearch" class="input" style="max-width:280px;margin-left:auto;" placeholder="搜索路径、字段（如 is_vpn / share）..." value="${escapeHtml(harQuery)}" />
+      </div>
+      ${epsHtml || '<div class="muted">无匹配记录</div>'}
+    `;
+
+    harWrapEl.querySelectorAll("[data-tl]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        activeTlId = btn.dataset.tl;
+        tlCategory = "全部";
+        renderHarView();
+      });
+    });
+    harWrapEl.querySelectorAll("[data-tlcat]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        tlCategory = btn.dataset.tlcat;
+        renderHarView();
+      });
+    });
+    const expBtn = document.getElementById("tlExpandAllBtn");
+    const colBtn = document.getElementById("tlCollapseAllBtn");
+    if (expBtn) expBtn.addEventListener("click", () => harWrapEl.querySelectorAll(".tl-item").forEach(d => d.open = true));
+    if (colBtn) colBtn.addEventListener("click", () => harWrapEl.querySelectorAll(".tl-item").forEach(d => d.open = false));
+    const tls = document.getElementById("tlSearch");
+    if (tls) {
+      tls.addEventListener("input", e => {
+        tlQuery = e.target.value.trim().toLowerCase();
+        renderHarView();
+        const again = document.getElementById("tlSearch");
+        if (again) { again.focus(); again.selectionStart = again.selectionEnd = again.value.length; }
+      });
+    }
+
+    harWrapEl.querySelectorAll("[data-g]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        harGroup = btn.dataset.g;
+        renderHarView();
+      });
+    });
+    const hs = document.getElementById("harSearch");
+    if (hs) {
+      hs.addEventListener("input", e => {
+        harQuery = e.target.value.trim().toLowerCase();
+        renderHarView();
+        const again = document.getElementById("harSearch");
+        if (again) { again.focus(); again.selectionStart = again.selectionEnd = again.value.length; }
+      });
+    }
+  }
+
+  init();
+})();
+</script>
+</body>
+</html>
