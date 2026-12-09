@@ -15,9 +15,13 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
 import javax.annotation.Resource;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.io.UnsupportedEncodingException;
 import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
 import java.util.*;
+import java.util.zip.GZIPOutputStream;
 
 /**
  * 增强的设备注册控制器
@@ -63,21 +67,33 @@ public class EnhancedDeviceController {
     }
 
     /**
-     * 测试设备注册（使用增强的设备指纹）
+     * 测试设备注册（对齐 iOS 16.0.0 真机 device_register：新设备指纹 + GZIP + tcEncrypt）
      * POST /api/enhanced/register
+     *
+     * @param fresh 默认 true：每次重置生成全新 vendor_id/cdid，不携带旧 device_id/old_did/klink_egdi
      */
     @PostMapping("register")
-    public ResponseEntity<Map<String, Object>> testRegister() {
+    public ResponseEntity<Map<String, Object>> testRegister(
+        @RequestParam(required = false, defaultValue = "true") boolean fresh
+    ) {
         try {
+            if (fresh) {
+                fingerprintService.resetFingerprint();
+            }
             // 生成设备指纹
             DeviceFingerprint fingerprint = fingerprintService.generateFullFingerprint();
+            if (fresh) {
+                fingerprint.setDeviceId(0L);
+                fingerprint.setInstallId(0L);
+            }
 
-            // 构造注册请求body
+            // 构造 16.0.0 真机对齐的注册请求 body（新设备模式：不含旧 device_id / old_did / klink_egdi）
             Map<String, Object> body = buildRegistrationBody(fingerprint);
 
-            // TC加密
+            // 真机 16.0.0 链路：JSON -> GZIP (0x1f8b) -> tcEncrypt (74 63 05 10 00 00 + 32B seed + AES-128-CBC)
             String bodyJson = com.alibaba.fastjson.JSON.toJSONString(body);
-            byte[] encryptedBody = ttEncryptWorker.ttEncrypt(null, bodyJson).get();
+            byte[] gzippedBody = gzipCompress(bodyJson.getBytes(StandardCharsets.UTF_8));
+            byte[] encryptedBody = ttEncryptWorker.tcEncrypt(gzippedBody).get();
 
             // 构造URL
             String url = buildRegistrationUrl(fingerprint);
@@ -98,23 +114,27 @@ public class EnhancedDeviceController {
 
             // 返回真实注册响应结果（兼容 Java 8，不使用 Map.of）
             Map<String, Object> fpSummary = new LinkedHashMap<>();
-            fpSummary.put("idfv", fingerprint.getIdfv());
-            fpSummary.put("device_id", fingerprint.getDeviceId());
-            fpSummary.put("install_id", fingerprint.getInstallId());
+            fpSummary.put("vendor_id", fingerprint.getIdfv());
+            fpSummary.put("cdid", fingerprint.getClientudid());
+            fpSummary.put("device_model", fingerprint.getDeviceModel());
+            fpSummary.put("ios_version", fingerprint.getIosVersion());
+            fpSummary.put("fresh", fresh);
 
             Map<String, Object> result = new LinkedHashMap<>();
             result.put("status", "sent");
             result.put("fingerprint", fpSummary);
             result.put("url", url);
             result.put("url_length", url.length());
+            result.put("plain_body_length", bodyJson.getBytes(StandardCharsets.UTF_8).length);
+            result.put("gzip_body_length", gzippedBody.length);
             result.put("encrypted_body_length", encryptedBody.length);
             result.put("has_signs", !signs.isEmpty());
             result.put("signs", signs);
             result.put("upstream", upstream.toMap());
-            result.put("message", "已真实发送设备注册请求，上游状态码: " + upstream.getStatus());
+            result.put("message", "已真实发送 16.0.0 tc 设备注册请求，上游状态码: " + upstream.getStatus());
 
-            log.info("真实设备注册完成: device_id={} upstreamStatus={} respBytes={}",
-                fingerprint.getDeviceId(), upstream.getStatus(), upstream.getBodyBytes().length);
+            log.info("真实设备注册完成: vendorId={} cdid={} upstreamStatus={} respBytes={}",
+                fingerprint.getIdfv(), fingerprint.getClientudid(), upstream.getStatus(), upstream.getBodyBytes().length);
             return ResponseEntity.ok(result);
 
         } catch (Exception e) {
@@ -223,53 +243,107 @@ public class EnhancedDeviceController {
     }
 
     /**
-     * 构造注册请求body
-     *
-     * <p>注意：16.0.0 真机 device_register 的请求体是 {@code tc} 协议帧
-     * （魔数 {@code 74 63 05 10}，约 998B，含设备真实注册结构），而非下面的
-     * {@code ss_app_log} JSON。tc 帧编码目前尚未逆向，故此处保留旧结构并经
-     * {@code ttEncrypt}（0xBD01）加密后发送；服务端据此返回的 device_id/install_id
-     * 仍为 0。待 tc 帧编码补齐后替换此方法。</p>
+     * 构造 16.0.0 真机对齐的注册请求 body（对照 HAR #146 解密明文）。
+     * 新设备注册时不传 device_id / old_did / klink_egdi，使用全新 vendor_id(IDFV) 与 cdid。
      */
-    private Map<String, Object> buildRegistrationBody(DeviceFingerprint fingerprint) {
-        Map<String, Object> body = new HashMap<>();
+    Map<String, Object> buildRegistrationBody(DeviceFingerprint fingerprint) {
+        String deviceModel = fingerprint.getDeviceModel() != null
+            ? fingerprint.getDeviceModel()
+            : DoubaoV16RequestSupport.DEFAULT_DEVICE_MODEL;
+        String iosVersion = fingerprint.getIosVersion() != null
+            ? fingerprint.getIosVersion()
+            : DoubaoV16RequestSupport.DEFAULT_IOS_VERSION;
 
-        // magic_tag
-        body.put("magic_tag", "ss_app_log");
+        Map<String, Object> custom = new LinkedHashMap<>();
+        custom.put("dora_series_no", "none");
+        custom.put("open_method", "did_enter_background");
+        custom.put("is_push", 0);
+        custom.put("system_language_detail", "zh-CN");
+        custom.put("flow_app_variant", DoubaoV16RequestSupport.FLOW_APP_VARIANT);
+        custom.put("sim_region", "");
+        custom.put("dora_g_series_no", "none");
+        custom.put("app_version_minor", DoubaoV16RequestSupport.APP_VERSION);
+        custom.put("group_id", "0");
+        custom.put("dora_proprietary_protocol", "none");
+        custom.put("aid", DoubaoV16RequestSupport.AID);
+        custom.put("app_language", "zh");
+        custom.put("dora_g_proprietary_protocol", "none");
+        custom.put("dora_FW_version", "none");
+        custom.put("tenant_id", "");
+        custom.put("dora_e_proprietary_protocol", "none");
+        custom.put("dora_e_FW_version", "none");
+        custom.put("update_version_code", Integer.parseInt(DoubaoV16RequestSupport.UPDATE_VERSION_CODE));
+        custom.put("dora_e_series_no", "none");
+        custom.put("mcc_mnc", "");
+        custom.put("rule_id", "0");
+        custom.put("if_subscribed", "0");
+        custom.put("is_screen_reader_enabled", false);
+        custom.put("subs_status", "free");
+        custom.put("carrier_region", "");
+        custom.put("dora_g_FW_version", "none");
+        custom.put("network_quality", 5);
+        custom.put("is_minor_mode", false);
+        custom.put("push_content_type", "default");
 
-        // header
-        Map<String, Object> header = new HashMap<>();
-        header.put("display_name", "豆包");
-        header.put("update_version_code", 16000047);
-        header.put("manifest_version_code", 16000047);
-        header.put("aid", 482431);
-        header.put("app_version", "16.0.0");
-        header.put("version_code", 16000047);
-        header.put("package", "com.bot.doubao");
-        header.put("channel", "App Store");
-        header.put("device_id", fingerprint.getDeviceId());
-        header.put("device_type", fingerprint.getDeviceModel());
-        header.put("device_brand", "iPhone");
-        header.put("os", "iOS");
-        header.put("os_version", fingerprint.getIosVersion());
-        header.put("os_api", 18);
-        header.put("language", "zh-Hans-CN");
-        header.put("resolution", "414x896");
-        header.put("display_density", "3.0");
-        header.put("timezone", 8);
-        header.put("access", "WIFI");
-        header.put("rom", fingerprint.getIosVersion());
-        header.put("rom_version", fingerprint.getIosVersion());
-        header.put("openudid", fingerprint.getOpenudid());
-        header.put("clientudid", fingerprint.getClientudid());
-        header.put("sdk_version", "3.9.6.7");
-        header.put("cpu_abi", "arm64");
+        Map<String, Object> header = new LinkedHashMap<>();
         header.put("region", "CN");
-        header.put("sys_region", "CN");
+        header.put("access", "WIFI");
+        header.put("os_version", iosVersion);
+        header.put("device_model", deviceModel);
+        header.put("vendor_id", fingerprint.getIdfv());
+        header.put("sdk_version", "1.12.8-alpha.22-doubao");
+        header.put("custom", custom);
+        header.put("appName", DoubaoV16RequestSupport.APP_NAME);
+        header.put("model_display_name", deviceModel);
+        header.put("display_name", "豆包");
+        header.put("device_token", "");
+        header.put("channel", DoubaoV16RequestSupport.CHANNEL);
+        header.put("app_region", "CNY");
+        header.put("hardware_model", resolveHardwareModel(deviceModel));
+        header.put("user_agent", DoubaoV16RequestSupport.buildUserAgent(iosVersion));
+        header.put("idfa", "00000000-0000-0000-0000-000000000000");
+        header.put("device_platform", "iphone");
+        header.put("os", "iOS");
+        // 模拟近期系统启动时间（秒.微秒）
+        long bootSec = (System.currentTimeMillis() / 1000L) - 86400L * 3 - (new Random().nextInt(86400));
+        header.put("mb_time", String.format(Locale.US, "%d.%06d", bootSec, new Random().nextInt(1_000_000)));
+        header.put("tz_name", "Asia/Shanghai");
+        header.put("tz_offset", 28800);
+        header.put("app_language", "zh");
+        header.put("local_tz_name", "Asia/Shanghai");
+        header.put("is_upgrade_user", false);
+        header.put("aid", DoubaoV16RequestSupport.AID);
+        header.put("package", "com.bot.doubao");
+        header.put("cdid", fingerprint.getClientudid());
+        header.put("app_version", "16.0.0.47");
+        header.put("resolution", resolveResolution(deviceModel));
+        header.put("timezone", 8);
 
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("magic_tag", "ss_app_log");
         body.put("header", header);
-        body.put("device_id", fingerprint.getDeviceId());
-
         return body;
+    }
+
+    private static String resolveHardwareModel(String deviceModel) {
+        if ("iPhone12,1".equals(deviceModel)) return "N104AP";
+        if ("iPhone13,2".equals(deviceModel)) return "D53gAP";
+        if ("iPhone14,5".equals(deviceModel)) return "D17AP";
+        if ("iPhone15,2".equals(deviceModel)) return "D73AP";
+        return "D53gAP";
+    }
+
+    private static String resolveResolution(String deviceModel) {
+        if ("iPhone12,1".equals(deviceModel)) return "828*1792";
+        if ("iPhone15,2".equals(deviceModel)) return "1179*2556";
+        return "1170*2532";
+    }
+
+    private static byte[] gzipCompress(byte[] input) throws IOException {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        try (GZIPOutputStream gzos = new GZIPOutputStream(baos)) {
+            gzos.write(input);
+        }
+        return baos.toByteArray();
     }
 }

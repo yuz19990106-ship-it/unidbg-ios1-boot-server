@@ -12,8 +12,13 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
 import javax.annotation.Resource;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
+import java.util.zip.GZIPInputStream;
+import java.util.zip.GZIPOutputStream;
 
 @RestController
 @RequestMapping(path = "/api/tt-encrypt", produces = MediaType.TEXT_PLAIN_VALUE)
@@ -72,12 +77,45 @@ public class TTEncryptController {
     }
 
     /**
+     * POST /api/tt-encrypt/tc-encrypt
+     * body: 待加密的原始明文（字符串或 JSON）
+     * gzip: 可选参数（默认 false）；为 true 时按真机链路先 GZIP 压缩再 tcEncrypt
+     * 返回: Base64 编码的 v16 tc 协议加密帧（74 63 05 10 00 00 + 32B seed + AES-128-CBC）
+     */
+    @PostMapping(value = "tc-encrypt")
+    public String tcEncrypt(
+        @RequestBody(required = false) String body,
+        @RequestParam(required = false, defaultValue = "false") boolean gzip
+    ) throws Exception {
+        long t0 = System.currentTimeMillis();
+        byte[] input = body != null ? body.getBytes(StandardCharsets.UTF_8) : new byte[0];
+        byte[] payload = gzip ? gzipCompress(input) : input;
+        byte[] encrypted = ttEncryptServiceWorker.tcEncrypt(payload).get();
+        String encoded = Base64.getEncoder().encodeToString(encrypted);
+        log.info("[HTTP-TRACE][POST /api/tt-encrypt/tc-encrypt] bodyLen={} gzip={} payloadBytes={} outBytes={} durationMs={}",
+            input.length, gzip, payload.length, encrypted.length, System.currentTimeMillis() - t0);
+        return encoded;
+    }
+
+    /**
+     * GET /api/tt-encrypt/tc-encrypt?body=xxx  （快速测试用）
+     */
+    @GetMapping(value = "tc-encrypt")
+    public String tcEncryptGet(
+        @RequestParam(required = false, defaultValue = "") String body,
+        @RequestParam(required = false, defaultValue = "false") boolean gzip
+    ) throws Exception {
+        return tcEncrypt(body, gzip);
+    }
+
+    /**
      * POST /api/tt-encrypt/tc-decrypt
-     * body: Base64 编码的 tc 协议加密数据（来自 HAR 文件）
-     * 返回: 解压后的明文字符串
+     * body: Base64 编码的 tc 协议加密数据（来自 HAR 文件或 tc-encrypt 输出）
+     * 返回: 解密/解压后的明文字符串（若解密结果以 GZIP 魔数 0x1f8b 开头则自动 GZIP 解压）
      *
-     * tc 协议格式: [2字节 "tc"] + [2字节版本] + [4字节元数据] + [bvx2 压缩数据]
-     * 使用 Apple libcompression.dylib 进行解压
+     * 支持：
+     * 1. v16 FlowBasicDynamic 加密帧：[74 63 05 10 00 00] + [32B seed] + [AES-128-CBC(SHA-512 || plain)]
+     * 2. 旧版压缩帧：[2字节 "tc"] + [2字节版本] + [4字节元数据] + [bvx2/zlib 压缩数据]
      */
     @PostMapping(value = "tc-decrypt")
     public String tcDecrypt(@RequestBody String body) throws Exception {
@@ -86,9 +124,10 @@ public class TTEncryptController {
         }
         long t0 = System.currentTimeMillis();
         byte[] encrypted = Base64.getDecoder().decode(body.trim());
-        byte[] plaintext = ttEncryptServiceWorker.tcDecrypt(encrypted).get();
-        log.info("[HTTP-TRACE][POST /api/tt-encrypt/tc-decrypt] encBytes={} plainBytes={} durationMs={}",
-            encrypted.length, plaintext.length, System.currentTimeMillis() - t0);
+        byte[] decrypted = ttEncryptServiceWorker.tcDecrypt(encrypted).get();
+        byte[] plaintext = gunzipIfNeeded(decrypted);
+        log.info("[HTTP-TRACE][POST /api/tt-encrypt/tc-decrypt] encBytes={} decBytes={} plainBytes={} gunzipped={} durationMs={}",
+            encrypted.length, decrypted.length, plaintext.length, plaintext != decrypted, System.currentTimeMillis() - t0);
         return new String(plaintext, StandardCharsets.UTF_8);
     }
 
@@ -155,6 +194,32 @@ public class TTEncryptController {
     @GetMapping(value = "bvx2-decompress")
     public String bvx2DecompressGet(@RequestParam(required = false, defaultValue = "") String body) throws Exception {
         return bvx2Decompress(body);
+    }
+
+    private static byte[] gzipCompress(byte[] input) throws IOException {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        try (GZIPOutputStream gzos = new GZIPOutputStream(baos)) {
+            gzos.write(input);
+        }
+        return baos.toByteArray();
+    }
+
+    private static byte[] gunzipIfNeeded(byte[] data) {
+        if (data == null || data.length < 2 || (data[0] & 0xFF) != 0x1F || (data[1] & 0xFF) != 0x8B) {
+            return data;
+        }
+        try (GZIPInputStream gzis = new GZIPInputStream(new ByteArrayInputStream(data));
+             ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = gzis.read(buf)) != -1) {
+                baos.write(buf, 0, n);
+            }
+            return baos.toByteArray();
+        } catch (IOException e) {
+            log.debug("tc-decrypt 内层 0x1f8b 非有效 GZIP，返回原始解密字节: {}", e.getMessage());
+            return data;
+        }
     }
 
     @ExceptionHandler(IllegalArgumentException.class)

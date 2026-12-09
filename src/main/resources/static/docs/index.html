@@ -582,7 +582,7 @@
 
   async function init() {
     try {
-      const resp = await fetch("/openapi.json");
+      const resp = await fetch("/openapi.json", { cache: "no-store" });
       state.spec = await resp.json();
       document.getElementById("specVersion").textContent = (state.spec.info && state.spec.info.version) || "1.0";
       const list = [];
@@ -881,7 +881,7 @@
 
   async function loadHarAnalysis() {
     try {
-      const r = await fetch("/docs/har-analysis.json");
+      const r = await fetch("/docs/har-analysis.json", { cache: "no-store" });
       harData = await r.json();
       renderHarView();
     } catch (e) {

@@ -20,12 +20,15 @@ import org.slf4j.LoggerFactory;
 
 import javax.crypto.Cipher;
 import javax.crypto.spec.GCMParameterSpec;
+import javax.crypto.spec.IvParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.security.SecureRandom;
+import java.util.Arrays;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -47,6 +50,19 @@ public class TTEncryptService {
     private static final int COMPRESSION_LZFSE = 0x801;
     private static final int MAX_DECOMPRESSED_CAP = 16 * 1024 * 1024;
     private static final int MIN_SCRATCH_SIZE = 65536;
+
+    /** v16 tc 帧 6 字节固定头："tc" (0x7463) + 版本 0x0510 + 0x0000 */
+    private static final byte[] TC_V16_HEADER = new byte[] { 0x74, 0x63, 0x05, 0x10, 0x00, 0x00 };
+    private static final int TC_V16_SEED_LEN = 32;
+    private static final int TC_V16_SHA512_LEN = 64;
+    private static final int TC_V16_PREFIX_LEN = TC_V16_HEADER.length + TC_V16_SEED_LEN; // 38 (0x26)
+    private static final int TC_V16_MIN_LEN = TC_V16_PREFIX_LEN + TC_V16_SHA512_LEN + 16; // 118 (0x76)
+
+    /** FlowBasicDynamic (16.0.0) KDF 64 字节固定盐值（0x8146e10 ^ 0x8146e50） */
+    private static final byte[] TC_V16_KDF_SALT = hexToBytes(
+        "4dd4c2e6b83162090e52b3c7a6733ba41cb2462b829ab58a196b39db57177524"
+            + "f49baf7f08e8d68d26a72e37c1a95a2f1f05a51892aef2949732b62a38aadd58"
+    );
 
     private final UnidbgProperties props;
     private final GraceIpaEngine graceIpaEngine;
@@ -289,8 +305,59 @@ public class TTEncryptService {
     }
 
     /**
-     * 解密 tc 协议格式的数据
-     * 格式：[2字节头部 "tc" 0x7463] + [2字节版本 0x0510] + [4字节元数据] + [bvx2/lzfse 压缩数据]
+     * 按 iOS 16.0.0 FlowBasicDynamic 协议加密为 tc 帧：
+     * [6B 头 74 63 05 10 00 00] + [32B seed] + [AES-128-CBC(SHA-512(plain) || plain, PKCS#7)]
+     */
+    public byte[] tcEncrypt(byte[] plaintext) {
+        byte[] seed = new byte[TC_V16_SEED_LEN];
+        secureRandom.nextBytes(seed);
+        return tcEncrypt(plaintext, seed);
+    }
+
+    /**
+     * 使用指定 32 字节 seed 加密为 v16 tc 帧（便于确定性测试与协议比对）。
+     */
+    public byte[] tcEncrypt(byte[] plaintext, byte[] seed) {
+        long t0 = System.currentTimeMillis();
+        byte[] input = plaintext != null ? plaintext : new byte[0];
+        if (seed == null || seed.length != TC_V16_SEED_LEN) {
+            throw new IllegalArgumentException("tc seed must be 32 bytes");
+        }
+        try {
+            byte[] keyAndIv = deriveTcV16KeyAndIv(seed);
+            byte[] aesKey = Arrays.copyOfRange(keyAndIv, 0, 16);
+            byte[] aesIv = Arrays.copyOfRange(keyAndIv, 16, 32);
+
+            byte[] plainDigest = sha512(input);
+            byte[] payload = new byte[TC_V16_SHA512_LEN + input.length];
+            System.arraycopy(plainDigest, 0, payload, 0, TC_V16_SHA512_LEN);
+            System.arraycopy(input, 0, payload, TC_V16_SHA512_LEN, input.length);
+
+            Cipher cipher = Cipher.getInstance("AES/CBC/PKCS5Padding");
+            cipher.init(Cipher.ENCRYPT_MODE, new SecretKeySpec(aesKey, "AES"), new IvParameterSpec(aesIv));
+            byte[] ciphertext = cipher.doFinal(payload);
+
+            byte[] out = new byte[TC_V16_PREFIX_LEN + ciphertext.length];
+            System.arraycopy(TC_V16_HEADER, 0, out, 0, TC_V16_HEADER.length);
+            System.arraycopy(seed, 0, out, TC_V16_HEADER.length, TC_V16_SEED_LEN);
+            System.arraycopy(ciphertext, 0, out, TC_V16_PREFIX_LEN, ciphertext.length);
+
+            log.info("[UNIDBG-TRACE][TTEncrypt#{}][TC-ENCRYPT] mode=V16_AES128_CBC inLen={} outLen={} elapsedMs={}",
+                instanceId, input.length, out.length, System.currentTimeMillis() - t0);
+            return out;
+        } catch (IllegalArgumentException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new IllegalStateException("tcEncrypt failed: " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * 解密 tc 协议格式的数据：
+     * 1. 优先识别 iOS 16.0.0 FlowBasicDynamic 加密帧：
+     *    [6B 头 74 63 05 10 00 00] + [32B seed] + [AES-128-CBC(SHA-512(plain) || plain, PKCS#7)]
+     *    通过 SHA-512 完整性校验确认后直接返回明文；
+     * 2. 否则兼容旧版 [2B "tc" 0x7463] + [2B 版本] + [4B 元数据] + [bvx2/lzfse 或 zlib 压缩载荷]。
      */
     public byte[] tcDecrypt(byte[] encrypted) {
         long t0 = System.currentTimeMillis();
@@ -301,6 +368,22 @@ public class TTEncryptService {
         int magic = ((encrypted[0] & 0xFF) << 8) | (encrypted[1] & 0xFF);
         if (magic != 0x7463) {
             throw new IllegalArgumentException(String.format("invalid tc header: 0x%04X (expected 0x7463)", magic));
+        }
+
+        // 1. 优先尝试 v16 FlowBasicDynamic SHA-512 + AES-128-CBC 解密
+        if (isTcV16AesCandidate(encrypted)) {
+            byte[] aesPlain = tryTcV16AesDecrypt(encrypted);
+            if (aesPlain != null) {
+                log.info("[UNIDBG-TRACE][TTEncrypt#{}][TC-DECRYPT-DONE] mode=V16_AES128_CBC inLen={} outLen={} elapsedMs={}",
+                    instanceId, encrypted.length, aesPlain.length, System.currentTimeMillis() - t0);
+                return aesPlain;
+            }
+            // 若偏移 8 处并非旧版 bvx 魔数，说明明确是损坏/篡改的 v16 AES 帧，直接拒绝避免误落入无校验 LZ4 解压
+            boolean looksLikeBvx = encrypted.length >= 11
+                && encrypted[8] == 'b' && encrypted[9] == 'v' && encrypted[10] == 'x';
+            if (!looksLikeBvx) {
+                throw new IllegalArgumentException("tc v16 AES-128-CBC decrypt or SHA-512 integrity check failed");
+            }
         }
 
         int version = ((encrypted[2] & 0xFF) << 8) | (encrypted[3] & 0xFF);
@@ -324,6 +407,69 @@ public class TTEncryptService {
                 instanceId, e.getMessage());
             return decompressWithJavaInflater(compressed);
         }
+    }
+
+    private static boolean isTcV16AesCandidate(byte[] data) {
+        if (data.length < TC_V16_MIN_LEN || ((data.length - TC_V16_PREFIX_LEN) & 0x0F) != 0) {
+            return false;
+        }
+        for (int i = 0; i < TC_V16_HEADER.length; i++) {
+            if (data[i] != TC_V16_HEADER[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private byte[] tryTcV16AesDecrypt(byte[] encrypted) {
+        try {
+            byte[] seed = Arrays.copyOfRange(encrypted, TC_V16_HEADER.length, TC_V16_PREFIX_LEN);
+            byte[] keyAndIv = deriveTcV16KeyAndIv(seed);
+            byte[] aesKey = Arrays.copyOfRange(keyAndIv, 0, 16);
+            byte[] aesIv = Arrays.copyOfRange(keyAndIv, 16, 32);
+
+            Cipher cipher = Cipher.getInstance("AES/CBC/PKCS5Padding");
+            cipher.init(Cipher.DECRYPT_MODE, new SecretKeySpec(aesKey, "AES"), new IvParameterSpec(aesIv));
+            byte[] decrypted = cipher.doFinal(encrypted, TC_V16_PREFIX_LEN, encrypted.length - TC_V16_PREFIX_LEN);
+            if (decrypted.length < TC_V16_SHA512_LEN) {
+                return null;
+            }
+
+            byte[] expectedDigest = Arrays.copyOfRange(decrypted, 0, TC_V16_SHA512_LEN);
+            byte[] plaintext = Arrays.copyOfRange(decrypted, TC_V16_SHA512_LEN, decrypted.length);
+            byte[] actualDigest = sha512(plaintext);
+            if (!MessageDigest.isEqual(expectedDigest, actualDigest)) {
+                log.debug("tc v16 AES-128-CBC SHA-512 校验未通过，回退至压缩解包路径");
+                return null;
+            }
+            return plaintext;
+        } catch (Exception e) {
+            log.debug("tc v16 AES-128-CBC 解密未匹配，回退至压缩解包路径: {}", e.getMessage());
+            return null;
+        }
+    }
+
+    private static byte[] deriveTcV16KeyAndIv(byte[] seed) throws Exception {
+        byte[] h1 = sha512(seed);
+        byte[] kdfInput = new byte[TC_V16_SHA512_LEN + TC_V16_KDF_SALT.length];
+        System.arraycopy(h1, 0, kdfInput, 0, TC_V16_SHA512_LEN);
+        System.arraycopy(TC_V16_KDF_SALT, 0, kdfInput, TC_V16_SHA512_LEN, TC_V16_KDF_SALT.length);
+        return sha512(kdfInput);
+    }
+
+    private static byte[] sha512(byte[] data) throws Exception {
+        MessageDigest md = MessageDigest.getInstance("SHA-512");
+        return md.digest(data);
+    }
+
+    private static byte[] hexToBytes(String hex) {
+        int len = hex.length();
+        byte[] out = new byte[len / 2];
+        for (int i = 0; i < len; i += 2) {
+            out[i / 2] = (byte) ((Character.digit(hex.charAt(i), 16) << 4)
+                + Character.digit(hex.charAt(i + 1), 16));
+        }
+        return out;
     }
 
     public byte[] decompressBVX2(byte[] bvx2Data) {

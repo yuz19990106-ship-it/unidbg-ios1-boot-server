@@ -276,11 +276,37 @@
         }
       }
     },
+    "/api/tt-encrypt/tc-encrypt": {
+      "post": {
+        "tags": ["TTEncrypt"],
+        "summary": "加密为 v16 tc 协议帧（POST）",
+        "description": "按 iOS 16.0.0 FlowBasicDynamic 协议加密：[6B 746305100000] + [32B seed] + [AES-128-CBC(SHA-512 || plain, PKCS#7)]，返回 Base64。传 gzip=true 时先 GZIP 压缩再加密（对齐真机 device_register / app_log 链路）。",
+        "parameters": [
+          {
+            "name": "gzip",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "boolean", "default": false },
+            "description": "为 true 时先 GZIP 压缩再 tcEncrypt"
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": { "example": "{\"magic_tag\":\"ss_app_log\",\"header\":{\"aid\":482431}}" },
+            "text/plain": { "example": "{\"magic_tag\":\"ss_app_log\",\"header\":{\"aid\":482431}}" }
+          }
+        },
+        "responses": {
+          "200": { "description": "Base64 编码的 v16 tc 加密帧" }
+        }
+      }
+    },
     "/api/tt-encrypt/tc-decrypt": {
       "post": {
         "tags": ["TTEncrypt"],
         "summary": "解密 tc 协议帧（POST）",
-        "description": "格式：[2B 'tc'] + [2B 版本] + [4B 元数据] + [BVX2/LZFSE/DEFLATE 压缩数据]，输入 Base64；支持灵活 Content-Type（text/plain、application/json、application/octet-stream 等）。",
+        "description": "优先按 iOS 16.0.0 FlowBasicDynamic 协议解密（[6B 746305100000] + [32B seed] + [AES-128-CBC(SHA-512 || plain)]，若内层为 GZIP 0x1f8b 则自动解压返回可读明文）；未命中时回退至旧版 [2B 'tc' + 2B 版本 + 4B 元数据 + BVX2/LZFSE/DEFLATE]。输入 Base64。",
         "requestBody": {
           "required": true,
           "content": {
@@ -290,7 +316,7 @@
           }
         },
         "responses": {
-          "200": { "description": "解压后的明文字符串" },
+          "200": { "description": "解密/解压后的明文字符串" },
           "400": { "description": "无效 Base64、空请求体或非法头部魔数" }
         }
       },
