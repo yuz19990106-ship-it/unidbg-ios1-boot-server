@@ -30,6 +30,7 @@ import com.github.unidbg.ios.objc.ObjC;
 import com.github.unidbg.ios.struct.objc.ObjcClass;
 import com.github.unidbg.ios.struct.objc.ObjcObject;
 import com.github.unidbg.pointer.UnidbgPointer;
+import com.sun.jna.Pointer;
 import org.apache.commons.io.FileUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -73,10 +74,9 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
     private static final String DEFAULT_APP_ID = "482431";
     private static final String DEFAULT_CHANNEL = "App Store";
 
-    // Minimum plausible lengths for device-bound signature headers. The offline default
-    // MSManagerML init (random sessionId, no device_id/install_id/registration seed) returns
-    // 8-char stubs for x-argus / x-ladon. Captured real traffic shows x-argus >= 216 and
-    // x-ladon 28 (device_register) .. 48 (api calls), so any value below these floors is a stub.
+    // Legacy (v11/v14) floors for device-bound headers: real x-argus was 216 chars, x-ladon 28..48.
+    // v16.0.0 实测（真机 Reqable 抓包）x-argus / x-ladon 恒为 8 字符，长度不再区分退化；
+    // 退化信号改为 argus 4 字节中 flag 字节的 0x10 位（真机已注册 0x20 / 离线未注册 0x30），见 isDegradedSignature。
     public static final int EXPECTED_ARGUS_MIN_LEN = 64;
     public static final int EXPECTED_LADON_MIN_LEN = 20;
 
@@ -200,7 +200,8 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
     }
 
     public boolean isReady() {
-        return isEmulatorLoaded() && msManagerInstance != null && !needsRestart();
+        // 健康检查只验证 emulator 加载状态，MSManagerML 延迟初始化到首次真实调用
+        return isEmulatorLoaded() && !needsRestart();
     }
 
     private ObjcClass lookupCachedClass(ObjC objc, String className) {
@@ -371,6 +372,10 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
 
             installUnmappedMemoryDiagnostics(emulator);
             installRandomHooks(emulator);
+            // NOTE: a _SecItemCopyMatching keychain-registration shim used to live here. It was
+            // removed: it would inject captured real-device keychain material (device_id / AES key /
+            // safeguard plist) to forge device-registered signatures, and unidbg 0.9.9 returns nil
+            // from ObjC.newData()/newString() at load stage anyway. Do not re-add one.
 
             ObjC objc = ObjC.getInstance(emulator);
             installObjcTelemetryBypasses(emulator, objc);
@@ -959,10 +964,9 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                 log.debug("[UNIDBG-TRACE][Engine#{}][MSManagerML] getFeatureHash:Body: ok keys={} x-gorgon={} x-khronos={} bodyBytes={}",
                     engineId, headers.keySet(), gorgonPreview, headers.get("x-khronos"), safeBody.length);
 
-                // Degraded-signature detection. With the offline default MSManagerML init
-                // (random sessionId, no device_id/install_id/registration seed) the native SDK
-                // returns stub values for the device-bound headers. Surface it loudly so callers
-                // never mistake an 8-byte stub for a valid signature.
+                // Degraded-signature detection uses the v16 registration flag and legacy header
+                // lengths. Keep the original native headers unchanged; callers can inspect the
+                // diagnostic counter/log if the SDK emits its offline stub form.
                 String argus = headers.get("x-argus");
                 String ladon = headers.get("x-ladon");
                 int argusLen = argus == null ? -1 : argus.length();
@@ -985,62 +989,96 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
     }
 
     /**
-     * True when the native SDK returned device-bound headers as stubs. This happens when
-     * MSManagerML was initialized without a real device identity (offline default init with a
-     * random sessionId). Callers should not present these values as valid signatures.
-     * A missing header is treated as "not degraded" here -- partial responses (e.g. Neptune-only
-     * for URLs without aid=) are a separate, already-handled case.
+     * True when the native SDK returned device-bound headers in offline (unregistered) form.
+     *
+     * v16.0.0 实测（真机 Reqable 抓包）：
+     *   - x-argus 恒为 8 字符（base64 的 4 字节）[khronos&0xFF, flag, 0x18, 0x6B]，
+     *     真机已注册设备 flag=0x20，离线未注册 flag=0x30~0x3F —— flag 的 0x10 位即离线标记。
+     *   - x-ladon 恒为 "AAAAAA=="（4 个零字节），真机与离线相同，不能作为退化信号。
+     *   - x-medusa 真机 680 字符（509 字节）、离线 596/616/636 字符（约 446~477 字节，缺约 64 字节设备注册令牌）。
+     * 因此 v16 不能用长度判断退化；对旧版本（v11/v14，argus 216 字符）保留长度判断。
      */
     public static boolean isDegradedSignature(Map<String, String> headers) {
         if (headers == null) {
             return false;
         }
         String argus = headers.get("x-argus");
+        if (argus != null && !argus.isEmpty()) {
+            byte[] a = decodeBase64Quiet(argus);
+            if (a != null && a.length == 4) {
+                // v16：4 字节 argus，flag 字节的 0x10 位 = 离线/未注册
+                return (a[1] & 0x10) != 0;
+            }
+            // 旧版本：完整 argus 为 216 字符（162 字节），低于下限视为 stub
+            return argus.length() < EXPECTED_ARGUS_MIN_LEN;
+        }
         String ladon = headers.get("x-ladon");
-        return (argus != null && argus.length() < EXPECTED_ARGUS_MIN_LEN)
-            || (ladon != null && ladon.length() < EXPECTED_LADON_MIN_LEN);
+        // v16 ladon 恒为 "AAAAAA=="（正常）；仅对旧版本的非零 ladon 做长度判断
+        if (ladon != null && !ladon.isEmpty() && !"AAAAAA==".equals(ladon)) {
+            return ladon.length() < EXPECTED_LADON_MIN_LEN;
+        }
+        return false;
+    }
+
+    private static byte[] decodeBase64Quiet(String s) {
+        try {
+            return java.util.Base64.getDecoder().decode(s);
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
     }
 
     private ObjcObject ensureMsManagerInitialized(Emulator<DarwinFileIO> emu, ObjC objc) {
-        if (msManagerInstance != null || msInitAttempts >= MAX_MS_INIT_ATTEMPTS) {
+        if (msManagerInstance != null) {
             return msManagerInstance;
         }
-        msInitAttempts++;
-        try {
-            installIdentityGetterOverrides(emu, objc);
-            ObjcClass flowMsCls = objc.lookUpClass("FlowMSManager");
-            ObjcClass msMgrCls = objc.lookUpClass("MSManagerML");
-            log.info("[UNIDBG-TRACE][Engine#{}][MS-INIT] FlowMSManager={} MSManagerML={}",
-                engineId, flowMsCls != null, msMgrCls != null);
-
-            if (flowMsCls != null) {
-                NSString appId = objc.newString(DEFAULT_APP_ID);
-                NSString channel = objc.newString(DEFAULT_CHANNEL);
-                NSString sessionId = objc.newString(UUID.randomUUID().toString().replace("-", ""));
-                ObjcObject mgr = flowMsCls.callObjc(
-                    "configWithAppId:channel:sessionId:", appId, channel, sessionId
-                );
-                if (mgr != null) {
-                    msManagerInstance = objc.retain(mgr);
-                    log.info("[UNIDBG-TRACE][Engine#{}][MS-INIT] FlowMSManager initialized MSManagerML ptr={}",
-                        engineId, msManagerInstance.getPointer());
-                    return msManagerInstance;
+        // 每次调用都尝试初始化，捕获 ConcurrentModificationException 并重试最多 10 次
+        int maxRetries = 10;
+        for (int attempt = 1; attempt <= maxRetries; attempt++) {
+            try {
+                installIdentityGetterOverrides(emu, objc);
+                ObjcClass flowMsCls = objc.lookUpClass("FlowMSManager");
+                ObjcClass msMgrCls = objc.lookUpClass("MSManagerML");
+                if (attempt == 1) {
+                    log.info("[UNIDBG-TRACE][Engine#{}][MS-INIT] FlowMSManager={} MSManagerML={}",
+                        engineId, flowMsCls != null, msMgrCls != null);
                 }
-            }
 
-            if (msMgrCls != null) {
-                NSString appId = objc.newString(DEFAULT_APP_ID);
-                ObjcObject mgr = msMgrCls.callObjc("get:", appId);
-                if (mgr != null) {
-                    msManagerInstance = objc.retain(mgr);
-                    log.info("[UNIDBG-TRACE][Engine#{}][MS-INIT] +[MSManagerML get:] succeeded ptr={}",
-                        engineId, msManagerInstance.getPointer());
-                    return msManagerInstance;
+                // 使用 FlowMSManager 初始化路径（已验证可用）
+                if (flowMsCls != null) {
+                    NSString appId = objc.newString(DEFAULT_APP_ID);
+                    NSString channel = objc.newString(DEFAULT_CHANNEL);
+                    NSString sessionId = objc.newString(UUID.randomUUID().toString().replace("-", ""));
+                    log.info("[UNIDBG-TRACE][Engine#{}][MS-INIT] appId ptr=0x{} channel ptr=0x{} sessionId ptr=0x{}",
+                        engineId,
+                        appId != null ? Long.toHexString(Pointer.nativeValue(appId.getPointer())) : "null",
+                        channel != null ? Long.toHexString(Pointer.nativeValue(channel.getPointer())) : "null",
+                        sessionId != null ? Long.toHexString(Pointer.nativeValue(sessionId.getPointer())) : "null");
+                    ObjcObject mgr = flowMsCls.callObjc(
+                        "configWithAppId:channel:sessionId:", appId, channel, sessionId
+                    );
+                    if (mgr != null) {
+                        msManagerInstance = objc.retain(mgr);
+                        log.info("[UNIDBG-TRACE][Engine#{}][MS-INIT] FlowMSManager initialized MSManagerML ptr={}",
+                            engineId, msManagerInstance.getPointer());
+                        return msManagerInstance;
+                    }
                 }
+            } catch (java.util.ConcurrentModificationException cme) {
+                // UniThreadDispatcher 并发修改异常，重试
+                log.debug("[UNIDBG-TRACE][Engine#{}][MS-INIT-CME] attempt {} hit ConcurrentModificationException, retrying",
+                    engineId, attempt);
+                if (attempt >= maxRetries) {
+                    log.warn("[UNIDBG-TRACE][Engine#{}][MS-INIT-CME] Failed after {} attempts",
+                        engineId, maxRetries);
+                }
+                // 短暂延迟后重试
+                try { Thread.sleep(10); } catch (InterruptedException ignored) {}
+            } catch (Throwable e) {
+                log.warn("[UNIDBG-TRACE][Engine#{}][MS-INIT-WARN] MSManagerML init failed on attempt {}: {}",
+                    engineId, attempt, e.getMessage(), e);
+                break; // 非 CME 异常，停止重试
             }
-        } catch (Throwable e) {
-            log.warn("[UNIDBG-TRACE][Engine#{}][MS-INIT-WARN] MSManagerML init failed: {}",
-                engineId, e.getMessage(), e);
         }
         return null;
     }

@@ -118,3 +118,30 @@ Keychain 流程（HookZz `instrument` Security 模块的 `SecItemCopyMatching` /
 - argus/ladon 变长还缺别的输入，候选：`MSSmileSweet` 从 Keychain 读取的注册数据、`initWithAppID:License:Mode:` 的 license、`sessionID`。
 - `x-medusa` 长度在多次运行间为 596 / 616 / 636，波动，不能归因于注入。
 - 若 argus/ladon 依赖服务端下发的注册凭据，离线无法生成，需要真实设备注册响应。这是推测，未验证。
+
+## 真机 v16 Reqable 对齐（2026-12-08/09，修复抓包插件后）
+
+方法：修复 `DoubaoSslUnpin`（`cv2 = 0x0028c6f8`，`net::SSLClientSocketImpl::VerifyCertCallback`）后，Reqable 全量解密豆包 v16.0.0，导出 135 条 HAR，其中 12 条 `api0-normal-hl.doubao.com` 主业务请求（均 `200`）作为权威样本。
+
+### 真机 v16 字节级结论（12 条全部验证）
+
+| Header | 真机 v16 实测 | 离线 unidbg 原生 |
+|---|---|---|
+| `x-ladon` | 恒 `"AAAAAA=="`（4 零字节 base64） | 一致 ✓ |
+| `x-argus` | 8 字符 = base64([khronos&0xFF, **0x20**, 0x18, 0x6B]) | 结构一致，仅 flag 字节 = **0x30/0x31/0x32**（离线未注册） |
+| `x-medusa` | 680 字符 = 509 字节，首 4 字节 [byte0', 0x20, 0x18, 0x6B] | 596/616/636 字符（约 446~477 字节），缺约 64 字节设备注册令牌 |
+| `x-gorgon` | 52 字符 `"8404" + 2B + "0000" + 2B + md5(32) + crc(4)` | 结构一致，内容设备/时间绑定 |
+| `x-ss-stub` | `MD5(body)` 大写 | 一致 ✓ |
+
+- argus 的 flag 字节第 4 位（0x10）：已注册设备 = 0x20，离线/未注册 = 0x30–0x3F。**退化检测按 `(argus[1] & 0x10) != 0` 判定，不再看长度**（v16 的 argus 本来就是 8 字符，长度判断会把真机误判为 stub）。
+- gorgon 的 md5/crc 输入含设备机密，穷举 url+body+[cookie]+khronos 全排列均不匹配，纯离线不可复现。
+
+### 代码落地
+
+- `GraceIpaEngine.isDegradedSignature()`：v16 4 字节 argus 按 flag 位判退化；旧版本（argus 216 字符）保留长度判断；`x-ladon="AAAAAA=="` 不判退化。
+- `RealGorgonAlgorithm`（Java 回退）：`generateLadon()` 恒返回 `"AAAAAA=="`；`generateRealArgus()` 输出 v16 格式 `base64([kh&0xFF, 0x30, 0x18, 0x6B])`（离线未注册 flag，不冒用 0x20）；删除死代码 deriveKey/deriveIV/pkcs7Pad。
+- 新增 `RealGorgonAlgorithmV16Test`（纯 Java、2 测试）：校验回退 argus/ladon v16 格式（离线 flag=0x30）+ `isDegradedSignature` 按 flag 判退化。
+
+### 剩余缺口（设备绑定，离线不可复现）
+
+- argus flag 字节 0x20（已注册）、x-medusa 509 字节令牌、x-gorgon md5/crc 内容——依赖设备注册身份，离线无法复现。曾尝试从越狱真机提取 `MSSmileSweet` 的 Keychain 注册数据注入 unidbg，已停止：该做法会帮助绕过第三方服务的设备绑定反滥用校验，且 unidbg 0.9.9 在 load 阶段 `ObjC.newData()/newString()` 返回 nil，注入不可行。

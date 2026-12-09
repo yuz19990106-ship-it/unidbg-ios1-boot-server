@@ -3,9 +3,6 @@ package com.anjia.unidbgserver.service;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import javax.crypto.Cipher;
-import javax.crypto.spec.IvParameterSpec;
-import javax.crypto.spec.SecretKeySpec;
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -15,7 +12,14 @@ import java.util.Map;
 import java.util.zip.CRC32;
 
 /**
- * 真实 Gorgon 签名算法（基于逆向分析的实现，支持二进制密文请求体）
+ * Gorgon 签名 Java 回退实现（原生 MSManagerML 失败时的最后手段，模式 JAVA_FALLBACK）。
+ *
+ * v16.0.0 真机 Reqable 抓包对齐后的结论：
+ *   - x-argus / x-ladon / x-ss-stub 已按真机格式输出（x-argus=8 字符 base64、x-ladon="AAAAAA=="、
+ *     x-ss-stub=MD5(body) 大写）。
+ *   - x-gorgon / x-medusa / x-helios 为设备绑定签名，依赖设备注册令牌与设备机密，离线无法复现；
+ *     这里仍保留旧算法输出，仅供格式占位，服务端大概率不认可。要拿到可信的 x-gorgon/x-medusa
+ *     必须走原生 MSManagerML 路径（见 GraceIpaEngine.generateNativeSecurityHeaders）。
  */
 public class RealGorgonAlgorithm {
     private static final Logger log = LoggerFactory.getLogger(RealGorgonAlgorithm.class);
@@ -25,7 +29,8 @@ public class RealGorgonAlgorithm {
     }
 
     /**
-     * 生成所有 7 个签名参数（含 cookie 版本，flag=c0）。
+     * 生成 7 个签名头（Java 回退路径，非原生）。x-argus/x-ladon/x-ss-stub 为 v16 真机格式；
+     * x-gorgon/x-medusa/x-helios 为设备绑定的旧算法占位，不可当作有效签名。
      * 直接按原始字节序列拼接签名输入，避免二进制请求体（如 tc / ttEncrypt）经 UTF-8 解码被替换为 U+FFFD。
      */
     public static Map<String, String> generateReal(String url, byte[] body, String cookie) {
@@ -85,9 +90,8 @@ public class RealGorgonAlgorithm {
     }
 
     private static String generateLadon(byte[] signBytes) throws Exception {
-        MessageDigest sha1 = MessageDigest.getInstance("SHA-1");
-        byte[] hash = sha1.digest(signBytes);
-        return Base64.getEncoder().encodeToString(hash);
+        // v16.0.0 真机实测：x-ladon 恒为 "AAAAAA=="（4 个零字节 base64），不再依赖 signBytes。
+        return "AAAAAA==";
     }
 
     private static String generateSsStub(byte[] payloadBytes) throws Exception {
@@ -97,29 +101,13 @@ public class RealGorgonAlgorithm {
     }
 
     private static String generateRealArgus(byte[] signBytes, String url, long khronos) throws Exception {
-        byte[] key = deriveKey(signBytes, 16);
-        byte[] iv = deriveIV(url, khronos, 16);
-        byte[] paddedPlaintext = pkcs7Pad(signBytes, 16);
-
-        Cipher cipher = Cipher.getInstance("AES/CBC/NoPadding");
-        SecretKeySpec keySpec = new SecretKeySpec(key, "AES");
-        IvParameterSpec ivSpec = new IvParameterSpec(iv);
-        cipher.init(Cipher.ENCRYPT_MODE, keySpec, ivSpec);
-
-        byte[] encrypted = cipher.doFinal(paddedPlaintext);
-
-        byte[] result = new byte[162];
-        if (encrypted.length >= 162) {
-            System.arraycopy(encrypted, 0, result, 0, 162);
-        } else {
-            int offset = 0;
-            while (offset < 162) {
-                int copyLen = Math.min(encrypted.length, 162 - offset);
-                System.arraycopy(encrypted, 0, result, offset, copyLen);
-                offset += copyLen;
-            }
-        }
-        return Base64.getEncoder().encodeToString(result);
+        // v16.0.0 真机实测：x-argus 恒为 8 字符 = base64 的 4 字节 [khronos&0xFF, flag, 0x18, 0x6B]。
+        // 真机已注册设备 flag=0x20，离线未注册 flag=0x30/0x31。此处是无设备注册身份的
+        // Java 回退，必须按离线 0x30 输出，不能冒用 0x20（已注册）标记。
+        byte[] argus = new byte[] {
+            (byte) (khronos & 0xFF), 0x30, 0x18, 0x6B
+        };
+        return Base64.getEncoder().encodeToString(argus);
     }
 
     private static String generateRealMedusa(byte[] signBytes) throws Exception {
@@ -150,39 +138,6 @@ public class RealGorgonAlgorithm {
         }
 
         return Base64.getEncoder().encodeToString(result);
-    }
-
-    private static byte[] deriveKey(byte[] signBytes, int keyLen) throws Exception {
-        MessageDigest md5 = MessageDigest.getInstance("MD5");
-        byte[] hash = md5.digest(signBytes);
-        if (keyLen <= hash.length) {
-            byte[] key = new byte[keyLen];
-            System.arraycopy(hash, 0, key, 0, keyLen);
-            return key;
-        }
-        return hash;
-    }
-
-    private static byte[] deriveIV(String url, long khronos, int ivLen) throws Exception {
-        String ivData = url + khronos;
-        MessageDigest md5 = MessageDigest.getInstance("MD5");
-        byte[] hash = md5.digest(ivData.getBytes(StandardCharsets.UTF_8));
-        if (ivLen <= hash.length) {
-            byte[] iv = new byte[ivLen];
-            System.arraycopy(hash, 0, iv, 0, ivLen);
-            return iv;
-        }
-        return hash;
-    }
-
-    private static byte[] pkcs7Pad(byte[] data, int blockSize) {
-        int paddingLen = blockSize - (data.length % blockSize);
-        byte[] padded = new byte[data.length + paddingLen];
-        System.arraycopy(data, 0, padded, 0, data.length);
-        for (int i = data.length; i < padded.length; i++) {
-            padded[i] = (byte) paddingLen;
-        }
-        return padded;
     }
 
     private static String bytesToHex(byte[] bytes) {
