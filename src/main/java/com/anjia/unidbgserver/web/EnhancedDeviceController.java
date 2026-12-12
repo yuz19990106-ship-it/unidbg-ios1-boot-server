@@ -408,29 +408,32 @@ public class EnhancedDeviceController {
     /**
      * POST /api/enhanced/stats-collect/second
      * stats_collect 第二段完整采集上报编排（最小范围，不实际发送上游）：
-     * 注入 GF 配置 -> swordPack(内层 header) -> swordPack(外层帧) -> GZIP -> tcEncrypt。
+     * 注入 GF 配置 -> （可选）原生 generateGFCollectHeader / generateGFCollectBody / GFConfig.version
+     * -> swordPack(内层 header) -> swordPack(外层帧) -> GZIP -> tcEncrypt。
      *
-     * <p>证据与契约（docs/APPLOG_PROTOCOL_ANALYSIS.md:287-291）：第二段（HAR #43，真实帧
-     * 11670B / Sword 帧 11428B）外层为
+     * <p>证据与契约（docs/APPLOG_PROTOCOL_ANALYSIS.md:287-291 + APK ai4/a.java & ai4/b.java +
+     * 探针 GfCollectBody3ProbeTest）：第二段（HAR #43，真实帧 11670B / Sword 帧 11428B）外层为
      * {@code {header: swordData({... + encrypted_dtrait}), client_time, data, version}}，
      * 无 {@code fetch_config} 字段；请求体在 tc 信封内层为 Sword 帧 Base64 文本，须先 GZIP
-     * 再 tcEncrypt（:233-244，未压缩得 {@code param invalid}）。同 URL、同 53 个 query 的
-     * 第一段（HAR #46）仅差 body 体量与签名字段。
+     * 再 tcEncrypt（:233-244，未压缩得 {@code param invalid}）。
      *
-     * <p>仓库内无第二段内层明文样本（仅结构叙述），故 {@code data} 与 {@code version} 的
-     * 语义/类型不猜、不合成：由调用方原样透传 {@code dataJson}/{@code versionJson} 的
-     * JSON 文本。{@code headerJson} 可选（须含 {@code encrypted_dtrait}，走旧透传路径）；
-     * 不提供时须传 {@code encryptedDtrait}，由本服务直调原生
-     * {@code generateGFCollectHeader:} 生成 13 键基础头并用设备指纹值覆写设备身份字段
-     * （{@code sdk_version} 为原生指针样值不覆写，见返回 gaps）。缺任一必填项显式返回
-     * 422 {@code INCOMPLETE_COLLECT_RESULT} + {@code missing} 清单，绝不合成假采集数据。
+     * <p>字段来源策略（均支持调用方透传或原生直调，不合成假数据）：
+     * <ul>
+     *   <li>{@code header}：{@code headerJson}（须含 {@code encrypted_dtrait}）优先；省略时须传
+     *       {@code encryptedDtrait}，直调原生 {@code generateGFCollectHeader:} 并用设备指纹覆写设备字段。</li>
+     *   <li>{@code data}：{@code dataJson} 优先；省略时直调原生 {@code generateGFCollectBody}
+     *       读取 {@code [RxPromise value]}，输出原生 Sword 加密的 {@code d_o0}/{@code d_m1}/{@code d_c0} 字典。</li>
+     *   <li>{@code version}：{@code versionJson} 优先；省略时读取已安装 {@code BDInstallGFConfig.version}
+     *       整数（对齐 APK {@code ai4/b.java:33}）。</li>
+     * </ul>
      *
      * @param gfConfig        stats_collect 第一段响应 data（原始 base64 串），非空时先注入；
-     *                        为空则用此前 /gf-config 注入的配置，未注入过同样判 incomplete
-     * @param headerJson      内层 header 明文 JSON 对象文本（须含 encrypted_dtrait）
+     *                        为空则用此前 /gf-config 注入的配置，未注入过判 incomplete
+     * @param headerJson      可选。内层 header 明文 JSON 对象文本（须含 encrypted_dtrait）
+     * @param encryptedDtrait headerJson 缺省时必填：设备侧采集产出的真实 encrypted_dtrait 串
      * @param clientTime      外层 client_time（秒级 Unix 时间）；缺省取服务当前时间
-     * @param dataJson        外层 data 字段的 JSON 文本（对象/数组/字符串/数字原样透传，调用方采集结果）
-     * @param versionJson     外层 version 字段的 JSON 文本（原样透传）
+     * @param dataJson        可选。外层 data 字段 JSON 文本；缺省直调原生 generateGFCollectBody 生成
+     * @param versionJson     可选。外层 version 字段 JSON 文本；缺省取已安装 BDInstallGFConfig.version
      * @param queryString     可选完整 query 串（不带 ?）；为空时用当前设备档案 query（同段1）
      */
     @PostMapping("stats-collect/second")
@@ -451,9 +454,8 @@ public class EnhancedDeviceController {
                 return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(result);
             }
 
-            // 1) 必填采集结果完整性：缺失即 incomplete，不合成任何字段。
-            //    header 二选一：调用方 headerJson（须含 encrypted_dtrait），或 encryptedDtrait
-            //    交原生 generateGFCollectHeader: 生成（生成步在 GF 安装后执行）。
+            // 1) 参数前置校验：header 二选一必填；dataJson/versionJson 若调用方提供则校验合法 JSON，
+            //    缺省时在 GF 配置安装成功后分别直调原生 generateGFCollectBody 与读取 BDInstallGFConfig.version。
             List<String> missing = new ArrayList<>();
             String header = headerJson == null ? "" : headerJson.trim();
             String encryptedDtraitValue = encryptedDtrait == null ? "" : encryptedDtrait.trim();
@@ -465,22 +467,21 @@ public class EnhancedDeviceController {
             } else if (headerFromCaller && !containsTopLevelKey(header, "encrypted_dtrait")) {
                 missing.add("headerJson.encrypted_dtrait (第二段 header 必备字段，须由设备侧采集产出)");
             }
-            if (dataJson == null || dataJson.trim().isEmpty()) {
-                missing.add("dataJson (外层 data 字段 JSON 文本，须由设备侧采集结果提供)");
-            } else if (!isValidJsonValue(dataJson.trim())) {
+            String callerData = dataJson == null ? "" : dataJson.trim();
+            boolean dataFromCaller = !callerData.isEmpty();
+            if (dataFromCaller && !isValidJsonValue(callerData)) {
                 missing.add("dataJson (须为合法 JSON 值文本)");
             }
-            if (versionJson == null || versionJson.trim().isEmpty()) {
-                missing.add("versionJson (外层 version 字段 JSON 文本，须由设备侧采集结果提供)");
-            } else if (!isValidJsonValue(versionJson.trim())) {
+            String callerVersion = versionJson == null ? "" : versionJson.trim();
+            boolean versionFromCaller = !callerVersion.isEmpty();
+            if (versionFromCaller && !isValidJsonValue(callerVersion)) {
                 missing.add("versionJson (须为合法 JSON 值文本)");
             }
             if (!missing.isEmpty()) {
                 result.put("status", "incomplete");
                 result.put("code", "INCOMPLETE_COLLECT_RESULT");
                 result.put("missing", missing);
-                result.put("message", "缺少设备侧真实采集结果，不合成假数据；请补齐后重试"
-                    + "（仓库尚无第二段内层明文样本，data/version 语义见 docs/APPLOG_PROTOCOL_ANALYSIS.md:290 缺口）");
+                result.put("message", "缺少必填参数或参数非合法 JSON，不合成假数据；请补齐后重试");
                 return ResponseEntity.status(HttpStatus.UNPROCESSABLE_ENTITY).body(result);
             }
 
@@ -497,7 +498,7 @@ public class EnhancedDeviceController {
                 result.put("missing", Arrays.asList(
                     "gfConfig (stats_collect 第一段响应 data 原始 base64 串；或先调 POST /api/enhanced/gf-config)"));
                 result.put("message", "GF 采集配置未安装到引擎（dtraitCollectConfigEmpty!=0），"
-                    + "第二段 header 的采集字段无配置来源，不继续拼帧上报");
+                    + "第二段 header/data/version 无配置来源，不继续拼帧上报");
                 return ResponseEntity.status(HttpStatus.UNPROCESSABLE_ENTITY).body(result);
             }
 
@@ -531,8 +532,39 @@ public class EnhancedDeviceController {
                 }
             }
 
-            // 3) 内层/外层两次 swordData:（外层键序按 APPLOG:290 叙述 header, client_time, data, version；
-            //    data/version 为调用方原文内嵌，不经 fastjson 重序列化，避免改写采集明文）
+            // 2c) data 来源：调用方未提供 dataJson 时直调原生 generateGFCollectBody
+            String effectiveDataJson = callerData;
+            String dataSource = "caller";
+            if (!dataFromCaller) {
+                String generatedBody = graceIpaEngine.generateGfCollectBody();
+                if (generatedBody == null || generatedBody.trim().isEmpty() || !isValidJsonValue(generatedBody.trim())) {
+                    result.put("status", "error");
+                    result.put("message", "原生 generateGFCollectBody 生成 data 返回为空或非合法 JSON");
+                    return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(result);
+                }
+                effectiveDataJson = generatedBody.trim();
+                dataSource = "native-generateGFCollectBody";
+            }
+
+            // 2d) version 来源：调用方未提供 versionJson 时读取已安装 BDInstallGFConfig.version（整数）
+            String effectiveVersionJson = callerVersion;
+            String versionSource = "caller";
+            if (!versionFromCaller) {
+                Long nativeVersion = graceIpaEngine.getGfCollectConfigVersion();
+                if (nativeVersion == null || nativeVersion <= 0L) {
+                    result.put("status", "incomplete");
+                    result.put("code", "INCOMPLETE_COLLECT_RESULT");
+                    result.put("missing", Arrays.asList(
+                        "versionJson (外层 version 字段 JSON 文本；已安装 GF 配置未返回有效 version)"));
+                    result.put("message", "缺少有效 version，不合成假值；请传入 versionJson 或确认 GF 配置解密版本");
+                    return ResponseEntity.status(HttpStatus.UNPROCESSABLE_ENTITY).body(result);
+                }
+                effectiveVersionJson = String.valueOf(nativeVersion);
+                versionSource = "native-gfConfigVersion";
+            }
+
+            // 3) 内层/外层两次 swordData:（外层键序按 APPLOG:290 与 APK ai4/b.java：header, client_time, data, version；
+            //    data/version 原文内嵌，不经 fastjson 重序列化，避免改写采集明文或 Sword 加密串）
             String packedHeader = graceIpaEngine.swordPack(header.getBytes(StandardCharsets.UTF_8));
             if (packedHeader == null || packedHeader.isEmpty()) {
                 result.put("status", "error");
@@ -541,7 +573,7 @@ public class EnhancedDeviceController {
             }
             long clientTimeSec = clientTime != null ? clientTime : System.currentTimeMillis() / 1000L;
             String outerJson = "{\"header\":\"" + packedHeader + "\",\"client_time\":" + clientTimeSec
-                + ",\"data\":" + dataJson.trim() + ",\"version\":" + versionJson.trim() + "}";
+                + ",\"data\":" + effectiveDataJson + ",\"version\":" + effectiveVersionJson + "}";
             String swordB64 = graceIpaEngine.swordPack(outerJson.getBytes(StandardCharsets.UTF_8));
             if (swordB64 == null || swordB64.isEmpty()) {
                 result.put("status", "error");
@@ -576,6 +608,9 @@ public class EnhancedDeviceController {
             result.put("packed_header_b64", packedHeader);
             result.put("header_source", headerSource);
             result.put("header_overrides", headerOverrides);
+            result.put("data_source", dataSource);
+            result.put("data_json_length", effectiveDataJson.getBytes(StandardCharsets.UTF_8).length);
+            result.put("version_source", versionSource);
             result.put("client_time", clientTimeSec);
             result.put("outer_json_length", outerJson.getBytes(StandardCharsets.UTF_8).length);
             result.put("body_b64", Base64.getEncoder().encodeToString(encryptedBody));
@@ -587,9 +622,16 @@ public class EnhancedDeviceController {
             result.put("send_note", "body_b64 解码后为 tc 帧（74 63 05 10 00 00 开头），"
                 + "发送前须按该 body 生成 x-gorgon/x-khronos/x-ladon/x-argus/x-medusa/x-helios/x-ss-stub 签名头；"
                 + "本接口不实际发送、不生成签名头");
-            List<String> gaps = new ArrayList<>(Arrays.asList(
-                "第二段内层 data/version 的字段语义仓库无明文样本（仅 APPLOG_PROTOCOL_ANALYSIS.md:290 叙述），"
-                    + "本接口按调用方透传原文封装，其正确性由调用方采集结果负责"));
+            List<String> gaps = new ArrayList<>();
+            if ("caller".equals(dataSource)) {
+                gaps.add("外层 data 由调用方透传原文，其采集字段完整性由调用方负责");
+            } else {
+                gaps.add("外层 data 由原生 generateGFCollectBody 生成（含原生 Sword 加密的 d_o0/d_m1/d_c0）；"
+                    + "受 unidbg 占位文件系统限制，体量（约 442B）远小于真机目录/plist 采集（HAR #43 约 11KB）");
+            }
+            if ("caller".equals(versionSource)) {
+                gaps.add("外层 version 由调用方透传原文");
+            }
             if ("caller".equals(headerSource)) {
                 gaps.add("headerJson 由调用方提供（旧透传路径），其字段值正确性由调用方负责");
             } else {
@@ -597,8 +639,8 @@ public class EnhancedDeviceController {
                     + headerOverrides + "；sdk_version 为原生占位环境下每次变化的指针样值，未覆写、不保证与真机一致");
             }
             result.put("gaps", gaps);
-            log.info("[STATS-COLLECT-2] 第二段帧构造完成 swordLen={} gzLen={} bodyLen={} gfInstalled={}",
-                swordB64.length(), gzipped.length, encryptedBody.length, gfInstalled);
+            log.info("[STATS-COLLECT-2] 第二段帧构造完成 headerSrc={} dataSrc={} verSrc={} swordLen={} gzLen={} bodyLen={} gfInstalled={}",
+                headerSource, dataSource, versionSource, swordB64.length(), gzipped.length, encryptedBody.length, gfInstalled);
             return ResponseEntity.ok(result);
         } catch (Exception e) {
             log.error("[STATS-COLLECT-2] 第二段编排失败", e);

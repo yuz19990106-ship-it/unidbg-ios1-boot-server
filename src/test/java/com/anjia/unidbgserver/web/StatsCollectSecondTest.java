@@ -77,8 +77,7 @@ class StatsCollectSecondTest {
         List<String> missing = (List<String>) body.get("missing");
         assertTrue(missing.stream().anyMatch(s -> s.startsWith("headerJson")), missing.toString());
         verify(engine, never()).generateGfCollectHeader(any(String.class));
-        assertTrue(missing.stream().anyMatch(s -> s.startsWith("dataJson")), missing.toString());
-        assertTrue(missing.stream().anyMatch(s -> s.startsWith("versionJson")), missing.toString());
+        verify(engine, never()).generateGfCollectBody();
         verify(engine, never()).swordPack(any(byte[].class));
         verify(ttEncryptWorker, never()).tcEncrypt(any(byte[].class));
     }
@@ -196,5 +195,69 @@ class StatsCollectSecondTest {
         assertEquals(HttpStatus.INTERNAL_SERVER_ERROR, resp.getStatusCode());
         verify(engine, never()).swordPack(any(byte[].class));
         verify(ttEncryptWorker, never()).tcEncrypt(any(byte[].class));
+    }
+
+    @Test
+    void nativeBodyAndVersionFallbackWhenCallerOmitsDataAndVersion() throws Exception {
+        when(engine.generateGfCollectHeader("real-dtrait-xyz")).thenReturn(
+            "{\"aid\":0,\"app_version\":\"16.0.0\",\"device_brand\":\"iPhone\","
+            + "\"device_model\":\"iPhone6,2\",\"device_platform\":\"ipad\",\"device_type\":\"x\","
+            + "\"display_name\":\"豆包\",\"encrypted_dtrait\":\"real-dtrait-xyz\",\"os\":\"iOS\","
+            + "\"os_version\":\"7.1\",\"package\":\"com.bot.doubao\",\"sdk_version\":\"4934809456\","
+            + "\"version_code\":\"16.0.0\"}");
+        String nativeBodyJson = "{\"d_o0\":\"rAAU_O0\",\"d_m1\":\"rAAU_M1\",\"d_c0\":\"rAAU_C0\"}";
+        when(engine.generateGfCollectBody()).thenReturn(nativeBodyJson);
+        when(engine.getGfCollectConfigVersion()).thenReturn(3L);
+        when(engine.swordPack(any(byte[].class)))
+            .thenReturn("PACKED_HEADER_B64")
+            .thenReturn("PACKED_OUTER_B64");
+        when(ttEncryptWorker.tcEncrypt(any(byte[].class)))
+            .thenReturn(CompletableFuture.completedFuture(new byte[]{0x74, 0x63, 0x05, 0x10, 0, 0, 1, 2, 3}));
+
+        ResponseEntity<Map<String, Object>> resp = controller.statsCollectSecond(
+            "GF-CIPHER", null, "real-dtrait-xyz", 1700000000L, null, null, null);
+
+        assertEquals(HttpStatus.OK, resp.getStatusCode());
+        Map<String, Object> body = resp.getBody();
+        assertEquals("success", body.get("status"));
+        assertEquals("native-generateGFCollectHeader", body.get("header_source"));
+        assertEquals("native-generateGFCollectBody", body.get("data_source"));
+        assertEquals("native-gfConfigVersion", body.get("version_source"));
+
+        ArgumentCaptor<byte[]> cap = ArgumentCaptor.forClass(byte[].class);
+        verify(engine).generateGfCollectBody();
+        verify(engine).getGfCollectConfigVersion();
+        verify(engine, org.mockito.Mockito.times(2)).swordPack(cap.capture());
+        String outer = new String(cap.getAllValues().get(1), StandardCharsets.UTF_8);
+        assertTrue(outer.contains("\"data\":" + nativeBodyJson), outer);
+        assertTrue(outer.contains("\"version\":3"), outer);
+        assertFalse(outer.contains("fetch_config"), outer);
+    }
+
+    @Test
+    void nativeBodyGenerationFailureIsError() {
+        when(engine.generateGfCollectBody()).thenReturn(null);
+        String headerJson = "{\"aid\":\"482431\",\"encrypted_dtrait\":\"caller-provided\"}";
+        ResponseEntity<Map<String, Object>> resp = controller.statsCollectSecond(
+            "GF-CIPHER", headerJson, null, 1700000000L, null, "3", null);
+
+        assertEquals(HttpStatus.INTERNAL_SERVER_ERROR, resp.getStatusCode());
+        verify(engine, never()).swordPack(any(byte[].class));
+        verify(ttEncryptWorker, never()).tcEncrypt(any(byte[].class));
+    }
+
+    @Test
+    void missingNativeVersionIsIncomplete() {
+        when(engine.getGfCollectConfigVersion()).thenReturn(null);
+        String headerJson = "{\"aid\":\"482431\",\"encrypted_dtrait\":\"caller-provided\"}";
+        ResponseEntity<Map<String, Object>> resp = controller.statsCollectSecond(
+            "GF-CIPHER", headerJson, null, 1700000000L, "{\"d_c0\":\"x\"}", null, null);
+
+        assertEquals(HttpStatus.UNPROCESSABLE_ENTITY, resp.getStatusCode());
+        assertEquals("INCOMPLETE_COLLECT_RESULT", resp.getBody().get("code"));
+        @SuppressWarnings("unchecked")
+        List<String> missing = (List<String>) resp.getBody().get("missing");
+        assertTrue(missing.stream().anyMatch(s -> s.startsWith("versionJson")), missing.toString());
+        verify(engine, never()).swordPack(any(byte[].class));
     }
 }

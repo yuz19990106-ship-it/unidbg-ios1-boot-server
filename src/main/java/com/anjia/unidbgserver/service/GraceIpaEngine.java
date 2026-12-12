@@ -125,6 +125,8 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
     private volatile String gfCollectConfigCipher;
     /** 上次成功装入的 GF 配置密文：相同密文只装一次，避免每次 generate 重置原生延迟采集计时。 */
     private volatile String gfCollectConfigInstalledCipher;
+    /** 已安装 BDInstallGFConfig 的 version 字段（供 stats_collect 第二段外层 version 使用）。 */
+    private volatile Long gfCollectConfigVersion;
     /** {@code -[BDInstallGFManager delayCollectGFAfterRegisterSuccess]} 是否已为当前配置触发过。 */
     private volatile String gfDelayCollectTriggeredCipher;
     /** dispatch_after 泵：HookZz 拦 {@code _dispatch_after} 时入队的 block 指针（when, blockAddr）。 */
@@ -3331,6 +3333,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             return;
         }
         gfCollectConfigCipher = next;
+        gfCollectConfigVersion = null;
         if (next == null) {
             gfCollectConfigInstalledCipher = null;
             gfDelayCollectTriggeredCipher = null;
@@ -3349,6 +3352,11 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
     /** GF 采集配置是否已注入（dtrait type=23 前置条件之一）。 */
     public boolean hasGfCollectConfig() {
         return gfCollectConfigCipher != null && !gfCollectConfigCipher.isEmpty();
+    }
+
+    /** 最近一次成功安装的 BDInstallGFConfig.version（未安装时返回 null）。 */
+    public Long getGfCollectConfigVersion() {
+        return gfCollectConfigVersion;
     }
 
     /**
@@ -3527,6 +3535,117 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
     }
 
     /**
+     * 调用原生 {@code -[BDInstallGFManager generateGFCollectBody]} 生成 stats_collect 第二段
+     * 外层 {@code data} 字段字典（如 {@code d_o0}/{@code d_m1}/{@code d_c0}，各值已由原生
+     * {@code swordData:} 加密），经 {@code NSJSONSerialization} 序列化为 JSON 文本返回。
+     *
+     * <p>实测确认（GfCollectBody2/3ProbeTest）：{@code generateGFCollectBody} 返回已同步就绪的
+     * {@code RxPromise}，直接读取 {@code [promise value]}（必要时回退 {@code waitForValueWithTimeout:}）
+     * 即可获得 {@code __NSDictionaryI}，无需构造 Block 回调桩。
+     *
+     * @return data 明文 JSON 对象文本；引擎未就绪、GF 配置未安装或原生返回 nil 时返回 null
+     */
+    public String generateGfCollectBody() {
+        if (!isIpaAvailable()) {
+            return null;
+        }
+        return executeOnEmulatorThread("BDInstallGFManager.generateGFCollectBody", () -> {
+            Emulator<DarwinFileIO> emu = ensureEmulatorLoaded();
+            ObjC objc = ObjC.getInstance(emu);
+            long pool = pushAutoreleasePool(emu);
+            try {
+                if (gfCollectConfigCipher != null && !installGfCollectConfigIfPresent(objc)) {
+                    log.warn("[UNIDBG-TRACE][Engine#{}][GF-BODY] GF config install failed before generateGFCollectBody", engineId);
+                    return null;
+                }
+                ObjcClass gfCls = lookupCachedClass(objc, "BDInstallGFManager");
+                if (gfCls == null) {
+                    log.warn("[UNIDBG-TRACE][Engine#{}][GF-BODY] BDInstallGFManager class not found", engineId);
+                    return null;
+                }
+                ObjcObject gf = gfCls.callObjc("sharedInstance");
+                if (gf == null) {
+                    log.warn("[UNIDBG-TRACE][Engine#{}][GF-BODY] BDInstallGFManager.sharedInstance returned nil", engineId);
+                    return null;
+                }
+                if (!objc.respondsToSelector(gfCls, "generateGFCollectBody")) {
+                    log.warn("[UNIDBG-TRACE][Engine#{}][GF-BODY] generateGFCollectBody selector missing", engineId);
+                    return null;
+                }
+                if (objc.respondsToSelector(gfCls, "dtraitCollectConfigEmpty")
+                    && gf.callObjcLong("dtraitCollectConfigEmpty") != 0L) {
+                    log.warn("[UNIDBG-TRACE][Engine#{}][GF-BODY] dtraitCollectConfigEmpty!=0, skipping generateGFCollectBody", engineId);
+                    return null;
+                }
+                ObjcObject promise = gf.callObjc("generateGFCollectBody");
+                if (promise == null) {
+                    log.warn("[UNIDBG-TRACE][Engine#{}][GF-BODY] generateGFCollectBody returned nil", engineId);
+                    return null;
+                }
+                ObjcObject payloadObj = promise;
+                ObjcClass promiseCls = promise.getObjClass();
+                if (promiseCls != null && objc.respondsToSelector(promiseCls, "value")) {
+                    ObjcObject val = promise.callObjc("value");
+                    if (val == null && objc.respondsToSelector(promiseCls, "waitForValueWithTimeout:")) {
+                        Number waitRet = objc.msgSend(emu, promise, objc.registerName("waitForValueWithTimeout:"), 5.0d);
+                        if (waitRet != null && waitRet.longValue() != 0L) {
+                            val = ObjcObject.create(emu, UnidbgPointer.pointer(emu, waitRet.longValue()));
+                        }
+                    }
+                    payloadObj = val;
+                }
+                if (payloadObj == null) {
+                    log.warn("[UNIDBG-TRACE][Engine#{}][GF-BODY] RxPromise resolved to nil", engineId);
+                    return null;
+                }
+                ObjcClass outCls = payloadObj.getObjClass();
+                String outClsName = outCls != null ? outCls.getName() : "?";
+                if (outClsName.contains("Data")) {
+                    NSData outData = payloadObj.toNSData();
+                    byte[] raw = outData != null ? outData.getBytes() : null;
+                    String json = raw != null ? new String(raw, StandardCharsets.UTF_8) : null;
+                    log.info("[UNIDBG-TRACE][Engine#{}][GF-BODY] generateGFCollectBody ok outCls={} jsonLen={}",
+                        engineId, outClsName, json != null ? json.length() : -1);
+                    return json;
+                }
+                if (outClsName.contains("String")) {
+                    NSString ns = payloadObj.toNSString();
+                    String json = ns != null ? ns.getString() : null;
+                    log.info("[UNIDBG-TRACE][Engine#{}][GF-BODY] generateGFCollectBody ok outCls={} jsonLen={}",
+                        engineId, outClsName, json != null ? json.length() : -1);
+                    return json;
+                }
+                ObjcClass jsonCls = lookupCachedClass(objc, "NSJSONSerialization");
+                if (jsonCls == null) {
+                    log.warn("[UNIDBG-TRACE][Engine#{}][GF-BODY] NSJSONSerialization class not found", engineId);
+                    return null;
+                }
+                if (jsonCls.callObjcInt("isValidJSONObject:", payloadObj) == 0) {
+                    log.warn("[UNIDBG-TRACE][Engine#{}][GF-BODY] payload is not valid JSON object outCls={}", engineId, outClsName);
+                    return null;
+                }
+                ObjcObject jsonDataObj = jsonCls.callObjc("dataWithJSONObject:options:error:", payloadObj, 0L, null);
+                if (jsonDataObj == null) {
+                    log.warn("[UNIDBG-TRACE][Engine#{}][GF-BODY] dataWithJSONObject returned nil outCls={}", engineId, outClsName);
+                    return null;
+                }
+                NSData jsonData = jsonDataObj.toNSData();
+                byte[] raw = jsonData != null ? jsonData.getBytes() : null;
+                String json = raw != null ? new String(raw, StandardCharsets.UTF_8) : null;
+                log.info("[UNIDBG-TRACE][Engine#{}][GF-BODY] generateGFCollectBody ok outCls={} jsonLen={}",
+                    engineId, outClsName, json != null ? json.length() : -1);
+                return json;
+            } catch (Throwable e) {
+                logEmulatorFailureContext("BDInstallGFManager.generateGFCollectBody", -1L, 0L, e);
+                log.warn("[UNIDBG-TRACE][Engine#{}][GF-BODY] generateGfCollectBody failed: {}", engineId, e.getMessage(), e);
+                return null;
+            } finally {
+                popAutoreleasePool(emu, pool);
+            }
+        });
+    }
+
+    /**
      * BDInstallDtrait 链(type 仅 0/1)与 Badger 链(scene=23)必须拆开：type=23 不是
      * BDInstallDtraitBizUtil.encryptDtraitWithType 的合法入参，强行透传只会在
      * dispatch_semaphore_wait 处挂住后返回 nil。Badger 载荷须经 BadgerHandler
@@ -3571,8 +3690,9 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         gf.call("setLocalConfig:", gfCfg);
         long empty = objc.respondsToSelector(gfMgrCls, "dtraitCollectConfigEmpty")
             ? gf.callObjcLong("dtraitCollectConfigEmpty") : -1L;
+        long cfgVersion = gfCfg.callObjcLong("version");
         log.info("[UNIDBG-TRACE][Engine#{}][DTRAIT] GF collect config installed: version={} delaySeconds={} dtraitCollectConfigEmpty={}",
-            engineId, gfCfg.callObjcLong("version"), gfCfg.callObjcLong("delaySeconds"), empty);
+            engineId, cfgVersion, gfCfg.callObjcLong("delaySeconds"), empty);
         // 调试：dump GF config 全部属性，确认 dtrait 采集字段表是否注入
         try {
             String desc = gfCfg.getDescription();
@@ -3597,6 +3717,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         boolean installed = empty == 0L;
         if (installed) {
             gfCollectConfigInstalledCipher = cipher;
+            gfCollectConfigVersion = cfgVersion;
             triggerGfDelayCollectIfNeeded(objc, gf, gfCfg, cipher);
         }
         return installed;

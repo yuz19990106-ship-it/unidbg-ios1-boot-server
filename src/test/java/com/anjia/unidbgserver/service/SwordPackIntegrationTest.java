@@ -1,11 +1,14 @@
 package com.anjia.unidbgserver.service;
 
+import com.alibaba.fastjson.JSONArray;
+import com.alibaba.fastjson.JSONObject;
 import com.anjia.unidbgserver.config.UnidbgProperties;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 
 import java.io.File;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.Base64;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -13,14 +16,14 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * 集成测试：验证 {@link GraceIpaEngine#swordPack(byte[])} 调用原生
- * {@code -[BDInstallGFManager swordData:]} 可将 stats_collect 第一段 JSON
- * 封装为 {@code AC 00 14 00} 开头的 Sword Base64 帧。
- * 前置条件：本地存在 16.0.0 IPA（缺失时自动跳过）。
+ * 集成测试：验证 {@link GraceIpaEngine#swordPack(byte[])}（原生 {@code -[BDInstallGFManager swordData:]}）
+ * 与 {@link GraceIpaEngine#generateGfCollectBody()}（原生 {@code -[BDInstallGFManager generateGFCollectBody]}）。
+ * 前置条件：本地存在 16.0.0 IPA（缺失时自动跳过）；若存在本地 HAR 则顺带验证原生 GF 采集体与配置版本。
  */
 class SwordPackIntegrationTest {
 
     private static final String DEFAULT_IPA_PATH = "research/豆包-16.0.0.ipa";
+    private static final String DEFAULT_HAR_PATH = "data/captured/api-normal.doubao.com_2026_12_09_13_09_33.har";
 
     @Test
     void swordPack_encodesFetchConfigJsonToSwordFrame() throws Exception {
@@ -59,6 +62,60 @@ class SwordPackIntegrationTest {
             assertEquals((byte) 0x00, outerBin[1]);
             assertEquals((byte) 0x14, outerBin[2]);
             assertEquals((byte) 0x00, outerBin[3]);
+
+            // 若本地存在 HAR 抓包，顺带在同一次 IPA 加载内验证原生 generateGfCollectBody 与 GFConfig.version
+            String gfConfigCipher = loadGfConfigFromHar(new File(DEFAULT_HAR_PATH));
+            if (gfConfigCipher != null) {
+                engine.setGfCollectConfig(gfConfigCipher);
+                assertTrue(engine.ensureGfCollectConfigInstalled(), "GF 配置应成功安装");
+                Long cfgVersion = engine.getGfCollectConfigVersion();
+                assertNotNull(cfgVersion, "已安装 GF 配置应返回 version");
+                assertTrue(cfgVersion > 0L, "GF 配置 version 应为正整数: " + cfgVersion);
+
+                String bodyJson = engine.generateGfCollectBody();
+                assertNotNull(bodyJson, "generateGfCollectBody 不应返回 null");
+                JSONObject bodyObj = JSONObject.parseObject(bodyJson);
+                assertNotNull(bodyObj, "generateGfCollectBody 应返回 JSON 对象");
+                assertTrue(bodyObj.containsKey("d_o0") && bodyObj.containsKey("d_m1") && bodyObj.containsKey("d_c0"),
+                    "应包含 d_o0/d_m1/d_c0 采集键: " + bodyObj.keySet());
+                for (String key : new String[]{"d_o0", "d_m1", "d_c0"}) {
+                    String b64 = bodyObj.getString(key);
+                    assertNotNull(b64, key + " 不应为空");
+                    byte[] raw = Base64.getDecoder().decode(b64.replace("\r", "").replace("\n", ""));
+                    assertTrue(raw.length > 16, key + " Sword 帧长度异常: " + raw.length);
+                    assertEquals((byte) 0xAC, raw[0], key + " magic[0]");
+                    assertEquals((byte) 0x00, raw[1], key + " magic[1]");
+                    assertEquals((byte) 0x14, raw[2], key + " magic[2]");
+                    assertEquals((byte) 0x00, raw[3], key + " magic[3]");
+                }
+            }
         }
+    }
+
+    private static String loadGfConfigFromHar(File harFile) throws Exception {
+        if (!harFile.isFile()) {
+            return null;
+        }
+        JSONObject har = JSONObject.parseObject(new String(Files.readAllBytes(harFile.toPath()), StandardCharsets.UTF_8));
+        JSONArray entries = har.getJSONObject("log").getJSONArray("entries");
+        for (int i = 0; i < entries.size(); i++) {
+            JSONObject entry = entries.getJSONObject(i);
+            JSONObject req = entry.getJSONObject("request");
+            if (req == null || req.getString("url") == null || !req.getString("url").contains("stats_collect")) {
+                continue;
+            }
+            JSONObject content = entry.getJSONObject("response") != null
+                ? entry.getJSONObject("response").getJSONObject("content") : null;
+            String text = content != null ? content.getString("text") : null;
+            if (text == null || text.isEmpty()) {
+                continue;
+            }
+            JSONObject respObj = JSONObject.parseObject(text);
+            String data = respObj != null ? respObj.getString("data") : null;
+            if (data != null && !data.isEmpty()) {
+                return data;
+            }
+        }
+        return null;
     }
 }
