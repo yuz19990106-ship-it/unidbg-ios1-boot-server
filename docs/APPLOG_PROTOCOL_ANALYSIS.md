@@ -284,8 +284,165 @@ GF 配置同时保存在 `flow._stats_collect_gf_config` 供后续复用。
    - `app_log` 初期（HAR `#114`–`#64`）`x-tt-request-tag` 为 `s=-1`，建立会话后（`#54`–`#26`）切为 `s=1`；服务端响应下发的游客 `uid`（`user_type=12`）会回填至后续 `launch`/`event_v3`。
    - HAR 147 条请求中 `Cookie` / `x-ss-cookie` 均不含 `device_token`（0/147）；`log_settings` / `app_alert_check` / 初期 `app_log` 在尚无 `odin_tt` 时带 `x-ss-cookie: install_id=...; odin_tt_v2=...; ttreq=...`；`log.snssdk.com`（`stats_collect`）与 `.doubao.com` Cookie 域隔离。
    - `log_settings` / `app_log`（49 键）与 `stats_collect`（59 键）均不携带 `/chat/completion` 专有的 `flow_im_arch` 与 `is_retry`。
-6. **`stats_collect` 两段式 `Sword` 帧与 `service/2/dtrait/` 绑定（`Grace` `0x100474768` / `0x112cd8cd4`）**：
-   - iOS `BDInstallGFManager`（`startStatusCollectWithFetchConfig:` / `generateGFCollectHeader:` / `swordData:`）与 Android `gi4/c.java` + `ai4/a.java` + `ai4/b.java` 一致：
-     - Step 1（无本地 GF 配置，HAR `#46` 836B Sword 帧）：`swordData({fetch_config: true, client_time, header: swordData(generateGFCollectHeader)})`；
-     - Step 2（采集完成后，HAR `#43` 11428B Sword 帧）：`swordData({header: swordData({... + encrypted_dtrait}), client_time, data, version})`。
-   - 若 `device_register` 返回 `bind_dtrait=true`，客户端通过 `requestBindDtrait`（`0x112cd8cd4`）向 `POST https://log.snssdk.com/service/2/dtrait/` 提交 `{device_id, encrypted_dtrait}`。离线复用 HAR `#43` 静态帧虽可换取新鲜 `gf_config`，但帧内仍为样本老设备采集数据，不等同于新设备动态帧。
+6. **`stats_collect` 两段式 `Sword` 帧与 `service/2/dtrait/` 绑定（`Grace` `0x100474768` / `0x100474afc` / `0x112cd8cd4`）**：
+   - 经 `SwordCodec`（`Grace` `0x100474d2c` / `0x100476280` / `0x1003bc56c`）实解真机 HAR `#46` / `#43` 请求体与响应体证实：
+     - Step 1（无本地 GF 配置，HAR `#46` 836B Sword 帧）：`swordData({"fetch_config": true, "client_time": <sec>, "header": swordData(generateGFCollectHeader)})`；响应 `data` 为 `salt1` 加密的 612B Sword 帧（明文 561B `GFConfig` JSON）；
+     - Step 2（采集完成后，HAR `#43` 11428B Sword 帧）：`swordData({"client_time": <sec>, "data": {"d_o0": ..., "d_m1": ..., "d_c0": ..., "d_r2": ...}, "header": swordData({... + "encrypted_dtrait"}), "fetch_config": false})`（注意：iOS 16.0.0 外层为 `"fetch_config": false`，不携带 Android `ai4/b.java` 中的 `"version"` 字段）。
+   - 若 `device_register` 返回 `bind_dtrait=true`，客户端通过 `requestBindDtrait`（`0x112cd8cd4`）向 `POST https://log.snssdk.com/service/2/dtrait/` 提交 `{device_id, encrypted_dtrait}`。
+
+---
+
+## 8. BDInstall `Sword`（`AC 00 14 00`）完整协议规范、HAR `#46`/`#43` 原始明文与接口文档
+
+### 8.1 二进制逆向算法（Grace 16.0.0，纯 Java 离线实现见 `SwordCodec.java`）
+
+- **调用链**：`-[BDInstallGFManager swordData:]`（`0x100474afc`）→ 帧封装（`0x100474d2c`）→ 加密封装（`0x100476280` / `0x100476368`）→ KDF（`0x1003bc56c`）
+- **二进制帧布局**：
+  - `[0..4)`：固定魔数 `ac 00 14 00`（Base64 前缀恒为 `rAAUA`）
+  - `[4..36)`：32 字节随机种子 `seed32`
+  - `[36..N)`：`AES-256-CBC`（PKCS7 填充）密文，长度必为 16 的正整数倍
+- **密钥派生（KDF，`0x1003bc56c`）**：
+  ```text
+  h1  = SHA-512(seed32)            // 64 bytes
+  kdf = SHA-512(h1 || salt64)      // 64 bytes
+  key = kdf[0..32]                 // AES-256 key (32 bytes)
+  iv  = kdf[32..48]                // AES-CBC IV  (16 bytes)
+  ```
+- **两套 64 字节静态 Salt（不脱敏完整值，二进制中以双表 XOR 存放）**：
+  - **上行请求加密 `salt0`（`w24=0`，`[0x117a7485c..+64] ^ [0x117a7489c..+64]`）**：
+    ```text
+    dc8f610c65a8be1ec89609df53000a9ca04901de040486a0c5f447a0a336488b3e837d742407034c89bf619690feffb7c3852b92feffffa0fd4700ae74cc3cde
+    ```
+  - **下行响应解密 `salt1`（`w24=1`，`[0x117a748dc..+64] ^ [0x117a7491c..+64]`）**：
+    ```text
+    0917328ac7fff80d7342afb372cab398b41041f6ffe8a64789e7a0ec82f0fcb7768bc0366febf0a8280c268550b3747a403c7a9fb3767a50fbffff04027aa0da
+    ```
+
+### 8.2 HAR `#46`（第一段）完整解密明文（未脱敏）
+
+- **上行外层 JSON（`salt0` 解密，836B Sword → 796B 明文）**：
+  ```json
+  {
+    "fetch_config": true,
+    "client_time": 1796792927,
+    "header": "<572B Sword(salt0) Base64>"
+  }
+  ```
+- **上行内层 `header`（`salt0` 解密）**：
+  ```json
+  {
+    "version_code": "16.0.0.47",
+    "user_agent": "Grace 16.0.0 rv:16000047 (iPhone; iOS 16.1.1; zh_CN) Cronet",
+    "app_name": "nova_ai",
+    "channel": "App Store",
+    "device_brand": "Apple",
+    "sdk_version": "10792488032",
+    "app_version": "16.0.0.47",
+    "device_platform": "iphone",
+    "os": "iOS",
+    "device_type": "iPhone 12",
+    "display_name": "豆包",
+    "package": "com.bot.doubao",
+    "device_id": "3541997363421228",
+    "install_id": "3902583381432480",
+    "os_version": "16.1.1",
+    "device_model": "iPhone13,2",
+    "aid": 482431
+  }
+  ```
+- **下行响应 `data`（`salt1` 解密，612B Sword → 561B `GFConfig` JSON）**：
+  ```json
+  {
+    "fields": [
+      {"name": "d_r1"},
+      {"name": "d_m1"},
+      {"name": "d_c0", "path": ["/var/mobile/Library/Carrier Bundles"]},
+      {"name": "d_o0", "path": ["/var/mobile/Library/Carrier Bundles/Overlay"]},
+      {"name": "d_o1", "path": ["obliteration"]},
+      {"name": "d_r2"}
+    ],
+    "dtrait_fields": [
+      {"index": 8, "name": "d_m1"},
+      {"index": 2, "name": "d_b0"},
+      {"index": 5, "name": "d_c0", "path": ["/var/mobile/Library/Carrier Bundles"]},
+      {"index": 6, "name": "d_o0", "path": ["/var/mobile/Library/Carrier Bundles/Overlay"]},
+      {"index": 7, "name": "d_o1", "path": ["obliteration"]}
+    ],
+    "version": 3,
+    "delay_sec": 10,
+    "dtrait_mem_ttl_sec": 3600
+  }
+  ```
+
+### 8.3 HAR `#43`（第二段）完整解密明文（未脱敏）
+
+- **上行外层 JSON（`salt0` 解密，11428B Sword → 11380B 明文）**：
+  ```json
+  {
+    "client_time": 1796792928,
+    "data": {
+      "d_o0": "<100B Sword(salt0) Base64>",
+      "d_m1": "<100B Sword(salt0) Base64>",
+      "d_c0": "<100B Sword(salt0) Base64>",
+      "d_r2": "<6660B Sword(salt0) Base64>"
+    },
+    "header": "<1216B Base64 Sword(salt0)>",
+    "fetch_config": false
+  }
+  ```
+- **上行内层 `header`（`salt0` 解密，完整未脱敏）**：
+  ```json
+  {
+    "version_code": "16.0.0.47",
+    "encrypted_dtrait": "a0_G4Bj2skpvPbF7a/8YxnFOsRF/bPNquN6g+QS5lGC3KWylrRwjYXWkhrz8CRI8WQAbFKZHONFDrpu5EfzC2iYDXxMCC1aG505xaBHnyGhu7ekKpS1a/G9sUtVzZsCgQgUSk6pdekf3HFmb8OSol4fL4tePtAlznfRRO8000ZxsOQJ3ksQGoGklPaXyFb76ULWAvJqmXYJBcnA7s3EQjX4v/isHPCYt3WwtTts5wMZaSvTosWw4EURSD9L3T7eRHU6VtUJLKeQPvWLQuHZzQpMMlg2NUB/Eztz+upUW0PR0VuezLCRr79+AYk5qrbRNjqwRXMKUNtWepM4QBD0Ngptlw==",
+    "user_agent": "Grace 16.0.0 rv:16000047 (iPhone; iOS 16.1.1; zh_CN) Cronet",
+    "app_name": "nova_ai",
+    "channel": "App Store",
+    "device_brand": "Apple",
+    "sdk_version": "10792882832",
+    "app_version": "16.0.0.47",
+    "device_platform": "iphone",
+    "os": "iOS",
+    "device_type": "iPhone 12",
+    "display_name": "豆包",
+    "package": "com.bot.doubao",
+    "device_id": "3541997363421228",
+    "install_id": "3902583381432480",
+    "os_version": "16.1.1",
+    "device_model": "iPhone13,2",
+    "aid": 482431
+  }
+  ```
+- **上行内层 `data` 各项（`salt0` 解密）**：
+  - `d_o0`（55B）：`{"errorMsg":"","data":"1773820999.987448","duration":0}`
+  - `d_m1`（55B）：`{"errorMsg":"","data":"1773820998.841990","duration":0}`
+  - `d_c0`（55B）：`{"errorMsg":"","data":"1773820973.426449","duration":0}`
+  - `d_r2`（6618B）：`{"errorMsg":"","data":"<6532 字符 PKCS#7 DER Base64>","duration":11}` —— 实测为 iOS `StoreKit` App Store Receipt（证书链：`Apple Root CA` → `Apple Worldwide Developer Relations Certification Authority (G5)` → `Mac App Store and iTunes Store Receipt Signing`）。
+- **关键实证修正**：
+  1. iOS 真机 `sdk_version` 本身即为指针样十进制字符串（`10792488032` / `10792882832`），非 unidbg 异常；
+  2. 真机 `d_o0`/`d_m1`/`d_c0` 与 unidbg 产出均为 55B 时间戳 JSON，HAR `#43` 11.4KB 与沙盒 441B 的体积差全部来自真机独有的 `d_r2` StoreKit Receipt。
+
+### 8.4 服务端 BDInstall Sword / `stats_collect` HTTP 接口清单
+
+所有接口均已同步至 `/openapi.json`（交互调试台：`http://127.0.0.1:9999/docs`）：
+
+| 方法与路径 | 实现方式 | 用途与关键参数 | 返回核心字段 |
+|---|---|---|---|
+| `POST /api/enhanced/sword-pack` | 原生 `-[BDInstallGFManager swordData:]` | 将明文 JSON/字节封装为单行标准 Base64 Sword 帧（`AC 00 14 00`） | `sword_b64`, `b64_length`, `bin_length`, `head_hex` |
+| `POST /api/enhanced/sword-unpack` | **纯 Java 离线 `SwordCodec`**（无需 IPA） | 解密 Sword 帧（原始二进制 / Base64 文本 / `{"sword_b64":...}` / `{"data":...}`）；`?direction=auto\|request\|response` | `direction`, `frame_length`, `plaintext_length`, `seed_hex`, `plaintext_utf8`, `plaintext_b64`, `plaintext_json` |
+| `POST /api/enhanced/gf-config` | 原生 `BDInstallGFManager` | `?config=<stats_collect 响应 data>` 注入加密 GF 配置 | `status`, `config_len`, `engine_ready` |
+| `POST /api/enhanced/dtrait/generate` | 原生 `encryptDtraitWithType:` | `?type=0\|1&gfConfig=...` 生成 `a0_...` 加密 `encrypted_dtrait` | `encrypted_dtrait`, `dtrait_length`, `dtrait_timestamp`, `gf_config_installed` |
+| `POST /api/enhanced/stats-collect/second` | 原生 `generateGFCollectHeader:` + `generateGFCollectBody` + 双层 `swordData:` + GZIP + `tcEncrypt` | 参数：`gfConfig`, `encryptedDtrait`（或 `headerJson`）, `clientTime`, 可选 `dataJson`/`versionJson`/`queryString`；默认按真机 HAR `#43` 拼装 `fetch_config:false` 外层 | `sword_b64`, `packed_header_b64`, `header_source`, `data_source`, `version_source`, `fetch_config`, `body_b64`(tc 帧), `url`, `headers`, `gaps` |
+
+调用示例：
+```bash
+# 离线解密任意 Sword 帧（自动识别 salt0 上行 / salt1 下行 GFConfig）
+curl -X POST "http://127.0.0.1:9999/api/enhanced/sword-unpack?direction=auto" \
+  -H "Content-Type: text/plain" \
+  -d "rAAUA..."
+
+# 编排 stats_collect 第二段（对齐真机 HAR #43 外层 fetch_config:false）
+curl -X POST "http://127.0.0.1:9999/api/enhanced/stats-collect/second" \
+  --data-urlencode "gfConfig=rAAUA..." \
+  --data-urlencode "encryptedDtrait=a0_..."
+```

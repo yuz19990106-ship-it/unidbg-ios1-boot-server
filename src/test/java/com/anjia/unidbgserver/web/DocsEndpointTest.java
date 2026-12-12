@@ -55,6 +55,9 @@ class DocsEndpointTest {
                 "/api/bvx2/decompress",
                 "/api/enhanced/fingerprint",
                 "/api/enhanced/dtrait/generate",
+                "/api/enhanced/sword-pack",
+                "/api/enhanced/sword-unpack",
+                "/api/enhanced/stats-collect/second",
                 "/api/mssdk/report",
                 "/api/mssdk/get-token"
             };

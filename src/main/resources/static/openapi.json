@@ -633,22 +633,44 @@
         }
       }
     },
+    "/api/enhanced/sword-unpack": {
+      "post": {
+        "tags": ["EnhancedDevice"],
+        "summary": "纯 Java 离线解密 BDInstall Sword 帧（salt0 上行 / salt1 下行 GFConfig）",
+        "description": "离线还原 Grace 16.0.0 Sword 帧（AC 00 14 00 + 32B seed + AES-256-CBC(PKCS7)，KDF=SHA-512(SHA-512(seed)||salt64)，key=kdf[0:32]，iv=kdf[32:48]），不依赖 IPA/unidbg。salt0(request)=dc8f610c65a8be1ec89609df53000a9ca04901de040486a0c5f447a0a336488b3e837d742407034c89bf619690feffb7c3852b92feffffa0fd4700ae74cc3cde；salt1(response)=0917328ac7fff80d7342afb372cab398b41041f6ffe8a64789e7a0ec82f0fcb7768bc0366febf0a8280c268550b3747a403c7a9fb3767a50fbffff04027aa0da。支持原始二进制、Base64 文本或 JSON {\"sword_b64\":\"...\"} / {\"data\":\"...\"}。",
+        "parameters": [
+          { "name": "direction", "in": "query", "required": false, "schema": { "type": "string", "enum": ["auto", "request", "response"], "default": "auto" }, "description": "解密方向：auto（自动识别）、request（salt0 上行）、response（salt1 下行 GFConfig）" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "text/plain": { "schema": { "type": "string" } },
+            "application/json": { "schema": { "type": "object" } },
+            "application/octet-stream": { "schema": { "type": "string", "format": "binary" } }
+          }
+        },
+        "responses": {
+          "200": { "description": "解密成功，返回 direction / frame_length / plaintext_length / seed_hex / plaintext_utf8 / plaintext_b64 / plaintext_json" },
+          "400": { "description": "请求体为空、魔数/Base64 非法或解密失败" }
+        }
+      }
+    },
     "/api/enhanced/stats-collect/second": {
       "post": {
         "tags": ["EnhancedDevice"],
-        "summary": "stats_collect 第二段编排：GF 注入 -> 原生 generateGFCollectHeader/generateGFCollectBody/GFConfig.version -> 双层 swordData -> GZIP -> tc 信封（不实际发送）",
-        "description": "契约依据 docs/APPLOG_PROTOCOL_ANALYSIS.md:290 与 APK ai4/a.java & ai4/b.java。header 二选一：headerJson（须含 encrypted_dtrait）或 encryptedDtrait（直调原生 generateGFCollectHeader: + 设备指纹覆写）。dataJson 缺省时直调原生 generateGFCollectBody 生成原生 Sword 加密的 d_o0/d_m1/d_c0 字典（受 unidbg 占位文件系统限制体量约 442B，小于真机约 11KB）。versionJson 缺省时读取已安装 BDInstallGFConfig.version 整数。缺必填项返回 422 INCOMPLETE_COLLECT_RESULT；GF 配置未安装返回 422 GF_CONFIG_NOT_INSTALLED。不生成 x-gorgon 等签名头，body_b64 解码为 tc 帧供发送方签名后发送。",
+        "summary": "stats_collect 第二段编排：GF 注入 -> 原生 generateGFCollectHeader/generateGFCollectBody -> 双层 swordData -> GZIP -> tc 信封（不实际发送）",
+        "description": "外层结构严格对齐真机 iOS 16.0.0 HAR #43 解密结果：{client_time, data, header, fetch_config:false}。header 二选一：headerJson（须含 encrypted_dtrait）或 encryptedDtrait（直调原生 generateGFCollectHeader: + 设备指纹覆写）。dataJson 缺省时直调原生 generateGFCollectBody 生成原生 Sword 加密的 d_o0/d_m1/d_c0 字典（与真机 55B 时间戳格式同构，仅缺真机 d_r2 StoreKit Receipt）。versionJson 为可选兼容参数，缺省时按真机 iOS HAR #43 省略。缺必填项返回 422 INCOMPLETE_COLLECT_RESULT；GF 配置未安装返回 422 GF_CONFIG_NOT_INSTALLED。",
         "parameters": [
           { "name": "gfConfig", "in": "query", "required": false, "schema": { "type": "string" }, "description": "stats_collect 第一段响应 data 原始 base64 串，非空时先注入" },
           { "name": "headerJson", "in": "query", "required": false, "schema": { "type": "string" }, "description": "可选。内层 header 明文 JSON 对象文本，须含 encrypted_dtrait；提供时优先透传并忽略 encryptedDtrait" },
           { "name": "encryptedDtrait", "in": "query", "required": false, "schema": { "type": "string" }, "description": "headerJson 缺省时必填：设备侧采集的真实 encrypted_dtrait 串，原生 generateGFCollectHeader: 生成 header 用" },
           { "name": "clientTime", "in": "query", "required": false, "schema": { "type": "integer", "format": "int64" }, "description": "秒级 client_time，缺省取服务当前时间" },
           { "name": "dataJson", "in": "query", "required": false, "schema": { "type": "string" }, "description": "可选。外层 data 字段 JSON 文本；缺省直调原生 generateGFCollectBody 生成 d_o0/d_m1/d_c0 字典" },
-          { "name": "versionJson", "in": "query", "required": false, "schema": { "type": "string" }, "description": "可选。外层 version 字段 JSON 文本；缺省取已安装 BDInstallGFConfig.version 整数" },
+          { "name": "versionJson", "in": "query", "required": false, "schema": { "type": "string" }, "description": "可选兼容参数。缺省时按真机 iOS HAR #43 不写入外层 version；显式传入时原文内嵌" },
           { "name": "queryString", "in": "query", "required": false, "schema": { "type": "string" }, "description": "可选完整 query 串（不带 ?），缺省用设备档案 query" }
         ],
         "responses": {
-          "200": { "description": "拼帧成功，返回 sword_b64 / packed_header_b64 / header_source / header_overrides / data_source / data_json_length / version_source / body_b64(tc 帧) / url / headers / gaps" },
+          "200": { "description": "拼帧成功，返回 sword_b64 / packed_header_b64 / header_source / header_overrides / data_source / data_json_length / version_source / fetch_config / body_b64(tc 帧) / url / headers / gaps" },
           "422": { "description": "incomplete：缺少必填项（INCOMPLETE_COLLECT_RESULT）或 GF 配置未安装（GF_CONFIG_NOT_INSTALLED），返回 missing 清单" },
           "500": { "description": "原生 generateGFCollectHeader / generateGFCollectBody / swordData: 返回为空或调用异常" },
           "503": { "description": "GraceIpaEngine 未就绪" }

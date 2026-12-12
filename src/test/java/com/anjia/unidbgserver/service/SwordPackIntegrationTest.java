@@ -51,6 +51,7 @@ class SwordPackIntegrationTest {
             assertEquals((byte) 0x00, headerBin[1]);
             assertEquals((byte) 0x14, headerBin[2]);
             assertEquals((byte) 0x00, headerBin[3]);
+            assertEquals(headerJson, new String(SwordCodec.decryptRequest(headerBin), StandardCharsets.UTF_8));
 
             String outerJson = "{\"fetch_config\":true,\"client_time\":" + (System.currentTimeMillis() / 1000L)
                 + ",\"header\":\"" + packedHeader + "\"}";
@@ -62,15 +63,22 @@ class SwordPackIntegrationTest {
             assertEquals((byte) 0x00, outerBin[1]);
             assertEquals((byte) 0x14, outerBin[2]);
             assertEquals((byte) 0x00, outerBin[3]);
+            assertEquals(outerJson, new String(SwordCodec.decryptRequest(outerBin), StandardCharsets.UTF_8));
 
             // 若本地存在 HAR 抓包，顺带在同一次 IPA 加载内验证原生 generateGfCollectBody 与 GFConfig.version
             String gfConfigCipher = loadGfConfigFromHar(new File(DEFAULT_HAR_PATH));
             if (gfConfigCipher != null) {
+                JSONObject decodedGf = JSONObject.parseObject(
+                    new String(SwordCodec.decryptResponseBase64(gfConfigCipher), StandardCharsets.UTF_8));
+                assertNotNull(decodedGf, "SwordCodec 应离线解出 HAR GF 配置 JSON");
+                assertTrue(decodedGf.getIntValue("version") > 0, "离线解密 GFConfig.version 应为正整数");
+
                 engine.setGfCollectConfig(gfConfigCipher);
                 assertTrue(engine.ensureGfCollectConfigInstalled(), "GF 配置应成功安装");
                 Long cfgVersion = engine.getGfCollectConfigVersion();
                 assertNotNull(cfgVersion, "已安装 GF 配置应返回 version");
-                assertTrue(cfgVersion > 0L, "GF 配置 version 应为正整数: " + cfgVersion);
+                assertEquals(decodedGf.getLongValue("version"), cfgVersion.longValue(),
+                    "原生安装 version 应与离线解密 GFConfig.version 一致");
 
                 String bodyJson = engine.generateGfCollectBody();
                 assertNotNull(bodyJson, "generateGfCollectBody 不应返回 null");
@@ -81,12 +89,13 @@ class SwordPackIntegrationTest {
                 for (String key : new String[]{"d_o0", "d_m1", "d_c0"}) {
                     String b64 = bodyObj.getString(key);
                     assertNotNull(b64, key + " 不应为空");
-                    byte[] raw = Base64.getDecoder().decode(b64.replace("\r", "").replace("\n", ""));
-                    assertTrue(raw.length > 16, key + " Sword 帧长度异常: " + raw.length);
-                    assertEquals((byte) 0xAC, raw[0], key + " magic[0]");
-                    assertEquals((byte) 0x00, raw[1], key + " magic[1]");
-                    assertEquals((byte) 0x14, raw[2], key + " magic[2]");
-                    assertEquals((byte) 0x00, raw[3], key + " magic[3]");
+                    byte[] raw = SwordCodec.decodeBase64(b64);
+                    assertTrue(SwordCodec.isSwordFrame(raw), key + " 应为合法 Sword 帧");
+                    JSONObject item = JSONObject.parseObject(
+                        new String(SwordCodec.decryptRequest(raw), StandardCharsets.UTF_8));
+                    assertNotNull(item, key + " 解密结果应为 JSON 对象");
+                    assertTrue(item.containsKey("data") && item.containsKey("duration"),
+                        key + " 解密结构异常: " + item.toJSONString());
                 }
             }
         }

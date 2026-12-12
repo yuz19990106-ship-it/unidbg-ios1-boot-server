@@ -10,6 +10,7 @@ import com.anjia.unidbgserver.service.OutboundHttpClientService;
 import com.anjia.unidbgserver.service.TTEncryptServiceWorker;
 import com.anjia.unidbgserver.service.GorgonServiceWorker;
 import com.anjia.unidbgserver.service.GraceIpaEngine;
+import com.anjia.unidbgserver.service.SwordCodec;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
@@ -406,16 +407,116 @@ public class EnhancedDeviceController {
     }
 
     /**
+     * POST /api/enhanced/sword-unpack
+     * 纯 Java 离线解密 BDInstall Sword 帧（魔数 {@code AC 00 14 00}，无需 IPA/unidbg）。
+     *
+     * <p>支持 3 种请求体输入：原始二进制 Sword 帧、Base64 文本（可含换行）、或 JSON 对象
+     * {@code {"sword_b64":"..."}} / {@code {"data":"..."}}。
+     * {@code direction} 可选 {@code auto}（默认）、{@code request}（salt0 上行）、{@code response}（salt1 下行 GFConfig）。
+     */
+    @PostMapping("sword-unpack")
+    public ResponseEntity<Map<String, Object>> swordUnpack(
+        @RequestBody(required = false) byte[] body,
+        @RequestParam(required = false, defaultValue = "auto") String direction
+    ) {
+        Map<String, Object> result = new LinkedHashMap<>();
+        try {
+            if (body == null || body.length == 0) {
+                result.put("status", "error");
+                result.put("message", "body 不能为空");
+                return ResponseEntity.status(HttpStatus.BAD_REQUEST).body(result);
+            }
+            byte[] frame;
+            if (SwordCodec.isSwordFrame(body)) {
+                frame = body;
+            } else {
+                String text = new String(body, StandardCharsets.UTF_8).trim();
+                if (text.startsWith("{")) {
+                    com.alibaba.fastjson.JSONObject obj = com.alibaba.fastjson.JSON.parseObject(text);
+                    String b64 = obj != null
+                        ? (obj.getString("sword_b64") != null ? obj.getString("sword_b64") : obj.getString("data"))
+                        : null;
+                    if (b64 == null || b64.trim().isEmpty()) {
+                        result.put("status", "error");
+                        result.put("message", "JSON 请求体缺少 sword_b64 或 data 字段");
+                        return ResponseEntity.status(HttpStatus.BAD_REQUEST).body(result);
+                    }
+                    frame = SwordCodec.decodeBase64(b64);
+                } else {
+                    frame = SwordCodec.decodeBase64(text);
+                }
+            }
+
+            String dirNorm = direction == null ? "auto" : direction.trim().toLowerCase(Locale.ROOT);
+            SwordCodec.DecryptedFrame decrypted;
+            if ("auto".equals(dirNorm) || dirNorm.isEmpty()) {
+                decrypted = SwordCodec.decryptAuto(frame);
+            } else if ("request".equals(dirNorm) || "req".equals(dirNorm) || "salt0".equals(dirNorm)) {
+                byte[] seed = Arrays.copyOfRange(frame, SwordCodec.MAGIC.length, SwordCodec.HEADER_LENGTH);
+                decrypted = new SwordCodec.DecryptedFrame(
+                    SwordCodec.Direction.REQUEST, seed, SwordCodec.decryptRequest(frame));
+            } else if ("response".equals(dirNorm) || "resp".equals(dirNorm) || "salt1".equals(dirNorm)) {
+                byte[] seed = Arrays.copyOfRange(frame, SwordCodec.MAGIC.length, SwordCodec.HEADER_LENGTH);
+                decrypted = new SwordCodec.DecryptedFrame(
+                    SwordCodec.Direction.RESPONSE, seed, SwordCodec.decryptResponse(frame));
+            } else {
+                result.put("status", "error");
+                result.put("message", "无效 direction 参数（仅支持 auto / request / response）: " + direction);
+                return ResponseEntity.status(HttpStatus.BAD_REQUEST).body(result);
+            }
+
+            byte[] plain = decrypted.getPlaintext();
+            String utf8 = decrypted.getPlaintextUtf8();
+            result.put("status", "success");
+            result.put("direction", decrypted.getDirection() == SwordCodec.Direction.RESPONSE ? "response" : "request");
+            result.put("frame_length", frame.length);
+            result.put("plaintext_length", plain.length);
+            result.put("seed_hex", bytesToHex(decrypted.getSeed()));
+            result.put("plaintext_utf8", utf8);
+            result.put("plaintext_b64", Base64.getEncoder().encodeToString(plain));
+            try {
+                String trimmed = utf8.trim();
+                if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+                    Object parsed = com.alibaba.fastjson.JSON.parse(trimmed);
+                    if (parsed != null) {
+                        result.put("plaintext_json", parsed);
+                    }
+                }
+            } catch (Exception ignored) {
+                // 非 JSON 明文仅返回 plaintext_utf8 / plaintext_b64
+            }
+            return ResponseEntity.ok(result);
+        } catch (IllegalArgumentException e) {
+            result.put("status", "error");
+            result.put("message", e.getMessage());
+            return ResponseEntity.status(HttpStatus.BAD_REQUEST).body(result);
+        } catch (Exception e) {
+            log.error("[SWORD-UNPACK] 解密失败", e);
+            result.put("status", "error");
+            result.put("message", e.getMessage());
+            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(result);
+        }
+    }
+
+    private static String bytesToHex(byte[] bytes) {
+        StringBuilder sb = new StringBuilder(bytes.length * 2);
+        for (byte b : bytes) {
+            sb.append(String.format("%02x", b & 0xFF));
+        }
+        return sb.toString();
+    }
+
+    /**
      * POST /api/enhanced/stats-collect/second
      * stats_collect 第二段完整采集上报编排（最小范围，不实际发送上游）：
-     * 注入 GF 配置 -> （可选）原生 generateGFCollectHeader / generateGFCollectBody / GFConfig.version
+     * 注入 GF 配置 -> （可选）原生 generateGFCollectHeader / generateGFCollectBody
      * -> swordPack(内层 header) -> swordPack(外层帧) -> GZIP -> tcEncrypt。
      *
-     * <p>证据与契约（docs/APPLOG_PROTOCOL_ANALYSIS.md:287-291 + APK ai4/a.java & ai4/b.java +
-     * 探针 GfCollectBody3ProbeTest）：第二段（HAR #43，真实帧 11670B / Sword 帧 11428B）外层为
-     * {@code {header: swordData({... + encrypted_dtrait}), client_time, data, version}}，
-     * 无 {@code fetch_config} 字段；请求体在 tc 信封内层为 Sword 帧 Base64 文本，须先 GZIP
-     * 再 tcEncrypt（:233-244，未压缩得 {@code param invalid}）。
+     * <p>证据与契约（经 {@link SwordCodec} 实解真机 HAR #43 11428B Sword 帧证实）：
+     * iOS 16.0.0 第二段外层 JSON 为
+     * {@code {"client_time":<sec>,"data":{...},"header":"<sword>","fetch_config":false}}
+     * （不带 Android APK 的 {@code version} 字段，若调用方显式传 {@code versionJson} 则保留透传）；
+     * 请求体在 tc 信封内层为 Sword 帧 Base64 文本，须先 GZIP 再 tcEncrypt（未压缩得 {@code param invalid}）。
      *
      * <p>字段来源策略（均支持调用方透传或原生直调，不合成假数据）：
      * <ul>
@@ -423,8 +524,7 @@ public class EnhancedDeviceController {
      *       {@code encryptedDtrait}，直调原生 {@code generateGFCollectHeader:} 并用设备指纹覆写设备字段。</li>
      *   <li>{@code data}：{@code dataJson} 优先；省略时直调原生 {@code generateGFCollectBody}
      *       读取 {@code [RxPromise value]}，输出原生 Sword 加密的 {@code d_o0}/{@code d_m1}/{@code d_c0} 字典。</li>
-     *   <li>{@code version}：{@code versionJson} 优先；省略时读取已安装 {@code BDInstallGFConfig.version}
-     *       整数（对齐 APK {@code ai4/b.java:33}）。</li>
+     *   <li>{@code fetch_config}：固定 {@code false}（与真机 HAR #43 一致）；{@code versionJson} 缺省时不写入外层。</li>
      * </ul>
      *
      * @param gfConfig        stats_collect 第一段响应 data（原始 base64 串），非空时先注入；
@@ -433,7 +533,7 @@ public class EnhancedDeviceController {
      * @param encryptedDtrait headerJson 缺省时必填：设备侧采集产出的真实 encrypted_dtrait 串
      * @param clientTime      外层 client_time（秒级 Unix 时间）；缺省取服务当前时间
      * @param dataJson        可选。外层 data 字段 JSON 文本；缺省直调原生 generateGFCollectBody 生成
-     * @param versionJson     可选。外层 version 字段 JSON 文本；缺省取已安装 BDInstallGFConfig.version
+     * @param versionJson     可选兼容参数。缺省时按真机 iOS HAR #43 省略外层 version 字段；显式传入时原文内嵌
      * @param queryString     可选完整 query 串（不带 ?）；为空时用当前设备档案 query（同段1）
      */
     @PostMapping("stats-collect/second")
@@ -546,25 +646,12 @@ public class EnhancedDeviceController {
                 dataSource = "native-generateGFCollectBody";
             }
 
-            // 2d) version 来源：调用方未提供 versionJson 时读取已安装 BDInstallGFConfig.version（整数）
-            String effectiveVersionJson = callerVersion;
-            String versionSource = "caller";
-            if (!versionFromCaller) {
-                Long nativeVersion = graceIpaEngine.getGfCollectConfigVersion();
-                if (nativeVersion == null || nativeVersion <= 0L) {
-                    result.put("status", "incomplete");
-                    result.put("code", "INCOMPLETE_COLLECT_RESULT");
-                    result.put("missing", Arrays.asList(
-                        "versionJson (外层 version 字段 JSON 文本；已安装 GF 配置未返回有效 version)"));
-                    result.put("message", "缺少有效 version，不合成假值；请传入 versionJson 或确认 GF 配置解密版本");
-                    return ResponseEntity.status(HttpStatus.UNPROCESSABLE_ENTITY).body(result);
-                }
-                effectiveVersionJson = String.valueOf(nativeVersion);
-                versionSource = "native-gfConfigVersion";
-            }
+            // 2d) version 来源：实解真机 iOS 16.0.0 HAR #43 证实外层为 {client_time, data, header, fetch_config:false}
+            //     并不携带 Android 的 version 字段；仅在调用方显式传入 versionJson 时保留兼容透传。
+            String versionSource = versionFromCaller ? "caller" : "omitted-ios-har43";
 
-            // 3) 内层/外层两次 swordData:（外层键序按 APPLOG:290 与 APK ai4/b.java：header, client_time, data, version；
-            //    data/version 原文内嵌，不经 fastjson 重序列化，避免改写采集明文或 Sword 加密串）
+            // 3) 内层/外层两次 swordData:（外层键序与字段严格对齐真机 HAR #43：
+            //    client_time, data, header, fetch_config=false；data/version 原文内嵌不经 fastjson 重序列化）
             String packedHeader = graceIpaEngine.swordPack(header.getBytes(StandardCharsets.UTF_8));
             if (packedHeader == null || packedHeader.isEmpty()) {
                 result.put("status", "error");
@@ -572,8 +659,16 @@ public class EnhancedDeviceController {
                 return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(result);
             }
             long clientTimeSec = clientTime != null ? clientTime : System.currentTimeMillis() / 1000L;
-            String outerJson = "{\"header\":\"" + packedHeader + "\",\"client_time\":" + clientTimeSec
-                + ",\"data\":" + effectiveDataJson + ",\"version\":" + effectiveVersionJson + "}";
+            StringBuilder outerJsonBuilder = new StringBuilder(256 + effectiveDataJson.length() + packedHeader.length());
+            outerJsonBuilder.append("{\"client_time\":").append(clientTimeSec)
+                .append(",\"data\":").append(effectiveDataJson)
+                .append(",\"header\":\"").append(packedHeader).append('"')
+                .append(",\"fetch_config\":false");
+            if (versionFromCaller) {
+                outerJsonBuilder.append(",\"version\":").append(callerVersion);
+            }
+            outerJsonBuilder.append('}');
+            String outerJson = outerJsonBuilder.toString();
             String swordB64 = graceIpaEngine.swordPack(outerJson.getBytes(StandardCharsets.UTF_8));
             if (swordB64 == null || swordB64.isEmpty()) {
                 result.put("status", "error");
@@ -611,6 +706,7 @@ public class EnhancedDeviceController {
             result.put("data_source", dataSource);
             result.put("data_json_length", effectiveDataJson.getBytes(StandardCharsets.UTF_8).length);
             result.put("version_source", versionSource);
+            result.put("fetch_config", false);
             result.put("client_time", clientTimeSec);
             result.put("outer_json_length", outerJson.getBytes(StandardCharsets.UTF_8).length);
             result.put("body_b64", Base64.getEncoder().encodeToString(encryptedBody));
@@ -626,17 +722,17 @@ public class EnhancedDeviceController {
             if ("caller".equals(dataSource)) {
                 gaps.add("外层 data 由调用方透传原文，其采集字段完整性由调用方负责");
             } else {
-                gaps.add("外层 data 由原生 generateGFCollectBody 生成（含原生 Sword 加密的 d_o0/d_m1/d_c0）；"
-                    + "受 unidbg 占位文件系统限制，体量（约 442B）远小于真机目录/plist 采集（HAR #43 约 11KB）");
+                gaps.add("外层 data 由原生 generateGFCollectBody 生成（d_o0/d_m1/d_c0 均为 55B 时间戳 JSON 的 Sword 帧，"
+                    + "与真机 HAR #43 同构）；缺少真机独有的 d_r2（约 6.6KB StoreKit App Store Receipt PKCS#7 票据）");
             }
             if ("caller".equals(versionSource)) {
-                gaps.add("外层 version 由调用方透传原文");
+                gaps.add("外层 version 由调用方显式透传原文（真机 iOS HAR #43 默认不带 version 字段）");
             }
             if ("caller".equals(headerSource)) {
                 gaps.add("headerJson 由调用方提供（旧透传路径），其字段值正确性由调用方负责");
             } else {
                 gaps.add("header 由原生 generateGFCollectHeader: 生成后覆写设备身份字段 "
-                    + headerOverrides + "；sdk_version 为原生占位环境下每次变化的指针样值，未覆写、不保证与真机一致");
+                    + headerOverrides + "；sdk_version 原样保留原生指针样十进制串（已证实真机 HAR #46/#43 同为指针样值）");
             }
             result.put("gaps", gaps);
             log.info("[STATS-COLLECT-2] 第二段帧构造完成 headerSrc={} dataSrc={} verSrc={} swordLen={} gzLen={} bodyLen={} gfInstalled={}",

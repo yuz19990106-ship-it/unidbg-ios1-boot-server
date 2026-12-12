@@ -13,11 +13,12 @@
    - `0xBD01` AES-256-GCM 加解密：`POST /api/tt-encrypt/encrypt` / `decrypt`
    - v16 `tc` 帧加解密（`FlowBasicDynamic`，AES-128-CBC + SHA-512 + 可选 GZIP）：`POST /api/tt-encrypt/tc-encrypt` / `tc-decrypt`
    - `0xAC00` 响应解密（AES-CTR）：`POST /api/tt-encrypt/ac-response-decrypt`
+   - BDInstall `Sword`（`AC 00 14 00`，AES-256-CBC + SHA-512 KDF，`salt0` 上行 / `salt1` 下行 `GFConfig`）封装与纯 Java 离线解密：`POST /api/enhanced/sword-pack`、`POST /api/enhanced/sword-unpack`
    - 定位字典加密（`BDLEncryptUtil` / XOR `0x9d`）：`POST /api/location/encrypt` / `base64` / `decrypt`
    - BVX2 / LZFSE / GZIP / ZLIB / TLV 解压：`POST /api/bvx2/decompress` / `decompress-tlv`、`POST /api/tt-encrypt/bvx2-decompress`
    - AWS Signature V4（`TTTopSignature`）：`POST /api/signature/generate` / `authorization`
 3. **设备注册与安全通道**
-   - 匿名设备指纹、16.0.0 `device_register` 与 `dtrait` 原生生成：`GET /api/enhanced/fingerprint`、`POST /api/enhanced/register`、`POST /api/enhanced/dtrait/generate`、`POST /api/enhanced/reset`
+   - 匿名设备指纹、16.0.0 `device_register`、`dtrait` 与 `stats_collect` 全链路：`GET /api/enhanced/fingerprint`、`POST /api/enhanced/register`、`POST /api/enhanced/gf-config`、`POST /api/enhanced/dtrait/generate`、`POST /api/enhanced/stats-collect/second`、`POST /api/enhanced/reset`
    - `mssdk` 原生通道（`-[MSManagerML getReportRaw:customInfo:mode:]`）：`POST /api/mssdk/report`、`POST /api/mssdk/get-token`
 4. **一站式门面与监控**
    - `POST /api/unified/request`、`POST /api/unified/share`、`GET /api/unified/health`、`GET /api/unified/ready`、`GET /api/unified/stats`
@@ -103,6 +104,7 @@ LOCAL_IPA_FILE=./research/doubao-16.0.0-slim.ipa docker compose up -d --build
 
 - [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) — 16.0.0 IPA 精简、Docker Compose + Nginx 多副本部署与运维说明
 - [docs/ROOT_LAYOUT.md](docs/ROOT_LAYOUT.md) — 仓库目录职责与本地研究工作区边界
+- [docs/APPLOG_PROTOCOL_ANALYSIS.md](docs/APPLOG_PROTOCOL_ANALYSIS.md) — 16.0.0 AppLog、`tc-v16`、`stats_collect` 与 BDInstall `Sword`（`salt0`/`salt1`）完整协议、HAR 明文与接口文档
 - [docs/GORGON_NATIVE_ANALYSIS.md](docs/GORGON_NATIVE_ANALYSIS.md) — 16.0.0 MetaSec 签名头（`x-gorgon`/`x-argus`/`x-medusa`/`x-helios`）逆向与实测结论
 - [docs/SECURITY_SDK_ANALYSIS.md](docs/SECURITY_SDK_ANALYSIS.md) — 安全 SDK（`bd-ticket-guard`、`dtrait/sinr`、`mssdk`、`x-perseus`）分析
 - [docs/DTRAIT_SINR_ANALYSIS.md](docs/DTRAIT_SINR_ANALYSIS.md) — `/passport/dtrait/sinr/` `badger_payload_data` 结构与 unidbg 直调方案

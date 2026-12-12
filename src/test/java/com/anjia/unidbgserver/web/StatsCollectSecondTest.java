@@ -3,6 +3,7 @@ package com.anjia.unidbgserver.web;
 import com.anjia.unidbgserver.service.EnhancedDeviceFingerprintService;
 import com.anjia.unidbgserver.service.EnhancedDeviceFingerprintService.DeviceFingerprint;
 import com.anjia.unidbgserver.service.GraceIpaEngine;
+import com.anjia.unidbgserver.service.SwordCodec;
 import com.anjia.unidbgserver.service.TTEncryptServiceWorker;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -138,7 +139,8 @@ class StatsCollectSecondTest {
         assertEquals((byte) 0x74, decodedBody[0]);
         assertEquals((byte) 0x63, decodedBody[1]);
 
-        // 外层帧参数须为调用方 data/version 原文内嵌、无 fetch_config、带 client_time
+        // 外层帧参数须对齐真机 iOS HAR #43（带 client_time、data、header、fetch_config=false），
+        // 且调用方显式提供 versionJson 时原文内嵌
         ArgumentCaptor<byte[]> captor = ArgumentCaptor.forClass(byte[].class);
         verify(engine, org.mockito.Mockito.times(2)).swordPack(captor.capture());
         String innerArg = new String(captor.getAllValues().get(0), StandardCharsets.UTF_8);
@@ -147,8 +149,10 @@ class StatsCollectSecondTest {
         assertTrue(outerArg.contains("\"header\":\"PACKED_HEADER_B64\""), outerArg);
         assertTrue(outerArg.contains("\"client_time\":1700000000"), outerArg);
         assertTrue(outerArg.contains("\"data\":{\"d_c0\":\"keep-verbatim\"}"), outerArg);
+        assertTrue(outerArg.contains("\"fetch_config\":false"), outerArg);
         assertTrue(outerArg.contains("\"version\":{\"build\":16000047}"), outerArg);
-        assertFalse(outerArg.contains("fetch_config"), outerArg);
+        assertEquals(Boolean.FALSE, body.get("fetch_config"));
+        assertEquals("caller", body.get("version_source"));
     }
 
     @Test
@@ -198,7 +202,7 @@ class StatsCollectSecondTest {
     }
 
     @Test
-    void nativeBodyAndVersionFallbackWhenCallerOmitsDataAndVersion() throws Exception {
+    void nativeBodyAndIosHar43OuterFormatWhenCallerOmitsDataAndVersion() throws Exception {
         when(engine.generateGfCollectHeader("real-dtrait-xyz")).thenReturn(
             "{\"aid\":0,\"app_version\":\"16.0.0\",\"device_brand\":\"iPhone\","
             + "\"device_model\":\"iPhone6,2\",\"device_platform\":\"ipad\",\"device_type\":\"x\","
@@ -207,7 +211,6 @@ class StatsCollectSecondTest {
             + "\"version_code\":\"16.0.0\"}");
         String nativeBodyJson = "{\"d_o0\":\"rAAU_O0\",\"d_m1\":\"rAAU_M1\",\"d_c0\":\"rAAU_C0\"}";
         when(engine.generateGfCollectBody()).thenReturn(nativeBodyJson);
-        when(engine.getGfCollectConfigVersion()).thenReturn(3L);
         when(engine.swordPack(any(byte[].class)))
             .thenReturn("PACKED_HEADER_B64")
             .thenReturn("PACKED_OUTER_B64");
@@ -222,16 +225,21 @@ class StatsCollectSecondTest {
         assertEquals("success", body.get("status"));
         assertEquals("native-generateGFCollectHeader", body.get("header_source"));
         assertEquals("native-generateGFCollectBody", body.get("data_source"));
-        assertEquals("native-gfConfigVersion", body.get("version_source"));
+        assertEquals("omitted-ios-har43", body.get("version_source"));
+        assertEquals(Boolean.FALSE, body.get("fetch_config"));
 
         ArgumentCaptor<byte[]> cap = ArgumentCaptor.forClass(byte[].class);
         verify(engine).generateGfCollectBody();
-        verify(engine).getGfCollectConfigVersion();
         verify(engine, org.mockito.Mockito.times(2)).swordPack(cap.capture());
         String outer = new String(cap.getAllValues().get(1), StandardCharsets.UTF_8);
-        assertTrue(outer.contains("\"data\":" + nativeBodyJson), outer);
-        assertTrue(outer.contains("\"version\":3"), outer);
-        assertFalse(outer.contains("fetch_config"), outer);
+        assertEquals(
+            "{\"client_time\":1700000000,\"data\":" + nativeBodyJson
+                + ",\"header\":\"PACKED_HEADER_B64\",\"fetch_config\":false}",
+            outer
+        );
+        @SuppressWarnings("unchecked")
+        List<String> gaps = (List<String>) body.get("gaps");
+        assertTrue(gaps.stream().anyMatch(g -> g.contains("d_r2")), gaps.toString());
     }
 
     @Test
@@ -239,7 +247,7 @@ class StatsCollectSecondTest {
         when(engine.generateGfCollectBody()).thenReturn(null);
         String headerJson = "{\"aid\":\"482431\",\"encrypted_dtrait\":\"caller-provided\"}";
         ResponseEntity<Map<String, Object>> resp = controller.statsCollectSecond(
-            "GF-CIPHER", headerJson, null, 1700000000L, null, "3", null);
+            "GF-CIPHER", headerJson, null, 1700000000L, null, null, null);
 
         assertEquals(HttpStatus.INTERNAL_SERVER_ERROR, resp.getStatusCode());
         verify(engine, never()).swordPack(any(byte[].class));
@@ -247,17 +255,26 @@ class StatsCollectSecondTest {
     }
 
     @Test
-    void missingNativeVersionIsIncomplete() {
-        when(engine.getGfCollectConfigVersion()).thenReturn(null);
-        String headerJson = "{\"aid\":\"482431\",\"encrypted_dtrait\":\"caller-provided\"}";
-        ResponseEntity<Map<String, Object>> resp = controller.statsCollectSecond(
-            "GF-CIPHER", headerJson, null, 1700000000L, "{\"d_c0\":\"x\"}", null, null);
+    void swordUnpackWorksOfflineForRequestAndResponse() {
+        String reqJson = "{\"fetch_config\":false,\"client_time\":1796792928}";
+        String reqB64 = SwordCodec.encryptRequestBase64(reqJson.getBytes(StandardCharsets.UTF_8));
+        ResponseEntity<Map<String, Object>> reqResp = controller.swordUnpack(
+            reqB64.getBytes(StandardCharsets.UTF_8), "auto");
+        assertEquals(HttpStatus.OK, reqResp.getStatusCode());
+        assertEquals("request", reqResp.getBody().get("direction"));
+        assertEquals(reqJson, reqResp.getBody().get("plaintext_utf8"));
 
-        assertEquals(HttpStatus.UNPROCESSABLE_ENTITY, resp.getStatusCode());
-        assertEquals("INCOMPLETE_COLLECT_RESULT", resp.getBody().get("code"));
-        @SuppressWarnings("unchecked")
-        List<String> missing = (List<String>) resp.getBody().get("missing");
-        assertTrue(missing.stream().anyMatch(s -> s.startsWith("versionJson")), missing.toString());
-        verify(engine, never()).swordPack(any(byte[].class));
+        String gfJson = "{\"version\":3,\"delay_sec\":10}";
+        String gfB64 = SwordCodec.encryptResponseBase64(gfJson.getBytes(StandardCharsets.UTF_8));
+        String jsonWrapper = "{\"data\":\"" + gfB64 + "\"}";
+        ResponseEntity<Map<String, Object>> respRes = controller.swordUnpack(
+            jsonWrapper.getBytes(StandardCharsets.UTF_8), "response");
+        assertEquals(HttpStatus.OK, respRes.getStatusCode());
+        assertEquals("response", respRes.getBody().get("direction"));
+        assertEquals(gfJson, respRes.getBody().get("plaintext_utf8"));
+
+        ResponseEntity<Map<String, Object>> badDir = controller.swordUnpack(
+            reqB64.getBytes(StandardCharsets.UTF_8), "unknown");
+        assertEquals(HttpStatus.BAD_REQUEST, badDir.getStatusCode());
     }
 }
