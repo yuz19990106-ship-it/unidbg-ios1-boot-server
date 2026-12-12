@@ -1659,10 +1659,11 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
     private void installDispatchTraceHooks(Emulator<DarwinFileIO> emu) {
         final boolean trace = Boolean.getBoolean("dtrait.traceDispatch");
         // dtrait 生成的 dispatch_async + semaphore 模式是生产链路必需的（非仅诊断）：
-        // 默认开启 thread_run + forceWaitSuccess，避免容器里默认 skip 导致 encryptDtraitWithType 直接 nil，
-        // 或 thread_run 下信号丢失导致 60s 挂死。可用 -Ddtrait.dispatchDirectRun=false 显式关闭回到诊断模式。
+        // 默认开启 thread_run + 原生 semaphore_wait（forceWaitSuccess=false），确保主任务阻塞等待
+        // thread_run 异步块完成并 _dispatch_semaphore_signal 唤醒，避免 forceWaitSuccess=true 时
+        // 异步块尚未调度就提前返回 nil。可用 -Ddtrait.forceSemaphoreSuccess=true 按需切回旧行为对照。
         final boolean directRun = !"false".equalsIgnoreCase(System.getProperty("dtrait.dispatchDirectRun", "true"));
-        final boolean forceWaitSuccess = !"false".equalsIgnoreCase(System.getProperty("dtrait.forceSemaphoreSuccess", "true"));
+        final boolean forceWaitSuccess = "true".equalsIgnoreCase(System.getProperty("dtrait.forceSemaphoreSuccess", "false"));
         if (!trace && !directRun && !forceWaitSuccess) {
             return;
         }
@@ -3642,11 +3643,15 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                                 config.call("setDtraitVersion:", versionNum);
                             }
                         }
-                        if (pk1Version != null && !pk1Version.isEmpty()) {
-                            config.call("setDtraitPublicKey1Version:", objc.newString(pk1Version));
+                        String effectivePk1Ver = (pk1Version != null && !pk1Version.isEmpty())
+                            ? pk1Version : ((dtraitPk1 != null && !dtraitPk1.isEmpty()) ? "a0" : null);
+                        String effectivePk2Ver = (pk2Version != null && !pk2Version.isEmpty())
+                            ? pk2Version : ((dtraitPk2 != null && !dtraitPk2.isEmpty()) ? "b0" : null);
+                        if (effectivePk1Ver != null) {
+                            config.call("setDtraitPublicKey1Version:", objc.newString(effectivePk1Ver));
                         }
-                        if (pk2Version != null && !pk2Version.isEmpty()) {
-                            config.call("setDtraitPublicKey2Version:", objc.newString(pk2Version));
+                        if (effectivePk2Ver != null) {
+                            config.call("setDtraitPublicKey2Version:", objc.newString(effectivePk2Ver));
                         }
                         if (dtraitPk1 != null && !dtraitPk1.isEmpty()) {
                             ObjcObject key1 = cfgCls.callObjc("publicKeyWithBase64String:", objc.newString(dtraitPk1));

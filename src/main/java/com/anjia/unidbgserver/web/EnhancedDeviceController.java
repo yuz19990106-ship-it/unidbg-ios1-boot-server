@@ -224,6 +224,8 @@ public class EnhancedDeviceController {
         @RequestParam(required = false, defaultValue = "true") boolean bindDtrait,
         @RequestParam(required = false) String pk1Override,
         @RequestParam(required = false) String pk2Override,
+        @RequestParam(required = false) String pk1Version,
+        @RequestParam(required = false) String pk2Version,
         @RequestParam(required = false, defaultValue = "0") long type,
         @RequestParam(required = false) String scene
     ) {
@@ -258,9 +260,11 @@ public class EnhancedDeviceController {
             // 优先用调用方传入的 pk（容器重启后内存状态丢失时可直接传设备文件里的值）
             String pk1 = (pk1Override != null && !pk1Override.trim().isEmpty()) ? pk1Override : fp.getDtraitPk1();
             String pk2 = (pk2Override != null && !pk2Override.trim().isEmpty()) ? pk2Override : fp.getDtraitPk2();
+            String pk1Ver = (pk1Version != null && !pk1Version.trim().isEmpty()) ? pk1Version.trim() : fp.getDtraitPk1Version();
+            String pk2Ver = (pk2Version != null && !pk2Version.trim().isEmpty()) ? pk2Version.trim() : fp.getDtraitPk2Version();
             // 如果调用方传了 pk，同步写回内存档案，让后续请求不用重复传
             if (pk1Override != null && !pk1Override.trim().isEmpty()) {
-                fingerprintService.applyDtraitConfig(pk1Override, pk2Override, null, null, null, null, bindDtrait);
+                fingerprintService.applyDtraitConfig(pk1Override, pk2Override, pk1Ver, pk2Ver, null, null, bindDtrait);
             }
             if (pk1 == null || pk1.isEmpty() || pk2 == null || pk2.isEmpty()) {
                 Map<String, Object> err = new HashMap<>();
@@ -271,7 +275,7 @@ public class EnhancedDeviceController {
             int dtraitVersion = fp.getDtraitVersion() != null ? fp.getDtraitVersion() : 0;
             byte[] payload = graceIpaEngine.generateBdInstallDtraitPayload(
                 deviceId, pk1, pk2,
-                fp.getDtraitPk1Version(), fp.getDtraitPk2Version(),
+                pk1Ver, pk2Ver,
                 dtraitVersion, bindDtrait, timeoutMs, type);
             if (payload == null || payload.length == 0) {
                 Map<String, Object> err = new HashMap<>();
