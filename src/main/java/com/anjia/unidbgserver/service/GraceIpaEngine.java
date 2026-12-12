@@ -2662,6 +2662,21 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                 return;
             }
             log.info("[UNIDBG-TRACE][Engine#{}][CARRIER] seeded {} (+Overlay)", engineId, base.getAbsolutePath());
+            // d_m1 采集经 getMB0 读 MCMeta.plist 的文件属性：路径由两段 base64 拼成
+            // /var/mobile/Library/UserConfigurationProfiles/PublicInfo/MCMeta.plist（反汇编 0x10038a468），
+            // 文件缺失时 attributesOfItemAtPath: 返回 nil，DM1 结果恒 nil。补一个最小 plist 使属性查询成功。
+            File mcDir = new File(workDir, rel + "/var/mobile/Library/UserConfigurationProfiles/PublicInfo");
+            File mcFile = new File(mcDir, "MCMeta.plist");
+            if (!mcFile.exists()) {
+                if (!mcDir.mkdirs()) {
+                    log.warn("[UNIDBG-TRACE][Engine#{}][MCMETA] mkdirs failed: {}", engineId, mcDir.getAbsolutePath());
+                } else {
+                    java.nio.file.Files.write(mcFile.toPath(),
+                        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict/></plist>\n"
+                            .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                    log.info("[UNIDBG-TRACE][Engine#{}][MCMETA] seeded {}", engineId, mcFile.getAbsolutePath());
+                }
+            }
         } catch (Throwable t) {
             log.warn("[UNIDBG-TRACE][Engine#{}][CARRIER] seed failed: {}", engineId, t.getMessage());
         }
@@ -3412,17 +3427,15 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
     }
 
     /**
-     * 装完 GF 采集配置后同步触发原生采集 {@code -[BDInstallGFManager handleCollectGF:callback:]}。
-     * 反汇编（Grace 0x100474578）确认：入口对 callback 先 objc_retain（nil 安全），
-     * fetchConfig=NO 走本地已装配置分支直接 startStatusCollect，不必拉远程配置；
-     * callback 传 nil，采集结果经 lowRiskSecDtrait/highRiskSecDtrait 缓存供生成路径读取。
-     * 此前走 delayCollectGFAfterRegisterSuccess + dispatch_after 同步泵的路径已实测挂死
-     * （嵌套 eFunc 在 UniThreadDispatcher 迭代中触发 debugger break），故改同步直调。
-     * -Ddtrait.triggerDelayCollect=false 可关闭做对照；-Ddtrait.handleCollectFetchConfig=1 可改走拉配置分支。
+     * 可选触发原生 GF 上报采集 {@code -[BDInstallGFManager handleCollectGF:callback:]}。
+     * 实测确认：{@code encryptDtraitWithType(type=0/1)} 会在缓存为空时同步本地生成
+     * 20B 原始因子并用 RSA 公钥加密输出至 {@code BDInstallDtraitRequestParam.dtrait_timestamp}，
+     * 并不依赖 {@code handleCollectGF:callback:} 的网络上报回包；故默认关闭，仅通过
+     * {@code -Ddtrait.triggerDelayCollect=true} 按需开启对照。
      */
     private void triggerGfDelayCollectIfNeeded(ObjC objc, ObjcObject gf, ObjcObject gfCfg, String cipher) {
         try {
-            if ("false".equalsIgnoreCase(System.getProperty("dtrait.triggerDelayCollect", "true"))) {
+            if (!"true".equalsIgnoreCase(System.getProperty("dtrait.triggerDelayCollect", "false"))) {
                 return;
             }
             if (cipher.equals(gfDelayCollectTriggeredCipher)) {
@@ -3443,12 +3456,12 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
     }
 
     /**
-     * 轮询等待 GF 采集落盘（lowRisk/highRiskSecDtrait 任一非 nil 即视为采集完成）。
-     * handleCollectGF 内部经 dispatch_async 采集，同步直调只负责启动，必须等异步块跑完再走生成，
-     * 否则仍读到空缓存、collect index 为空。超时仅打日志不抛错（生成路径照走，靠返回 nil 暴露）。
+     * 可选等待 GF 采集缓存写回（默认 0ms 不等待）。
+     * {@code encryptDtraitWithType(type=0/1)} 缓存为空时会直接本地即时生成并 RSA 加密，
+     * 不必空等 15s/60s；仅在显式配置 {@code -Ddtrait.collectWaitMs=<ms>} 时轮询。
      */
     private void waitForGfCollect(ObjC objc, ObjcClass gfCls, ObjcObject gf) {
-        long waitMs = Long.getLong("dtrait.collectWaitMs", 15000L);
+        long waitMs = Long.getLong("dtrait.collectWaitMs", 0L);
         if (waitMs <= 0L || gf == null) {
             return;
         }
@@ -3484,6 +3497,8 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         log.warn("[UNIDBG-TRACE][Engine#{}][DTRAIT] GF collect not ready after {}ms (low/highRisk still nil)",
             engineId, waitMs);
     }
+
+
 
     /**
      * 泵 dispatch_after：HookZz 拦 libdispatch 的 {@code _dispatch_after(when, queue, block)}，
@@ -3528,7 +3543,6 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
     /** 在当前模拟器线程上执行已到期的 dispatch_after block（block 布局同 setMsIdentityViaBlock: invoke@16）。 */
     private void pumpDueDispatchAfterBlocks(Emulator<DarwinFileIO> emu) {
         // 默认关：实测同步 eFunc 泵 dispatch_after block 在 UniThreadDispatcher 迭代内嵌套触发 debugger break 挂死。
-        // 采集改走 handleCollectGF:callback: 同步直调（triggerGfDelayCollectIfNeeded），不再依赖延迟泵。
         if (!"true".equalsIgnoreCase(System.getProperty("dtrait.pumpDispatchAfter", "false"))) {
             return;
         }
@@ -3721,8 +3735,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
 
                 // 2.5 注入 GF 采集配置：dtrait 生成依赖 d_* 字段表，缺失时 generator 直接报 config empty
                 installGfCollectConfigIfPresent(objc);
-                // 2.6 同步泵默认关（实测嵌套 eFunc 挂死）；采集已在装配置后经 handleCollectGF:callback: 直调启动，
-                //     此处轮询等异步采集落盘，再读 lowRisk/highRiskSecDtrait 判断（非 nil ≈ 采集完成）。
+                // 2.6 可选泵/等待（默认均关闭；encryptDtraitWithType 缓存为空时会本地即时生成并 RSA 加密）
                 pumpDueDispatchAfterBlocks(emu);
                 ObjcObject gfForState = gfCls != null ? gfCls.callObjc("sharedInstance") : null;
                 if (gfForState != null) {
@@ -3825,34 +3838,61 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                         log.warn("[UNIDBG-TRACE][Engine#{}][DTRAIT] read NSData sinr payload failed: {}", engineId, t.getMessage());
                     }
                 } else {
-                    // bind-dtrait 路径：BDInstallDtraitRequestParam → 读 did_dtrait 字段
+                    // bind-dtrait 路径：BDInstallDtraitRequestParam 有两个 NSString* 属性：
+                    //   - dtrait_timestamp：由 generateSecDtraitTimestamp 产出的带时间戳 RSA 加密 dtrait 串（核心载荷）
+                    //   - did_dtrait：服务端 dtraitToken（未配置时为 nil）
                     String didType = "<none>";
                     String didDesc = null;
-                    long dtraitTimestamp = 0L;
+                    String tsType = "<none>";
+                    String tsDesc = null;
+                    byte[] tsBytes = null;
+                    byte[] didBytes = null;
                     try {
-                        ObjcObject didObj = encData.callObjc("did_dtrait");
-                        if (didObj != null) {
-                            ObjcClass didCls = didObj.getObjClass();
-                            didType = didCls != null ? didCls.getName() : "?";
-                            didDesc = didObj.getDescription();
-                            if (didType.contains("Data")) {
-                                NSData didData = didObj.toNSData();
-                                outBytes = didData != null ? didData.getBytes() : null;
-                            } else {
-                                outBytes = didDesc != null ? didDesc.getBytes(StandardCharsets.UTF_8) : null;
+                        if (encCls != null && objc.respondsToSelector(encCls, "dtrait_timestamp")) {
+                            ObjcObject tsObj = encData.callObjc("dtrait_timestamp");
+                            if (tsObj != null) {
+                                ObjcClass tsCls = tsObj.getObjClass();
+                                tsType = tsCls != null ? tsCls.getName() : "?";
+                                if (tsType.contains("Data")) {
+                                    NSData tsData = tsObj.toNSData();
+                                    tsBytes = tsData != null ? tsData.getBytes() : null;
+                                    tsDesc = tsBytes != null ? new String(tsBytes, StandardCharsets.UTF_8) : null;
+                                } else {
+                                    tsDesc = tsObj.getDescription();
+                                    tsBytes = (tsDesc != null && !tsDesc.isEmpty())
+                                        ? tsDesc.getBytes(StandardCharsets.UTF_8) : null;
+                                }
                             }
                         }
-                        if (encCls != null && objc.respondsToSelector(encCls, "dtrait_timestamp")) {
-                            dtraitTimestamp = encData.callObjcLong("dtrait_timestamp");
+                        if (encCls != null && objc.respondsToSelector(encCls, "did_dtrait")) {
+                            ObjcObject didObj = encData.callObjc("did_dtrait");
+                            if (didObj != null) {
+                                ObjcClass didCls = didObj.getObjClass();
+                                didType = didCls != null ? didCls.getName() : "?";
+                                if (didType.contains("Data")) {
+                                    NSData didData = didObj.toNSData();
+                                    didBytes = didData != null ? didData.getBytes() : null;
+                                    didDesc = didBytes != null ? new String(didBytes, StandardCharsets.UTF_8) : null;
+                                } else {
+                                    didDesc = didObj.getDescription();
+                                    didBytes = (didDesc != null && !didDesc.isEmpty())
+                                        ? didDesc.getBytes(StandardCharsets.UTF_8) : null;
+                                }
+                            }
                         }
+                        outBytes = (tsBytes != null && tsBytes.length > 0) ? tsBytes : didBytes;
                     } catch (Throwable t) {
                         log.warn("[UNIDBG-TRACE][Engine#{}][DTRAIT] read requestParam failed: {}", engineId, t.getMessage());
                     }
-                    log.info("[UNIDBG-TRACE][Engine#{}][DTRAIT] encryptDtraitWithType ok chain=bind-dtrait type={} did={} didObjType={} payloadLen={} ts={}",
-                        engineId, dtraitType, didDtrait, didType, outBytes != null ? outBytes.length : -1, dtraitTimestamp);
-                    if (didDesc != null) {
-                        log.info("[UNIDBG-TRACE][Engine#{}][DTRAIT] did_dtrait={}",
-                            engineId, didDesc.length() > 96 ? didDesc.substring(0, 96) + "..." : didDesc);
+                    log.info("[UNIDBG-TRACE][Engine#{}][DTRAIT] encryptDtraitWithType ok chain=bind-dtrait type={} did={} tsObjType={} didObjType={} payloadLen={}",
+                        engineId, dtraitType, didDtrait, tsType, didType, outBytes != null ? outBytes.length : -1);
+                    if (tsDesc != null && !tsDesc.isEmpty()) {
+                        log.info("[UNIDBG-TRACE][Engine#{}][DTRAIT] dtrait_timestamp={} (len={})",
+                            engineId, tsDesc.length() > 96 ? tsDesc.substring(0, 96) + "..." : tsDesc, tsDesc.length());
+                    }
+                    if (didDesc != null && !didDesc.isEmpty()) {
+                        log.info("[UNIDBG-TRACE][Engine#{}][DTRAIT] did_dtrait={} (len={})",
+                            engineId, didDesc.length() > 96 ? didDesc.substring(0, 96) + "..." : didDesc, didDesc.length());
                     }
                 }
                 return outBytes;

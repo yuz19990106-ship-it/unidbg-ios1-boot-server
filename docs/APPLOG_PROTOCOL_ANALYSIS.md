@@ -264,23 +264,28 @@ GF 配置同时保存在 `flow._stats_collect_gf_config` 供后续复用。
 
 ## 7. APK / IPA 静态交叉验证结论（新设备激活与日志上报关键约束）
 
-结合本地 Android 豆包 APK（`classes16.dex` / `classes23.dex` / `classes38.dex`）与 iOS 豆包 16.0.0 IPA（`Grace` 的 `BDInstall` / `BDInstallGFManager` / `BDTracker`）静态核对，确认新设备冷启动与老设备热启动抓包存在以下 5 处协议语义差异：
+结合本地 Android 豆包 APK（`classes16.dex` / `classes23.dex` / `classes38.dex`）、iOS 豆包 16.0.0 IPA（`Grace` 二进制反汇编）与 HAR 全量 20 条 `tc-v16` 帧解密核对，确认 iOS 16.0.0 全新设备冷启动与老设备抓包存在以下关键协议约束：
 
-1. **`app_alert_check` 的 `is_activated` 语义**：
-   - iOS `BDInstall.m`（`kTTInstallServiceIsActivated`、`?%@&is_activated=%d`）与 Android `com.bytedance.bdinstall.c`（`this.h` 初始 `false`）及 HAR `#120` 均证实：新 `iid` 激活前必须发 `is_activated=0`（此时 `BDNetworkTagContextProviderAdapter.markAsNewUser()` 为 `true`，对应 `x-tt-request-tag` 含 `n=1`）；仅在服务端返回 `{"data":{"is_activated":1}}` 后客户端才将本地状态置为 `1`。
-   - 此前脚本误写死 `is_activated=1`，导致服务端仅返回 `{"message":"success"}` 而无 `data.is_activated=1`。
-2. **`stats_collect` 实为两段式 `Sword.clientPackedBase64(JSON)`**：
-   - Android `gi4/c.java` + `ai4/c.java` + `ai4/b.java` 与 iOS `BDInstallGFManager`（`startStatusCollectWithFetchConfig:secDtrait:retryCount:callback:` / `swordData:`）一致：
-     - 第一步（无本地 GF 配置，对应 HAR `#46` 836B）：请求体为 `Sword.clientPackedBase64({fetch_config: true, client_time, header: encryptByBDSword(...)})`；
-     - 第二步（采集完成后，对应 HAR `#43` 11428B）：请求体为 `Sword.clientPackedBase64({header: encryptByBDSword({..., encrypted_dtrait}), client_time, data, version})`。
-   - 离线复用 HAR `#43` 静态帧虽然能拿到 `gf_config`，但帧内携带的是样本老设备指纹，不等同于新设备动态采集帧。
-3. **`header.old_did` 仅在存在历史设备 ID 时写入**：
-   - Android `ona/v.java:707`（`if (!TextUtils.isEmpty(s)) put("old_did", s)`）与 iOS `kBDInstallOldDidKeychainService` 均仅在本地已有历史 `old_did` 时填充；全新设备不应把自身 `device_id` 写入 `old_did`。
-4. **`tea_event_index` / `open_method` / `is_tourist_mode` / `ab_sdk_version`**：
-   - `tea_event_index` 为客户端持久化的单调递增事件序号（Android `com.apm.lite.b` 从 `10001` 起步，iOS 持久化键 `com.rangersapplog.{appId}.tea_event_index`），并非微秒时间戳 `local_time_ms * 1000`。
-   - 新设备首次冷启动 `open_method` 应为 `cold_launch`（HAR 的 `did_enter_background` / `hot_launch` 源于老设备切后台重进）；未登录游客态 `is_tourist_mode=1`（见 HAR `#26`）；未拉取 AB 实验前 `ab_sdk_version` 应为空串而非复用老设备实验 ID。
-5. **`device_register` 与后续日志的标识连续性**：
-   - 真实客户端在 `device_register` 阶段即生成并持久化 `vendor_id` / `cdid`，并在收到注册响应后将 `device_id` / `install_id` / `device_token` / `klink_egdi` / `dtrait_pk1` / `dtrait_pk2` 一并写回设备态，供后续 `log_settings` / `app_alert_check` / `app_log` 复用。
-
-`did_dtrait` 仍为 nil —— 该字段由 `POST https://log.snssdk.com/service/2/dtrait/` 的服务端响应回填，
-离线直调无法凭空得到，`/api/enhanced/dtrait/generate` 仍返回“返回 nil”。
+1. **全新设备 `device_register` 字段边界（`Grace` `0x1003889a8` / `0x100389764`）**：
+   - `-[BDInstall registerDeviceWithCompletionHandler:]` 在本地无 `deviceID` 时拼出 `?device_id=&is_activated=0&aid=482431&tt_data=a`（`device_id` 为空串、无 `iid` / `flow_im_arch` / `is_retry`，总计 50 个唯一 Query 键）；请求不带 `Cookie` / `x-ss-cookie`。
+   - `+[BDInstallNetworkUtility onTheFlyParameter]` 对 `device_id` / `install_id` / `klink_egdi` / `old_did` 使用 `setValue:forKey:`（为空时整键省略），唯独 `device_token` 用 `csel @""`（必传且初始为 `""`）。
+   - `device_register` 内 `is_upgrade_user`、`custom.is_minor_mode`、`custom.is_screen_reader_enabled` 均为布尔 `false`（进入 `log_settings`/`app_log` 后才转为整数 `0`）。
+   - 注册成功后回填 `device_id` / `install_id` / `device_token` / `klink_egdi` / `dtrait_pk1` / `dtrait_pk2` 与 `Set-Cookie: odin_tt_v2 / install_id / ttreq`，并并行触发 `BDTracker`、`activateDevice`（`app_alert_check`）与 `BDInstallGFManager`（`stats_collect` / `requestBindDtrait`）。
+2. **`app_alert_check` 的 `is_activated` 语义（`Grace` `0x1006b4f90` / `0x10071d414`）**：
+   - iOS `BDInstall.m`（`kTTInstallServiceIsActivated`、`?%@&is_activated=%d`）与 Android `com.bytedance.bdinstall.c` 及 HAR `#120` 均证实：新 `iid` 激活前必须发 `is_activated=0`（`x-tt-request-tag` 含 `n=1`，Query 为固定 15 键，`version_code="16.0.0.47"`）；仅在服务端返回 `{"data":{"is_activated":1}}` 后本地才置为 `1`。
+3. **`mb_time` 为设备级固定历史时间戳（`Grace` `0x10038a468`）**：
+   - `+[BDInstallAxtraLT getMB0]` 读取 `/var/mobile/Library/UserConfigurationProfiles/PublicInfo/MCMeta.plist` 的文件时间戳并格式化为 `%f`。该值在 `device_register` / `log_settings` / 全部 `app_log` 中恒定不变（HAR 为固定过去时间戳 `1773820998.841990`），不是每次请求现取的 `time.time()`。
+4. **`tea_event_index` 与 `key`/`iv` 的 iOS `BDTracker` 实现（`Grace` `0x1001e30f4` / `0x1001d09f4`）**：
+   - `-[BDTrackerConfigHolder globalIncreaseIdentifier]` 采用三段编码（常量 `0x1170dc460 = 1_000_000`）：`sessionIndex + inSessionIdx * 1_000_000 + persistedGlobalIdx`（与 HAR `#114` `166285 → 1166286` 及 `#26` `3000672169170 → 3000673169171` 完全一致）；全新设备首会话从 `1`、`1000002`、`2000003` 起步，而非 Android `com.apm.lite.b` 的 `10001`。
+   - `-[BDTrackerConfigHolder init]` 生成两个 `[[NSUUID UUID] UUIDString]` 分别截前 32 位和前 16 位作为 `key` / `iv`（带连字符大写 UUID），并在单次进程生命周期内由 `log_settings` 与全部 `app_log` 复用（HAR 17/17 相同）。
+5. **`open_method`、`old_did`、`x-tt-request-tag`、游客 `uid` 与 Cookie 域名隔离**：
+   - HAR 16 条 `app_log` 全量解密实证：冷启动 `launch_trace`（`is_cold_launch=1`）的 `open_method` 实值为 `"app_icon"`（其余出现值为 `""` / `"hot_launch"` / `"did_enter_background"`，真机无 `"cold_launch"`）。
+   - `header.old_did` 仅在本地存在历史设备 ID 时写入（`ona/v.java:707` / `kOldDeviceIDStorageKey`）；全新设备不写 `old_did`，未登录游客态 `is_tourist_mode=1`，未拉取 AB 实验前 `ab_sdk_version=""`。
+   - `app_log` 初期（HAR `#114`–`#64`）`x-tt-request-tag` 为 `s=-1`，建立会话后（`#54`–`#26`）切为 `s=1`；服务端响应下发的游客 `uid`（`user_type=12`）会回填至后续 `launch`/`event_v3`。
+   - HAR 147 条请求中 `Cookie` / `x-ss-cookie` 均不含 `device_token`（0/147）；`log_settings` / `app_alert_check` / 初期 `app_log` 在尚无 `odin_tt` 时带 `x-ss-cookie: install_id=...; odin_tt_v2=...; ttreq=...`；`log.snssdk.com`（`stats_collect`）与 `.doubao.com` Cookie 域隔离。
+   - `log_settings` / `app_log`（49 键）与 `stats_collect`（59 键）均不携带 `/chat/completion` 专有的 `flow_im_arch` 与 `is_retry`。
+6. **`stats_collect` 两段式 `Sword` 帧与 `service/2/dtrait/` 绑定（`Grace` `0x100474768` / `0x112cd8cd4`）**：
+   - iOS `BDInstallGFManager`（`startStatusCollectWithFetchConfig:` / `generateGFCollectHeader:` / `swordData:`）与 Android `gi4/c.java` + `ai4/a.java` + `ai4/b.java` 一致：
+     - Step 1（无本地 GF 配置，HAR `#46` 836B Sword 帧）：`swordData({fetch_config: true, client_time, header: swordData(generateGFCollectHeader)})`；
+     - Step 2（采集完成后，HAR `#43` 11428B Sword 帧）：`swordData({header: swordData({... + encrypted_dtrait}), client_time, data, version})`。
+   - 若 `device_register` 返回 `bind_dtrait=true`，客户端通过 `requestBindDtrait`（`0x112cd8cd4`）向 `POST https://log.snssdk.com/service/2/dtrait/` 提交 `{device_id, encrypted_dtrait}`。离线复用 HAR `#43` 静态帧虽可换取新鲜 `gf_config`，但帧内仍为样本老设备采集数据，不等同于新设备动态帧。
