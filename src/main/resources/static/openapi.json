@@ -573,16 +573,23 @@
       "post": {
         "tags": ["EnhancedDevice"],
         "summary": "使用 16.0.0 IPA 原生生成 BDInstallDtrait 绑定载荷（type=0/1）",
-        "description": "直调 16.0.0 IPA 原生 +[BDInstallDtraitBizUtil encryptDtraitWithType:timtout:path:outError:] 生成 BDInstallDtrait 绑定载荷（type=0/1，字段 bdinstall_payload_data）。scene=23(Badger) 未就绪返回 501，不合成 sinr 信封。需先调用 POST /api/enhanced/register?fresh=true 缓存 dtrait_pk1/pk2。",
+        "description": "直调 16.0.0 IPA 原生 +[BDInstallDtraitBizUtil encryptDtraitWithType:timtout:path:outError:] 生成 BDInstallDtrait 绑定载荷（type=0/1，返回原始串 encrypted_dtrait 如 a0_... 及 Base64 兼容字段 bdinstall_payload_data）。支持直传 gfConfig 与 pk1/pk2 避免多副本串台；scene=23(Badger) 未就绪返回 501，不合成 sinr 信封。",
         "parameters": [
           { "name": "deviceId", "in": "query", "required": false, "schema": { "type": "string" }, "description": "可选覆盖 did_dtrait，默认取当前设备档案 device_id" },
           { "name": "timeoutMs", "in": "query", "required": false, "schema": { "type": "integer", "default": 15000 }, "description": "采集与加密超时（毫秒）" },
-          { "name": "bindDtrait", "in": "query", "required": false, "schema": { "type": "boolean", "default": true }, "description": "客户端配置 bind_dtrait 标志，默认 true" }
+          { "name": "bindDtrait", "in": "query", "required": false, "schema": { "type": "boolean", "default": true }, "description": "客户端配置 bind_dtrait 标志，默认 true" },
+          { "name": "pk1Override", "in": "query", "required": false, "schema": { "type": "string" }, "description": "可选覆盖 device_register 下发的 dtrait_pk1（base64 PEM）" },
+          { "name": "pk2Override", "in": "query", "required": false, "schema": { "type": "string" }, "description": "可选覆盖 device_register 下发的 dtrait_pk2（base64 PEM）" },
+          { "name": "pk1Version", "in": "query", "required": false, "schema": { "type": "string", "default": "a0" }, "description": "可选覆盖 dtrait_pk1_version，缺省时默认 a0" },
+          { "name": "pk2Version", "in": "query", "required": false, "schema": { "type": "string", "default": "b0" }, "description": "可选覆盖 dtrait_pk2_version，缺省时默认 b0" },
+          { "name": "gfConfig", "in": "query", "required": false, "schema": { "type": "string" }, "description": "可选直传 stats_collect 下发的加密 GF 配置（同请求注入当前副本，消除多副本轮询串台）" },
+          { "name": "type", "in": "query", "required": false, "schema": { "type": "integer", "default": 0 }, "description": "BDInstallDtrait 类型（仅支持 0/1）" },
+          { "name": "scene", "in": "query", "required": false, "schema": { "type": "string" }, "description": "场景标识；传 23 时走 Badger 链缺口校验返回 501" }
         ],
         "responses": {
-          "200": { "description": "生成成功，返回 bdinstall_payload_data / bdinstall_type / chain=bdinstall / signal" },
+          "200": { "description": "生成成功，返回 encrypted_dtrait / bdinstall_payload_data / bdinstall_type / chain=bdinstall / payload_length / signal" },
           "501": { "description": "Badger(scene=23) 链未产出 reportData（NOT_IMPLEMENTED）" },
-          "400": { "description": "缺少 dtrait_pk1/pk2（未先注册）" },
+          "400": { "description": "缺少 dtrait_pk1/pk2（未先注册或未传 override）" },
           "503": { "description": "unidbg 引擎未就绪" }
         }
       }
@@ -598,6 +605,30 @@
         "responses": {
           "200": { "description": "注入成功，返回 config_len / engine_ready" },
           "400": { "description": "config 为空" },
+          "503": { "description": "GraceIpaEngine 未就绪" }
+        }
+      }
+    },
+    "/api/enhanced/sword-pack": {
+      "post": {
+        "tags": ["EnhancedDevice"],
+        "summary": "使用 16.0.0 IPA 原生封装 BDInstall Sword 帧",
+        "description": "直调 16.0.0 IPA 原生 -[BDInstallGFManager swordData:] 将请求体明文（JSON/UTF-8 字节）封装为单行标准 Base64 Sword 帧（解码后以 AC 00 14 00 开头），用于动态构造 stats_collect 第一段 fetch_config=true 请求体与内层 header。",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "type": "object" }
+            },
+            "application/octet-stream": {
+              "schema": { "type": "string", "format": "binary" }
+            }
+          }
+        },
+        "responses": {
+          "200": { "description": "封装成功，返回 sword_b64 / b64_length / bin_length / head_hex" },
+          "400": { "description": "请求体为空" },
+          "500": { "description": "原生 swordData: 返回为空或调用异常" },
           "503": { "description": "GraceIpaEngine 未就绪" }
         }
       }
