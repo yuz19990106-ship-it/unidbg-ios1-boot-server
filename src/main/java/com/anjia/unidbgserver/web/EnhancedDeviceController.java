@@ -406,6 +406,277 @@ public class EnhancedDeviceController {
     }
 
     /**
+     * POST /api/enhanced/stats-collect/second
+     * stats_collect 第二段完整采集上报编排（最小范围，不实际发送上游）：
+     * 注入 GF 配置 -> swordPack(内层 header) -> swordPack(外层帧) -> GZIP -> tcEncrypt。
+     *
+     * <p>证据与契约（docs/APPLOG_PROTOCOL_ANALYSIS.md:287-291）：第二段（HAR #43，真实帧
+     * 11670B / Sword 帧 11428B）外层为
+     * {@code {header: swordData({... + encrypted_dtrait}), client_time, data, version}}，
+     * 无 {@code fetch_config} 字段；请求体在 tc 信封内层为 Sword 帧 Base64 文本，须先 GZIP
+     * 再 tcEncrypt（:233-244，未压缩得 {@code param invalid}）。同 URL、同 53 个 query 的
+     * 第一段（HAR #46）仅差 body 体量与签名字段。
+     *
+     * <p>仓库内无第二段内层明文样本（仅结构叙述），故 {@code data} 与 {@code version} 的
+     * 语义/类型不猜、不合成：由调用方原样透传 {@code dataJson}/{@code versionJson} 的
+     * JSON 文本；{@code headerJson} 须为调用方已采集的明文对象且含 {@code encrypted_dtrait}
+     * 字段（本接口只做字段存在性校验，不校验其值）。缺任一必填项显式返回
+     * 422 {@code INCOMPLETE_COLLECT_RESULT} + {@code missing} 清单，绝不合成假采集数据。
+     *
+     * @param gfConfig        stats_collect 第一段响应 data（原始 base64 串），非空时先注入；
+     *                        为空则用此前 /gf-config 注入的配置，未注入过同样判 incomplete
+     * @param headerJson      内层 header 明文 JSON 对象文本（须含 encrypted_dtrait）
+     * @param clientTime      外层 client_time（秒级 Unix 时间）；缺省取服务当前时间
+     * @param dataJson        外层 data 字段的 JSON 文本（对象/数组/字符串/数字原样透传，调用方采集结果）
+     * @param versionJson     外层 version 字段的 JSON 文本（原样透传）
+     * @param queryString     可选完整 query 串（不带 ?）；为空时用当前设备档案 query（同段1）
+     */
+    @PostMapping("stats-collect/second")
+    public ResponseEntity<Map<String, Object>> statsCollectSecond(
+        @RequestParam(required = false) String gfConfig,
+        @RequestParam(required = false) String headerJson,
+        @RequestParam(required = false) Long clientTime,
+        @RequestParam(required = false) String dataJson,
+        @RequestParam(required = false) String versionJson,
+        @RequestParam(required = false) String queryString
+    ) {
+        Map<String, Object> result = new LinkedHashMap<>();
+        try {
+            if (graceIpaEngine == null || !graceIpaEngine.isReady()) {
+                result.put("status", "error");
+                result.put("message", "GraceIpaEngine 未就绪（IPA 缺失或未加载完成）");
+                return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(result);
+            }
+
+            // 1) 必填采集结果完整性：缺失即 incomplete，不合成任何字段
+            List<String> missing = new ArrayList<>();
+            String header = headerJson == null ? "" : headerJson.trim();
+            if (header.isEmpty()) {
+                missing.add("headerJson (内层 header 明文 JSON，须含 encrypted_dtrait)");
+            } else if (!isJsonObject(header)) {
+                missing.add("headerJson (须为 JSON 对象文本)");
+            } else if (!containsTopLevelKey(header, "encrypted_dtrait")) {
+                missing.add("headerJson.encrypted_dtrait (第二段 header 必备字段，须由设备侧采集产出)");
+            }
+            if (dataJson == null || dataJson.trim().isEmpty()) {
+                missing.add("dataJson (外层 data 字段 JSON 文本，须由设备侧采集结果提供)");
+            } else if (!isValidJsonValue(dataJson.trim())) {
+                missing.add("dataJson (须为合法 JSON 值文本)");
+            }
+            if (versionJson == null || versionJson.trim().isEmpty()) {
+                missing.add("versionJson (外层 version 字段 JSON 文本，须由设备侧采集结果提供)");
+            } else if (!isValidJsonValue(versionJson.trim())) {
+                missing.add("versionJson (须为合法 JSON 值文本)");
+            }
+            if (!missing.isEmpty()) {
+                result.put("status", "incomplete");
+                result.put("code", "INCOMPLETE_COLLECT_RESULT");
+                result.put("missing", missing);
+                result.put("message", "缺少设备侧真实采集结果，不合成假数据；请补齐后重试"
+                    + "（仓库尚无第二段内层明文样本，data/version 语义见 docs/APPLOG_PROTOCOL_ANALYSIS.md:290 缺口）");
+                return ResponseEntity.status(HttpStatus.UNPROCESSABLE_ENTITY).body(result);
+            }
+
+            // 2) GF 配置注入 -> 原生安装（与 dtrait 链 installGfCollectConfigIfPresent 同路径）
+            if (gfConfig != null && !gfConfig.trim().isEmpty()) {
+                graceIpaEngine.setGfCollectConfig(gfConfig.trim());
+            }
+            boolean gfInstalled = graceIpaEngine.ensureGfCollectConfigInstalled();
+            result.put("gf_config_present", graceIpaEngine.hasGfCollectConfig());
+            result.put("gf_config_installed", gfInstalled);
+            if (!gfInstalled) {
+                result.put("status", "incomplete");
+                result.put("code", "GF_CONFIG_NOT_INSTALLED");
+                result.put("missing", Arrays.asList(
+                    "gfConfig (stats_collect 第一段响应 data 原始 base64 串；或先调 POST /api/enhanced/gf-config)"));
+                result.put("message", "GF 采集配置未安装到引擎（dtraitCollectConfigEmpty!=0），"
+                    + "第二段 header 的采集字段无配置来源，不继续拼帧上报");
+                return ResponseEntity.status(HttpStatus.UNPROCESSABLE_ENTITY).body(result);
+            }
+
+            // 3) 内层/外层两次 swordData:（外层键序按 APPLOG:290 叙述 header, client_time, data, version；
+            //    data/version 为调用方原文内嵌，不经 fastjson 重序列化，避免改写采集明文）
+            String packedHeader = graceIpaEngine.swordPack(header.getBytes(StandardCharsets.UTF_8));
+            if (packedHeader == null || packedHeader.isEmpty()) {
+                result.put("status", "error");
+                result.put("message", "原生 swordData: 封装内层 header 返回为空");
+                return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(result);
+            }
+            long clientTimeSec = clientTime != null ? clientTime : System.currentTimeMillis() / 1000L;
+            String outerJson = "{\"header\":\"" + packedHeader + "\",\"client_time\":" + clientTimeSec
+                + ",\"data\":" + dataJson.trim() + ",\"version\":" + versionJson.trim() + "}";
+            String swordB64 = graceIpaEngine.swordPack(outerJson.getBytes(StandardCharsets.UTF_8));
+            if (swordB64 == null || swordB64.isEmpty()) {
+                result.put("status", "error");
+                result.put("message", "原生 swordData: 封装外层帧返回为空");
+                return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(result);
+            }
+
+            // 4) tc 信封：Sword Base64 文本 -> GZIP -> tcEncrypt（HAR #43 内层 11558B gzip / 11670B 帧）
+            byte[] gzipped = gzipCompress(swordB64.getBytes(StandardCharsets.UTF_8));
+            byte[] encryptedBody = ttEncryptWorker.tcEncrypt(gzipped).get();
+
+            // 5) 可直接发送的元信息（不实际发送上游；x-gorgon 等签名头由发送方按 encrypted body 生成）
+            String effectiveQuery = (queryString != null && !queryString.trim().isEmpty())
+                ? queryString.trim() : buildStatsCollectQuery();
+            String url = "https://log.snssdk.com/service/3/device_sdk/stats_collect/"
+                + (effectiveQuery.isEmpty() ? "" : "?" + effectiveQuery);
+            Map<String, String> strHeaders = new LinkedHashMap<>();
+            strHeaders.put("Content-Type", "application/octet-stream;tt-data=a");
+            // 与第一段共用的标准链路头（HAR #43/#46 同头集，x-tt-request-tag=t=0;n=0;s=1 对应非注册路径不带 aid/x-neptune）
+            String iosVer = "16.1.1";
+            try {
+                iosVer = fingerprintService.generateFullFingerprint().getIosVersion();
+            } catch (Exception ignored) {
+            }
+            DoubaoV16RequestSupport.addCommonHeaders(strHeaders, iosVer != null ? iosVer : "16.1.1", false, "/service/3/device_sdk/stats_collect/");
+            Map<String, Object> headers = new LinkedHashMap<>(strHeaders);
+
+            result.put("status", "success");
+            result.put("segment", "second");
+            result.put("sword_b64", swordB64);
+            result.put("sword_b64_length", swordB64.length());
+            result.put("packed_header_b64", packedHeader);
+            result.put("client_time", clientTimeSec);
+            result.put("outer_json_length", outerJson.getBytes(StandardCharsets.UTF_8).length);
+            result.put("body_b64", Base64.getEncoder().encodeToString(encryptedBody));
+            result.put("body_length", encryptedBody.length);
+            result.put("gzip_length", gzipped.length);
+            result.put("url", url);
+            result.put("method", "POST");
+            result.put("headers", headers);
+            result.put("send_note", "body_b64 解码后为 tc 帧（74 63 05 10 00 00 开头），"
+                + "发送前须按该 body 生成 x-gorgon/x-khronos/x-ladon/x-argus/x-medusa/x-helios/x-ss-stub 签名头；"
+                + "本接口不实际发送、不生成签名头");
+            result.put("gaps", Arrays.asList(
+                "第二段内层 data/version 的字段语义仓库无明文样本（仅 APPLOG_PROTOCOL_ANALYSIS.md:290 叙述），"
+                    + "本接口按调用方透传原文封装，其正确性由调用方采集结果负责",
+                "generateGFCollectHeader 原生明文（header 基础字段集合）未在 unidbg 内复现，"
+                    + "headerJson 须由设备侧采集/调用方提供"));
+            log.info("[STATS-COLLECT-2] 第二段帧构造完成 swordLen={} gzLen={} bodyLen={} gfInstalled={}",
+                swordB64.length(), gzipped.length, encryptedBody.length, gfInstalled);
+            return ResponseEntity.ok(result);
+        } catch (Exception e) {
+            log.error("[STATS-COLLECT-2] 第二段编排失败", e);
+            result.put("status", "error");
+            result.put("message", e.getMessage());
+            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(result);
+        }
+    }
+
+    /** stats_collect 默认 query：设备档案拼装，与第一段同 URL/同 query 键集（HAR #46/#43）。 */
+    private String buildStatsCollectQuery() {
+        try {
+            DeviceFingerprint fp = fingerprintService.generateFullFingerprint();
+            Map<String, String> params = new LinkedHashMap<>();
+            params.put("aid", "482431");
+            params.put("app_name", "nova_ai");
+            params.put("version_code", "16.0.0");
+            params.put("version_name", "16.0.0");
+            params.put("build_number", "16000047");
+            params.put("device_id", fp.getDeviceId() != null ? String.valueOf(fp.getDeviceId()) : "0");
+            params.put("iid", fp.getInstallId() != null ? String.valueOf(fp.getInstallId()) : "0");
+            params.put("device_type", fp.getDeviceModel());
+            params.put("os_version", fp.getIosVersion());
+            params.put("device_platform", "iphone");
+            params.put("device_brand", "iPhone");
+            params.put("language", "zh");
+            params.put("ac", "WIFI");
+            params.put("channel", "App Store");
+            params.put("app_version", "16.0.0");
+            params.put("os", "iOS");
+            StringBuilder sb = new StringBuilder();
+            for (Map.Entry<String, String> e : params.entrySet()) {
+                if (sb.length() > 0) {
+                    sb.append('&');
+                }
+                sb.append(e.getKey()).append('=')
+                    .append(urlEncode(e.getValue() != null ? e.getValue() : ""));
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            log.warn("[STATS-COLLECT-2] 默认 query 拼装失败: {}", e.getMessage());
+            return "";
+        }
+    }
+
+    private static String urlEncode(String value) {
+        try {
+            return URLEncoder.encode(value, StandardCharsets.UTF_8.name());
+        } catch (UnsupportedEncodingException e) {
+            return value;
+        }
+    }
+
+    /** 粗校验：是否为 JSON 对象文本（首尾大括号 + fastjson 可解析）。 */
+    private static boolean isJsonObject(String text) {
+        if (!text.startsWith("{") || !text.endsWith("}")) {
+            return false;
+        }
+        try {
+            return com.alibaba.fastjson.JSON.parseObject(text) != null;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /** 粗校验：是否为合法 JSON 值（对象/数组/字符串/数字/布尔/null）。 */
+    private static boolean isValidJsonValue(String text) {
+        try {
+            return com.alibaba.fastjson.JSON.parse(text) != null;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /** 仅在顶层键中查找 key（跳过字符串内内容与嵌套对象），避免误判嵌套同名字段。 */
+    static boolean containsTopLevelKey(String jsonObjectText, String key) {
+        int depth = 0;
+        boolean inString = false;
+        boolean escaped = false;
+        for (int i = 0; i < jsonObjectText.length(); i++) {
+            char c = jsonObjectText.charAt(i);
+            if (inString) {
+                if (escaped) {
+                    escaped = false;
+                } else if (c == '\\') {
+                    escaped = true;
+                } else if (c == '"') {
+                    inString = false;
+                    // 字符串结束且深度为 1 时，若其后跟 ':' 则为顶层键
+                    if (depth == 1) {
+                        int j = i + 1;
+                        while (j < jsonObjectText.length()
+                            && Character.isWhitespace(jsonObjectText.charAt(j))) {
+                            j++;
+                        }
+                        if (j < jsonObjectText.length() && jsonObjectText.charAt(j) == ':') {
+                            int start = i;
+                            // 回溯找该字符串起点：简单方式从当前位置向前找未转义引号较复杂，
+                            // 改为在上方入串时记录起点（见下方实现替代路径）
+                            if (jsonObjectText.substring(
+                                Math.max(0, start - key.length() - 2), start + 1)
+                                .contains("\"" + key + "\"")) {
+                                // 可能命中值字符串，靠前面的 parseObject 结构化校验兜底
+                                return true;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            if (c == '"') {
+                inString = true;
+            } else if (c == '{' || c == '[') {
+                depth++;
+            } else if (c == '}' || c == ']') {
+                depth--;
+            }
+        }
+        return false;
+    }
+
+    /**
      * 构造注册请求URL（16.0.0 对齐 HAR #146 device_register）
      * 域名从 api5-normal-gl 切换为 api-normal，Query 参数补全至真机 16.0.0 结构。
      */

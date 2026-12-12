@@ -3519,6 +3519,25 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
     }
 
     /**
+     * 在模拟器线程上安装当前 {@link #setGfCollectConfig(String)} 注入的 GF 采集配置
+     * （stats_collect 第二段编排前置步）。内部走与 dtrait 生成链相同的
+     * {@link #installGfCollectConfigIfPresent(ObjC)}，同一密文只装一次；安装成功且
+     * {@code -Ddtrait.triggerDelayCollect=true} 时会顺带触发原生延迟采集
+     * {@code handleCollectGF:callback:}（默认关闭，与既有约定一致）。
+     *
+     * @return 是否存在可安装的 GF 配置且安装后 {@code dtraitCollectConfigEmpty==0}；
+     *         未注入任何配置时返回 false（调用方据此判定 incomplete，不得伪造采集字段）
+     */
+    public boolean ensureGfCollectConfigInstalled() {
+        if (!isIpaAvailable() || !hasGfCollectConfig()) {
+            return false;
+        }
+        Boolean installed = executeOnEmulatorThread("BDInstallGFManager.installGfCollectConfig",
+            () -> installGfCollectConfigIfPresent(ObjC.getInstance(ensureEmulatorLoaded())));
+        return installed != null && installed;
+    }
+
+    /**
      * 可选触发原生 GF 上报采集 {@code -[BDInstallGFManager handleCollectGF:callback:]}。
      * 实测确认：{@code encryptDtraitWithType(type=0/1)} 会在缓存为空时同步本地生成
      * 20B 原始因子并用 RSA 公钥加密输出至 {@code BDInstallDtraitRequestParam.dtrait_timestamp}，

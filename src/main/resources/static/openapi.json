@@ -633,6 +633,27 @@
         }
       }
     },
+    "/api/enhanced/stats-collect/second": {
+      "post": {
+        "tags": ["EnhancedDevice"],
+        "summary": "stats_collect 第二段编排：GF 注入 -> 双层 swordData -> GZIP -> tc 信封（不实际发送）",
+        "description": "契约依据 docs/APPLOG_PROTOCOL_ANALYSIS.md:290。headerJson 须为调用方采集的内层 header 明文对象且含 encrypted_dtrait；dataJson/versionJson 为外层 data/version 的 JSON 文本原样透传（仓库无第二段内层明文样本，语义缺口见返回 gaps）。缺必填采集结果返回 422 INCOMPLETE_COLLECT_RESULT；GF 配置未安装返回 422 GF_CONFIG_NOT_INSTALLED。不合成假数据，不生成 x-gorgon 等签名头，body_b64 解码为 tc 帧供发送方签名后发送。",
+        "parameters": [
+          { "name": "gfConfig", "in": "query", "required": false, "schema": { "type": "string" }, "description": "stats_collect 第一段响应 data 原始 base64 串，非空时先注入" },
+          { "name": "headerJson", "in": "query", "required": false, "schema": { "type": "string" }, "description": "内层 header 明文 JSON 对象文本，须含 encrypted_dtrait" },
+          { "name": "clientTime", "in": "query", "required": false, "schema": { "type": "integer", "format": "int64" }, "description": "秒级 client_time，缺省取服务当前时间" },
+          { "name": "dataJson", "in": "query", "required": false, "schema": { "type": "string" }, "description": "外层 data 字段 JSON 文本（调用方采集结果原样透传）" },
+          { "name": "versionJson", "in": "query", "required": false, "schema": { "type": "string" }, "description": "外层 version 字段 JSON 文本（原样透传）" },
+          { "name": "queryString", "in": "query", "required": false, "schema": { "type": "string" }, "description": "可选完整 query 串（不带 ?），缺省用设备档案 query" }
+        ],
+        "responses": {
+          "200": { "description": "拼帧成功，返回 sword_b64 / packed_header_b64 / body_b64(tc 帧) / url / headers / gaps" },
+          "422": { "description": "incomplete：缺少设备侧采集结果（INCOMPLETE_COLLECT_RESULT）或 GF 配置未安装（GF_CONFIG_NOT_INSTALLED），返回 missing 清单" },
+          "500": { "description": "原生 swordData: 返回为空或调用异常" },
+          "503": { "description": "GraceIpaEngine 未就绪" }
+        }
+      }
+    },
     "/api/mssdk/report": {
       "post": {
         "tags": ["Mssdk"],
