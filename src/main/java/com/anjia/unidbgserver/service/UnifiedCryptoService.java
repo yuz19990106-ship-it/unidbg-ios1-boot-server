@@ -84,8 +84,10 @@ public class UnifiedCryptoService {
             gorgonHeaders.size(), gorgonHeaders.keySet(), System.currentTimeMillis() - gorgonStart);
 
         // 3. 组装请求头；AWS V4 签名按需附加（真机 HAR 豆包业务接口不含 Authorization / x-date）
+        // 真机 16.0.0 全量 JSON 接口（含 /im/*、/chat/completion）使用 application/json; encoding=utf-8，
+        // 若传 charset=utf-8，IM 网关（如 /im/conversation/main）会拒绝并返回 712012002 "不支持编码类型"。
         String host = extractHost(url);
-        String contentType = "application/json; charset=utf-8";
+        String contentType = "application/json; encoding=utf-8";
         Map<String, String> completeHeaders = new LinkedHashMap<>();
         completeHeaders.putAll(gorgonHeaders);
         completeHeaders.put("Host", host);
@@ -114,9 +116,9 @@ public class UnifiedCryptoService {
         }
         completeHeaders.put("Content-Type", contentType);
 
-        // 16.0.0 标准链路头（对齐 HAR #14 chat/completion），User-Agent 由 addCommonHeaders 覆盖
+        // 16.0.0 标准链路头（按路径区分 x-tt-request-tag：/im/conversation/* 为 s=-1，其余业务接口为 s=1）
         DoubaoV16RequestSupport.addCommonHeaders(completeHeaders,
-            DoubaoV16RequestSupport.DEFAULT_IOS_VERSION, false);
+            DoubaoV16RequestSupport.DEFAULT_IOS_VERSION, false, extractPath(url));
         if (host != null && host.contains("doubao.com")) {
             DoubaoV16RequestSupport.addDeviceContextHeaders(completeHeaders,
                 DoubaoV16RequestSupport.DEFAULT_DEVICE_MODEL,

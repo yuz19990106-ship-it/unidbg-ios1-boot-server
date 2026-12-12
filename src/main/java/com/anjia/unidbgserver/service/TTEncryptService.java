@@ -48,7 +48,6 @@ public class TTEncryptService {
 
     private static final AtomicInteger INSTANCE_SEQ = new AtomicInteger(0);
     private static final int COMPRESSION_LZFSE = 0x801;
-    private static final int MAX_DECOMPRESSED_CAP = 16 * 1024 * 1024;
     private static final int MIN_SCRATCH_SIZE = 65536;
 
     /** v16 tc 帧 6 字节固定头："tc" (0x7463) + 版本 0x0510 + 0x0000 */
@@ -521,10 +520,10 @@ public class TTEncryptService {
 
             for (int algorithm : algorithms) {
                 int scratchSize = queryDecodeScratchSize(emulator, algorithm);
-                int dstCapacity = (int) Math.min((long) MAX_DECOMPRESSED_CAP,
-                    Math.max((long) compressed.length * 32L, 65536L));
+                long initialCapacity = Math.max((long) compressed.length * 32L, 65536L);
+                int dstCapacity = (int) Math.min(initialCapacity, (long) Integer.MAX_VALUE);
 
-                while (dstCapacity <= MAX_DECOMPRESSED_CAP) {
+                while (dstCapacity > 0) {
                     MemoryBlock decompressedBlock = null;
                     MemoryBlock scratchBlock = null;
                     try {
@@ -549,8 +548,11 @@ public class TTEncryptService {
                             }
                             return decompressed;
                         }
-                        if (decodedLong == dstCapacity && dstCapacity < MAX_DECOMPRESSED_CAP) {
-                            dstCapacity = (int) Math.min((long) MAX_DECOMPRESSED_CAP, (long) dstCapacity * 4L);
+                        if (decodedLong == dstCapacity) {
+                            dstCapacity *= 4;
+                            if (dstCapacity <= 0) {
+                                break;
+                            }
                             log.debug("[UNIDBG-TRACE][LibCompression#{}][DECODE-RESIZE] algo=0x{} nextDstCapacity={}",
                                 instanceId, Integer.toHexString(algorithm), dstCapacity);
                             continue;
@@ -646,9 +648,6 @@ public class TTEncryptService {
                     }
                 } else {
                     bos.write(buffer, 0, count);
-                    if (bos.size() > MAX_DECOMPRESSED_CAP) {
-                        throw new IllegalStateException("Decompressed output exceeds safety cap");
-                    }
                 }
             }
             byte[] result = bos.toByteArray();

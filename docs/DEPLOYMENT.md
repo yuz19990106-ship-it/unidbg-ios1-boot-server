@@ -68,7 +68,6 @@ docker compose logs -f unidbg-ios16-server nginx
 | `UNIDBG_DYNARMIC` | `false` | 是否启用 Dynarmic 后端（**生产请保持 `false` 使用 Unicorn2**：实测 unidbg 0.9.9 Dynarmic 在 16.0.0 IPA + `override/libobjc.A.dylib` 下会于 `libobjc` 初始化阶段异常阻塞；吞吐建议通过多副本水平扩展） |
 | `UNIDBG_PRELOAD` | `true` | 启动时预加载并预热 IPA，避免首请求冷启动抖动 |
 | `UNIDBG_MAX_REQUESTS` | `0` | 单副本最大请求数（`0` 表示不限制）。设为正整数（如 `5000`–`20000`）可开启优雅回收 |
-| `UNIDBG_API_KEY` | 空 | 接口鉴权密钥（按需配置） |
 | `UNIDBG_VERBOSE` | `false` | 是否开启详细日志 |
 | `UNIDBG_MS_DEVICE_ID` / `UNIDBG_MS_BD_DEVICE_ID` / `UNIDBG_MS_INSTALL_ID` / `UNIDBG_MS_SESSION_ID` / `UNIDBG_MS_CHANNEL` | 空 | 可选设备/会话默认参数覆盖 |
 

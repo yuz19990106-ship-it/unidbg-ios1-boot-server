@@ -20,7 +20,6 @@ import java.util.zip.Inflater;
 public class BVX2DecompressionService {
 
     private static final Logger log = LoggerFactory.getLogger(BVX2DecompressionService.class);
-    static final int MAX_DECOMPRESSED_CAP = 16 * 1024 * 1024;
 
     /**
      * 解压 BVX2 数据
@@ -129,7 +128,7 @@ public class BVX2DecompressionService {
     }
 
     /**
-     * 通用 Inflater 解压逻辑，校验流完整性并限制最大解压字节数
+     * 通用 Inflater 解压逻辑，校验流完整性
      */
     private byte[] tryInflate(byte[] data, boolean nowrap) throws DataFormatException {
         Inflater inflater = new Inflater(nowrap);
@@ -138,7 +137,6 @@ public class BVX2DecompressionService {
 
             ByteArrayOutputStream outputStream = new ByteArrayOutputStream();
             byte[] buffer = new byte[4096];
-            int totalBytes = 0;
 
             while (!inflater.finished()) {
                 int count = inflater.inflate(buffer);
@@ -147,10 +145,6 @@ public class BVX2DecompressionService {
                         return null;
                     }
                     break;
-                }
-                totalBytes += count;
-                if (totalBytes > MAX_DECOMPRESSED_CAP) {
-                    throw new IllegalStateException("Decompressed output exceeds safety cap");
                 }
                 outputStream.write(buffer, 0, count);
             }
@@ -173,15 +167,10 @@ public class BVX2DecompressionService {
              GZIPInputStream gis = new GZIPInputStream(bis)) {
             ByteArrayOutputStream outputStream = new ByteArrayOutputStream();
             byte[] buffer = new byte[4096];
-            int totalBytes = 0;
             int len;
             while ((len = gis.read(buffer)) != -1) {
                 if (len == 0) {
                     continue;
-                }
-                totalBytes += len;
-                if (totalBytes > MAX_DECOMPRESSED_CAP) {
-                    throw new IllegalStateException("Decompressed output exceeds safety cap");
                 }
                 outputStream.write(buffer, 0, len);
             }

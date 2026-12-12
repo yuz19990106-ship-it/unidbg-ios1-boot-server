@@ -14,9 +14,9 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * BVX2DecompressionService 安全边界与完整性单元测试（纯 Java，无外部依赖）。
+ * BVX2DecompressionService 解压正确性与完整性单元测试（纯 Java，无外部依赖）。
  */
-class BVX2DecompressionServiceGuardTest {
+class BVX2DecompressionServiceTest {
 
     private final BVX2DecompressionService service = new BVX2DecompressionService();
 
@@ -76,33 +76,6 @@ class BVX2DecompressionServiceGuardTest {
 
         RuntimeException ex = assertThrows(RuntimeException.class, () -> service.decompress(truncated));
         assertTrue(!(ex instanceof IllegalStateException), "截断流应返回普通失败以便上层回退，而非误报超限");
-    }
-
-    @Test
-    void testOversizedRawDeflateThrowsIllegalStateException() {
-        byte[] oversized = new byte[BVX2DecompressionService.MAX_DECOMPRESSED_CAP + 65536];
-        byte[] zipBomb = deflate(oversized, true);
-
-        IllegalStateException ex = assertThrows(IllegalStateException.class, () -> service.decompress(zipBomb));
-        assertTrue(ex.getMessage().contains("safety cap"));
-    }
-
-    @Test
-    void testOversizedZlibThrowsIllegalStateException() {
-        byte[] oversized = new byte[BVX2DecompressionService.MAX_DECOMPRESSED_CAP + 65536];
-        byte[] zipBomb = deflate(oversized, false);
-
-        IllegalStateException ex = assertThrows(IllegalStateException.class, () -> service.decompress(zipBomb));
-        assertTrue(ex.getMessage().contains("safety cap"));
-    }
-
-    @Test
-    void testOversizedGzipThrowsIllegalStateException() throws IOException {
-        byte[] oversized = new byte[BVX2DecompressionService.MAX_DECOMPRESSED_CAP + 65536];
-        byte[] zipBomb = gzip(oversized);
-
-        IllegalStateException ex = assertThrows(IllegalStateException.class, () -> service.decompress(zipBomb));
-        assertTrue(ex.getMessage().contains("safety cap"));
     }
 
     private static byte[] repeatSample(String unit, int times) {

@@ -9,6 +9,7 @@ import com.anjia.unidbgserver.service.DoubaoV16RequestSupport;
 import com.anjia.unidbgserver.service.OutboundHttpClientService;
 import com.anjia.unidbgserver.service.TTEncryptServiceWorker;
 import com.anjia.unidbgserver.service.GorgonServiceWorker;
+import com.anjia.unidbgserver.service.GraceIpaEngine;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
@@ -45,46 +46,65 @@ public class EnhancedDeviceController {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private OutboundHttpClientService outboundHttpClientService;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private GraceIpaEngine graceIpaEngine;
+
     /**
-     * 生成新的设备指纹
+     * 获取当前匿名设备档案（默认固定 iPhone13,2 / iOS 16.1.1，调用 reset 后才会更换随机标识）
      * GET /api/enhanced/fingerprint
      */
     @GetMapping("fingerprint")
     public Map<String, Object> generateFingerprint() {
         DeviceFingerprint fingerprint = fingerprintService.generateFullFingerprint();
 
-        Map<String, Object> result = new HashMap<>();
+        Map<String, Object> result = new LinkedHashMap<>();
         result.put("idfv", fingerprint.getIdfv());
+        result.put("vendor_id", fingerprint.getIdfv());
         result.put("openudid", fingerprint.getOpenudid());
         result.put("clientudid", fingerprint.getClientudid());
+        result.put("cdid", fingerprint.getClientudid());
+        result.put("req_id", fingerprint.getReqId());
         result.put("device_model", fingerprint.getDeviceModel());
+        result.put("hardware_model", fingerprint.getHardwareModel());
         result.put("ios_version", fingerprint.getIosVersion());
+        result.put("resolution", fingerprint.getResolution());
+        result.put("mb_time", fingerprint.getMbTime());
         result.put("device_id", fingerprint.getDeviceId());
         result.put("install_id", fingerprint.getInstallId());
+        result.put("klink_egdi", fingerprint.getKlinkEgdi());
+        result.put("registered", fingerprint.isRegistered());
 
-        log.info("生成设备指纹: device_id={}", fingerprint.getDeviceId());
+        log.info("获取设备档案: model={} ios={} registered={} device_id={}",
+            fingerprint.getDeviceModel(), fingerprint.getIosVersion(), fingerprint.isRegistered(), fingerprint.getDeviceId());
         return result;
     }
 
     /**
-     * 测试设备注册（对齐 iOS 16.0.0 真机 device_register：新设备指纹 + GZIP + tcEncrypt）
+     * 测试设备注册（对齐 openhongguo 匿名设备档案模型 + 豆包 iOS 16.0.0 GZIP + tcEncrypt）
      * POST /api/enhanced/register
      *
-     * @param fresh 默认 true：每次重置生成全新 vendor_id/cdid，不携带旧 device_id/old_did/klink_egdi
+     * @param fresh       默认 true：每次重置生成全新软件标识（IDFV/CDID/OpenUDID/ReqID），固定真实机型画像
+     * @param deviceModel 可选机型覆盖（默认 iPhone13,2）
+     * @param iosVersion  可选系统版本覆盖（默认 16.1.1）
+     * @param proxy       可选代理地址（如 socks5://host:port 或 http://host:port；不传时按 UNIDBG_OUTBOUND_PROXY 或直连）
      */
     @PostMapping("register")
     public ResponseEntity<Map<String, Object>> testRegister(
-        @RequestParam(required = false, defaultValue = "true") boolean fresh
+        @RequestParam(required = false, defaultValue = "true") boolean fresh,
+        @RequestParam(required = false) String deviceModel,
+        @RequestParam(required = false) String iosVersion,
+        @RequestParam(required = false) String proxy
     ) {
         try {
             if (fresh) {
                 fingerprintService.resetFingerprint();
             }
-            // 生成设备指纹
-            DeviceFingerprint fingerprint = fingerprintService.generateFullFingerprint();
+            // 生成或复用匿名设备档案（固定机型画像，随机 5 个软件标识）
+            DeviceFingerprint fingerprint = fingerprintService.generateFullFingerprint(deviceModel, iosVersion);
             if (fresh) {
                 fingerprint.setDeviceId(0L);
                 fingerprint.setInstallId(0L);
+                fingerprint.setKlinkEgdi("");
             }
 
             // 构造 16.0.0 真机对齐的注册请求 body（新设备模式：不含旧 device_id / old_did / klink_egdi）
@@ -110,19 +130,34 @@ public class EnhancedDeviceController {
                 ? outboundHttpClientService
                 : new OutboundHttpClientService();
             OutboundHttpClientService.OutboundResponse upstream =
-                client.send("POST", url, reqHeaders, encryptedBody);
+                (proxy != null && !proxy.trim().isEmpty())
+                    ? client.send("POST", url, reqHeaders, encryptedBody, proxy)
+                    : client.send("POST", url, reqHeaders, encryptedBody);
+
+            // 解析服务端返回的 device_id / install_id / klink_egdi / Set-Cookie 并回填到当前设备档案
+            Map<String, Object> parsedReg = parseAndPersistRegistration(upstream);
 
             // 返回真实注册响应结果（兼容 Java 8，不使用 Map.of）
             Map<String, Object> fpSummary = new LinkedHashMap<>();
             fpSummary.put("vendor_id", fingerprint.getIdfv());
             fpSummary.put("cdid", fingerprint.getClientudid());
+            fpSummary.put("openudid", fingerprint.getOpenudid());
+            fpSummary.put("req_id", fingerprint.getReqId());
             fpSummary.put("device_model", fingerprint.getDeviceModel());
+            fpSummary.put("hardware_model", fingerprint.getHardwareModel());
             fpSummary.put("ios_version", fingerprint.getIosVersion());
+            fpSummary.put("resolution", fingerprint.getResolution());
+            fpSummary.put("device_id", fingerprint.getDeviceId());
+            fpSummary.put("install_id", fingerprint.getInstallId());
+            fpSummary.put("registered", fingerprint.isRegistered());
             fpSummary.put("fresh", fresh);
 
             Map<String, Object> result = new LinkedHashMap<>();
             result.put("status", "sent");
             result.put("fingerprint", fpSummary);
+            if (!parsedReg.isEmpty()) {
+                result.put("registered_identity", parsedReg);
+            }
             result.put("url", url);
             result.put("url_length", url.length());
             result.put("plain_body_length", bodyJson.getBytes(StandardCharsets.UTF_8).length);
@@ -130,11 +165,16 @@ public class EnhancedDeviceController {
             result.put("encrypted_body_length", encryptedBody.length);
             result.put("has_signs", !signs.isEmpty());
             result.put("signs", signs);
+            String maskedProxy = OutboundHttpClientService.maskProxySpec(proxy);
+            if (maskedProxy != null) {
+                result.put("proxy", maskedProxy);
+            }
             result.put("upstream", upstream.toMap());
             result.put("message", "已真实发送 16.0.0 tc 设备注册请求，上游状态码: " + upstream.getStatus());
 
-            log.info("真实设备注册完成: vendorId={} cdid={} upstreamStatus={} respBytes={}",
-                fingerprint.getIdfv(), fingerprint.getClientudid(), upstream.getStatus(), upstream.getBodyBytes().length);
+            log.info("真实设备注册完成: model={} vendorId={} cdid={} assignedDid={} upstreamStatus={} respBytes={}",
+                fingerprint.getDeviceModel(), fingerprint.getIdfv(), fingerprint.getClientudid(),
+                fingerprint.getDeviceId(), upstream.getStatus(), upstream.getBodyBytes().length);
             return ResponseEntity.ok(result);
 
         } catch (Exception e) {
@@ -158,6 +198,149 @@ public class EnhancedDeviceController {
         result.put("status", "success");
         result.put("message", "设备指纹已重置");
         return result;
+    }
+
+    /**
+     * 用 unidbg 直调原生 +[BDInstallDtraitBizUtil encryptDtraitWithType:timtout:path:outError:]
+     * 生成 BDInstallDtrait 绑定载荷（type=0/1，成功字段 bdinstall_payload_data）。
+     * 本接口不合成 Badger(scene=23) 信封，不得把返回值当 sinr badger_payload_data 发送。
+     * 前置：先 POST /api/enhanced/register 成功拿到 dtrait_pk1/pk2（会自动回填到当前设备档案）。
+     * POST /api/enhanced/dtrait/generate
+     *
+     * 拆链：BDInstallDtrait 链 type 仅 0/1（默认 0，bind-dtrait）；Badger 链 scene=23
+     * 须 BadgerHandler collect 回调产出 reportData，未就绪前返回 501 NOT_IMPLEMENTED，
+     * 不再用 encryptDtraitWithType(23) 撞 nil→500。调用方传 scene=23 同样走 501。
+     *
+     * @param deviceId   可选覆盖 did_dtrait，默认用当前档案 device_id
+     * @param timeoutMs  超时 ms，默认 15000
+     * @param bindDtrait config bind_dtrait 标志（客户端内部标志，非服务端下发），默认 true
+     * @param type       BDInstallDtrait type，仅 0/1，默认 0
+     * @param scene      Badger scene；传 23 表示请求 Badger 链，未就绪返回 501
+     */
+    @PostMapping("dtrait/generate")
+    public ResponseEntity<Map<String, Object>> generateDtraitPayload(
+        @RequestParam(required = false) String deviceId,
+        @RequestParam(required = false, defaultValue = "15000") long timeoutMs,
+        @RequestParam(required = false, defaultValue = "true") boolean bindDtrait,
+        @RequestParam(required = false) String pk1Override,
+        @RequestParam(required = false) String pk2Override,
+        @RequestParam(required = false, defaultValue = "0") long type,
+        @RequestParam(required = false) String scene
+    ) {
+        try {
+            if (graceIpaEngine == null || !graceIpaEngine.isReady()) {
+                Map<String, Object> err = new HashMap<>();
+                err.put("status", "error");
+                err.put("message", "unidbg 引擎未就绪（IPA 缺失或未加载完成），无法直调 dtrait");
+                return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(err);
+            }
+            // Badger 链(scene=23)与 BDInstallDtrait(type=0/1)拆开：23 不是 BDInstall type。
+            boolean wantsBadger = "23".equals(scene) || !GraceIpaEngine.isSupportedBdInstallDtraitType(type);
+            if (wantsBadger && !graceIpaEngine.isBadgerReportDataReady()) {
+                Map<String, Object> err = new LinkedHashMap<>();
+                err.put("status", "error");
+                err.put("code", "NOT_IMPLEMENTED");
+                err.put("badger_scene", "23");
+                err.put("bdinstall_type", type);
+                err.put("badger_report_ready", graceIpaEngine.isBadgerReportDataReady());
+                err.put("gf_config_present", graceIpaEngine.hasGfCollectConfig());
+                err.put("message", "Badger(scene=23) 链未产出有效 reportData（须 BadgerHandler collect 回调），"
+                    + "BDInstallDtrait 链仅支持 type=0/1；不再透传 encryptDtraitWithType(23)");
+                err.put("missing", Arrays.asList(
+                    "BadgerHandler collect:completion: reportData (scene=23 payload)",
+                    "BDInstallDtraitBizUtil.encryptDtraitWithType only accepts type=0/1"));
+                return ResponseEntity.status(HttpStatus.NOT_IMPLEMENTED).body(err);
+            }
+            DeviceFingerprint fp = fingerprintService.generateFullFingerprint();
+            if (deviceId == null || deviceId.trim().isEmpty()) {
+                deviceId = fp.getDeviceId() != null ? String.valueOf(fp.getDeviceId()) : null;
+            }
+            // 优先用调用方传入的 pk（容器重启后内存状态丢失时可直接传设备文件里的值）
+            String pk1 = (pk1Override != null && !pk1Override.trim().isEmpty()) ? pk1Override : fp.getDtraitPk1();
+            String pk2 = (pk2Override != null && !pk2Override.trim().isEmpty()) ? pk2Override : fp.getDtraitPk2();
+            // 如果调用方传了 pk，同步写回内存档案，让后续请求不用重复传
+            if (pk1Override != null && !pk1Override.trim().isEmpty()) {
+                fingerprintService.applyDtraitConfig(pk1Override, pk2Override, null, null, null, null, bindDtrait);
+            }
+            if (pk1 == null || pk1.isEmpty() || pk2 == null || pk2.isEmpty()) {
+                Map<String, Object> err = new HashMap<>();
+                err.put("status", "error");
+                err.put("message", "缺少 dtrait_pk1/pk2，请先 POST /api/enhanced/register?fresh=true 完成注册");
+                return ResponseEntity.status(HttpStatus.BAD_REQUEST).body(err);
+            }
+            int dtraitVersion = fp.getDtraitVersion() != null ? fp.getDtraitVersion() : 0;
+            byte[] payload = graceIpaEngine.generateBdInstallDtraitPayload(
+                deviceId, pk1, pk2,
+                fp.getDtraitPk1Version(), fp.getDtraitPk2Version(),
+                dtraitVersion, bindDtrait, timeoutMs, type);
+            if (payload == null || payload.length == 0) {
+                Map<String, Object> err = new HashMap<>();
+                err.put("status", "error");
+                err.put("message", "unidbg 直调 encryptDtraitWithType 失败（返回 nil，详见引擎日志）");
+                return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(err);
+            }
+            long signal = System.currentTimeMillis();
+            Map<String, Object> result = new LinkedHashMap<>();
+            result.put("status", "success");
+            result.put("bdinstall_payload_data", Base64.getEncoder().encodeToString(payload));
+            result.put("bdinstall_type", type);
+            result.put("chain", "bdinstall");
+            result.put("signal", String.valueOf(signal));
+            result.put("payload_length", payload.length);
+            result.put("did_dtrait", deviceId);
+            result.put("bind_dtrait", bindDtrait);
+            log.info("dtrait bdinstall_payload_data 生成成功 type={} did={} len={}", type, deviceId, payload.length);
+            return ResponseEntity.ok(result);
+        } catch (Exception e) {
+            log.error("dtrait 生成失败", e);
+            Map<String, Object> err = new HashMap<>();
+            err.put("status", "error");
+            err.put("message", e.getMessage());
+            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(err);
+        }
+    }
+
+    /**
+     * POST /api/enhanced/gf-config
+     * 将 stats_collect 响应的 {@code data} 字段（加密 GF 采集配置 base64 串）注入 GraceIpaEngine。
+     * 注入后 dtrait 生成时 {@code -[BDInstallGFManager dtraitCollectConfigEmpty]} 返回 0，
+     * encryptDtraitWithType 才能正常产出非空载荷。
+     *
+     * 请求参数：
+     *   config  stats_collect 响应体 {@code data} 字段原始 base64 串（URL 编码）
+     *
+     * 返回示例：
+     * {"status":"success","config_len":560,"engine_ready":true}
+     */
+    @PostMapping("gf-config")
+    public ResponseEntity<Map<String, Object>> setGfConfig(
+        @RequestParam String config
+    ) {
+        Map<String, Object> result = new LinkedHashMap<>();
+        try {
+            if (graceIpaEngine == null) {
+                result.put("status", "error");
+                result.put("message", "GraceIpaEngine 未就绪（IPA 缺失或未启用）");
+                return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(result);
+            }
+            String trimmed = config == null ? "" : config.trim();
+            if (trimmed.isEmpty()) {
+                result.put("status", "error");
+                result.put("message", "config 不能为空");
+                return ResponseEntity.status(HttpStatus.BAD_REQUEST).body(result);
+            }
+            graceIpaEngine.setGfCollectConfig(trimmed);
+            log.info("[GF-CONFIG] GF 采集配置已注入 engineId={} config_len={}", graceIpaEngine.getEngineId(), trimmed.length());
+            result.put("status", "success");
+            result.put("config_len", trimmed.length());
+            result.put("engine_ready", graceIpaEngine.isReady());
+            return ResponseEntity.ok(result);
+        } catch (Exception e) {
+            log.error("[GF-CONFIG] 注入失败", e);
+            result.put("status", "error");
+            result.put("message", e.getMessage());
+            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(result);
+        }
     }
 
     /**
@@ -186,7 +369,7 @@ public class EnhancedDeviceController {
         params.put("flow_git_commit_id", DoubaoV16RequestSupport.FLOW_GIT_COMMIT_ID);
         params.put("flow_build_job_id", DoubaoV16RequestSupport.FLOW_BUILD_JOB_ID);
         params.put("flow_build_branch", DoubaoV16RequestSupport.FLOW_BUILD_BRANCH);
-        params.put("flow_process_id", DoubaoV16RequestSupport.FLOW_PROCESS_ID);
+        params.put("flow_process_id", DoubaoV16RequestSupport.newProcessId());
         params.put("flow_process_name", DoubaoV16RequestSupport.FLOW_PROCESS_NAME);
         params.put("flow_app_variant", DoubaoV16RequestSupport.FLOW_APP_VARIANT);
         // 设备硬件 / 系统 / 网络
@@ -198,8 +381,12 @@ public class EnhancedDeviceController {
         params.put("doubao_device_platform", "iphone");
         params.put("os_version", fingerprint.getIosVersion());
         params.put("doubao_os_version", fingerprint.getIosVersion());
-        params.put("screen_width", DoubaoV16RequestSupport.SCREEN_WIDTH);
-        params.put("screen_height", DoubaoV16RequestSupport.SCREEN_HEIGHT);
+        params.put("screen_width", fingerprint.getScreenWidth() != null
+            ? fingerprint.getScreenWidth()
+            : EnhancedDeviceFingerprintService.resolveScreenWidth(fingerprint.getDeviceModel()));
+        params.put("screen_height", fingerprint.getScreenHeight() != null
+            ? fingerprint.getScreenHeight()
+            : EnhancedDeviceFingerprintService.resolveScreenHeight(fingerprint.getDeviceModel()));
         params.put("ac", "WIFI");
         params.put("cellularProvider", DoubaoV16RequestSupport.CHANNEL);
         params.put("carrier", "");
@@ -299,14 +486,19 @@ public class EnhancedDeviceController {
         header.put("device_token", "");
         header.put("channel", DoubaoV16RequestSupport.CHANNEL);
         header.put("app_region", "CNY");
-        header.put("hardware_model", resolveHardwareModel(deviceModel));
+        header.put("hardware_model", fingerprint.getHardwareModel() != null
+            ? fingerprint.getHardwareModel()
+            : EnhancedDeviceFingerprintService.resolveHardwareModel(deviceModel));
         header.put("user_agent", DoubaoV16RequestSupport.buildUserAgent(iosVersion));
         header.put("idfa", "00000000-0000-0000-0000-000000000000");
         header.put("device_platform", "iphone");
         header.put("os", "iOS");
-        // 模拟近期系统启动时间（秒.微秒）
-        long bootSec = (System.currentTimeMillis() / 1000L) - 86400L * 3 - (new Random().nextInt(86400));
-        header.put("mb_time", String.format(Locale.US, "%d.%06d", bootSec, new Random().nextInt(1_000_000)));
+        String mbTime = fingerprint.getMbTime();
+        if (mbTime == null || mbTime.isEmpty()) {
+            long bootSec = (System.currentTimeMillis() / 1000L) - 86400L * 3;
+            mbTime = String.format(Locale.US, "%d.000000", bootSec);
+        }
+        header.put("mb_time", mbTime);
         header.put("tz_name", "Asia/Shanghai");
         header.put("tz_offset", 28800);
         header.put("app_language", "zh");
@@ -316,7 +508,9 @@ public class EnhancedDeviceController {
         header.put("package", "com.bot.doubao");
         header.put("cdid", fingerprint.getClientudid());
         header.put("app_version", "16.0.0.47");
-        header.put("resolution", resolveResolution(deviceModel));
+        header.put("resolution", fingerprint.getResolution() != null
+            ? fingerprint.getResolution()
+            : EnhancedDeviceFingerprintService.resolveResolution(deviceModel));
         header.put("timezone", 8);
 
         Map<String, Object> body = new LinkedHashMap<>();
@@ -325,18 +519,95 @@ public class EnhancedDeviceController {
         return body;
     }
 
-    private static String resolveHardwareModel(String deviceModel) {
-        if ("iPhone12,1".equals(deviceModel)) return "N104AP";
-        if ("iPhone13,2".equals(deviceModel)) return "D53gAP";
-        if ("iPhone14,5".equals(deviceModel)) return "D17AP";
-        if ("iPhone15,2".equals(deviceModel)) return "D73AP";
-        return "D53gAP";
+    private Map<String, Object> parseAndPersistRegistration(OutboundHttpClientService.OutboundResponse upstream) {
+        Map<String, Object> parsed = new LinkedHashMap<>();
+        if (upstream == null || upstream.getStatus() < 200 || upstream.getStatus() >= 300) {
+            return parsed;
+        }
+        byte[] bodyBytes = upstream.getBodyBytes();
+        if (bodyBytes == null || bodyBytes.length == 0) {
+            return parsed;
+        }
+        try {
+            com.alibaba.fastjson.JSONObject json = com.alibaba.fastjson.JSON.parseObject(new String(bodyBytes, StandardCharsets.UTF_8));
+            if (json == null) {
+                return parsed;
+            }
+            long did = parsePositiveLong(json.getString("device_id_str"), json.getLongValue("device_id"));
+            long iid = parsePositiveLong(json.getString("install_id_str"), json.getLongValue("install_id"));
+            String egdi = json.getString("klink_egdi");
+            Integer newUser = json.getInteger("new_user");
+            // dtrait 绑定材料（16.0.0 device_register 下发，供 unidbg 直调 BDInstallDtraitBizUtil 生成 badger_payload_data）
+            String dtraitPk1 = json.getString("dtrait_pk1");
+            String dtraitPk2 = json.getString("dtrait_pk2");
+            String dtraitPk1Version = json.getString("dtrait_pk1_version");
+            String dtraitPk2Version = json.getString("dtrait_pk2_version");
+            Integer dtraitVersion = json.getInteger("dtrait_version");
+            String deviceToken = json.getString("device_token");
+
+            String setCookie = findHeaderIgnoreCase(upstream.getHeaders(), "set-cookie");
+            String ttreq = extractCookieValue(setCookie, "ttreq");
+            String odinTt = extractCookieValue(setCookie, "odin_tt");
+            String odinTtV2 = extractCookieValue(setCookie, "odin_tt_v2");
+
+            if (did > 0L && iid > 0L) {
+                fingerprintService.applyRegistrationResult(did, iid, egdi, ttreq, odinTt, odinTtV2);
+                // 新注册设备默认需要绑定 dtrait（bind_dtrait 为客户端内部标志，非服务端下发字段）
+                fingerprintService.applyDtraitConfig(dtraitPk1, dtraitPk2, dtraitPk1Version, dtraitPk2Version,
+                    dtraitVersion, deviceToken, true);
+                parsed.put("device_id", did);
+                parsed.put("install_id", iid);
+                if (newUser != null) parsed.put("new_user", newUser);
+                if (egdi != null && !egdi.isEmpty()) parsed.put("klink_egdi", egdi);
+                if (ttreq != null) parsed.put("has_ttreq", true);
+                if (odinTt != null) parsed.put("has_odin_tt", true);
+                parsed.put("has_dtrait_pk1", dtraitPk1 != null && !dtraitPk1.isEmpty());
+                parsed.put("has_dtrait_pk2", dtraitPk2 != null && !dtraitPk2.isEmpty());
+            }
+        } catch (Exception e) {
+            log.debug("解析 device_register 响应失败: {}", e.getMessage());
+        }
+        return parsed;
     }
 
-    private static String resolveResolution(String deviceModel) {
-        if ("iPhone12,1".equals(deviceModel)) return "828*1792";
-        if ("iPhone15,2".equals(deviceModel)) return "1179*2556";
-        return "1170*2532";
+    private static long parsePositiveLong(String strVal, long fallback) {
+        if (strVal != null && !strVal.trim().isEmpty()) {
+            try {
+                long v = Long.parseLong(strVal.trim());
+                if (v > 0L) return v;
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        return fallback > 0L ? fallback : 0L;
+    }
+
+    private static String findHeaderIgnoreCase(Map<String, String> headers, String name) {
+        if (headers == null) return null;
+        for (Map.Entry<String, String> e : headers.entrySet()) {
+            if (e.getKey() != null && e.getKey().equalsIgnoreCase(name)) {
+                return e.getValue();
+            }
+        }
+        return null;
+    }
+
+    private static String extractCookieValue(String setCookieHeader, String cookieName) {
+        if (setCookieHeader == null || setCookieHeader.isEmpty()) return null;
+        String prefix = cookieName + "=";
+        int idx = setCookieHeader.indexOf(prefix);
+        while (idx >= 0) {
+            boolean boundary = (idx == 0) || !Character.isLetterOrDigit(setCookieHeader.charAt(idx - 1)) && setCookieHeader.charAt(idx - 1) != '_';
+            if (boundary) {
+                int start = idx + prefix.length();
+                int end = setCookieHeader.indexOf(';', start);
+                int comma = setCookieHeader.indexOf(',', start);
+                if (comma >= 0 && (end < 0 || comma < end)) end = comma;
+                String val = (end >= 0 ? setCookieHeader.substring(start, end) : setCookieHeader.substring(start)).trim();
+                return val.isEmpty() ? null : val;
+            }
+            idx = setCookieHeader.indexOf(prefix, idx + 1);
+        }
+        return null;
     }
 
     private static byte[] gzipCompress(byte[] input) throws IOException {

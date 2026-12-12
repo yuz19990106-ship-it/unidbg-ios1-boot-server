@@ -11,16 +11,6 @@
       "description": "本地默认服务"
     }
   ],
-  "components": {
-    "securitySchemes": {
-      "ApiKeyAuth": {
-        "type": "apiKey",
-        "in": "header",
-        "name": "X-API-Key",
-        "description": "配置环境变量 UNIDBG_API_KEY 后生效；*/health 与 */ready 自动放行。"
-      }
-    }
-  },
   "tags": [
     { "name": "Unified", "description": "统一门面：一站式请求构造、健康探活与引擎诊断" },
     { "name": "Gorgon", "description": "MetaSec 原生六元组签名（x-gorgon / x-argus / x-ladon / x-medusa / x-helios / x-khronos）" },
@@ -29,21 +19,22 @@
     { "name": "Location", "description": "定位字典加密（原生 BDLEncryptUtil / XOR 0x9d）" },
     { "name": "Signature", "description": "纯 Java AWS Signature V4（TTTopSignature）" },
     { "name": "BVX2", "description": "BVX2 / GZIP / ZLIB / TLV 数据解压" },
-    { "name": "EnhancedDevice", "description": "iOS 仿真设备指纹与设备注册测试" }
+    { "name": "EnhancedDevice", "description": "iOS 仿真设备指纹、设备注册与 dtrait 生成" },
+    { "name": "Mssdk", "description": "mssdk 安全通道（MSManagerML getReportRaw:customInfo:mode:）" }
   ],
   "paths": {
     "/api/unified/request": {
       "post": {
         "tags": ["Unified"],
         "summary": "一站式签名并真实发送请求",
-        "description": "串行编排定位加密（BDLEncryptUtil）+ MetaSec 签名族（MSManagerML）+ AWS V4 签名，默认直接向目标 url 发送真实 HTTP 请求并返回 upstream 响应（传 send: false 可仅生成不发送）。",
+        "description": "串行编排定位加密（BDLEncryptUtil）+ MetaSec 签名族（MSManagerML）+ AWS V4 签名，默认直接向目标 url 发送真实 HTTP 请求并返回 upstream 响应（传 send: false 可仅生成不发送）。豆包 v16 对话链路：先 POST https://api-normal.doubao.com/im/conversation/main 建会话取得 conversation_id（cmd=1118 get_conv_main_uplink_body），再 POST https://api-normal.doubao.com/chat/completion 发起流式对话，响应为 SSE text/event-stream，逐事件返回 SSE_HEARTBEAT / SSE_ACK / FULL_MSG_NOTIFY。",
         "requestBody": {
           "required": true,
           "content": {
             "application/json": {
               "example": {
                 "method": "POST",
-                "url": "https://api.doubao.com/v1/chat/send?aid=482431&conversation_id=123",
+                "url": "https://api-normal.doubao.com/chat/completion?aid=482431&device_platform=iphone&version_name=16.0.0",
                 "body": "{\"message\":\"你好，豆包！\"}",
                 "headers": {},
                 "send": true,
@@ -109,7 +100,7 @@
           "content": {
             "application/json": {
               "example": {
-                "url": "https://api.doubao.com/v1/test?aid=482431",
+                "url": "https://api-normal.doubao.com/v1/test?aid=482431&version_name=16.0.0",
                 "body": "{\"test\":\"data\"}"
               }
             }
@@ -144,7 +135,7 @@
       "get": {
         "tags": ["Unified"],
         "summary": "服务健康检查与引擎诊断",
-        "description": "始终放行（免 API Key），返回功能清单与 GraceIpaEngine 诊断信息。",
+        "description": "返回功能清单与 GraceIpaEngine 诊断信息。",
         "responses": { "200": { "description": "服务运行中" } }
       }
     },
@@ -179,8 +170,8 @@
         "summary": "生成签名头（支持原始二进制请求体）",
         "description": "直接按原始字节签名，避免二进制请求体（tc / ttEncrypt）被 UTF-8 破坏。响应头 X-Sign-Mode 标识 NATIVE / NATIVE_DEGRADED / JAVA_FALLBACK。",
         "parameters": [
-          { "name": "url", "in": "query", "required": true, "schema": { "type": "string" }, "example": "https://api.doubao.com/v1/test?aid=482431", "description": "完整目标 URL（建议携带 aid=482431）" },
-          { "name": "cookie", "in": "query", "required": false, "schema": { "type": "string" }, "description": "可选 Cookie（仅 Java 降级路径使用；日志中会自动脱敏）" }
+          { "name": "url", "in": "query", "required": true, "schema": { "type": "string" }, "example": "https://api-normal.doubao.com/v1/test?aid=482431&version_name=16.0.0", "description": "完整目标 URL（建议携带 aid=482431）" },
+          { "name": "cookie", "in": "query", "required": false, "schema": { "type": "string" }, "description": "可选 Cookie（仅 Java 降级路径使用）" }
         ],
         "requestBody": {
           "required": false,
@@ -195,7 +186,7 @@
         "tags": ["Gorgon"],
         "summary": "快速生成签名头（GET 调试）",
         "parameters": [
-          { "name": "url", "in": "query", "required": true, "schema": { "type": "string" }, "example": "https://api.doubao.com/v1/test?aid=482431" },
+          { "name": "url", "in": "query", "required": true, "schema": { "type": "string" }, "example": "https://api-normal.doubao.com/v1/test?aid=482431&version_name=16.0.0" },
           { "name": "body", "in": "query", "required": false, "schema": { "type": "string" }, "example": "{\"test\":1}" },
           { "name": "cookie", "in": "query", "required": false, "schema": { "type": "string" } }
         ],
@@ -208,7 +199,7 @@
         "summary": "生成新鲜 x-argus 令牌（POST）",
         "description": "支持 application/json、text/plain 与 application/octet-stream（原始字节）请求体，按原始字节参与签名。",
         "parameters": [
-          { "name": "url", "in": "query", "required": true, "schema": { "type": "string" }, "example": "https://api.doubao.com/v1/test?aid=482431" }
+          { "name": "url", "in": "query", "required": true, "schema": { "type": "string" }, "example": "https://api-normal.doubao.com/v1/test?aid=482431&version_name=16.0.0" }
         ],
         "requestBody": {
           "required": false,
@@ -224,7 +215,7 @@
         "tags": ["Turing"],
         "summary": "生成新鲜 x-argus 令牌（GET 调试）",
         "parameters": [
-          { "name": "url", "in": "query", "required": true, "schema": { "type": "string" }, "example": "https://api.doubao.com/v1/test?aid=482431" },
+          { "name": "url", "in": "query", "required": true, "schema": { "type": "string" }, "example": "https://api-normal.doubao.com/v1/test?aid=482431&version_name=16.0.0" },
           { "name": "body", "in": "query", "required": false, "schema": { "type": "string" }, "example": "hello" }
         ],
         "responses": { "200": { "description": "纯文本 x-argus 值" } }
@@ -439,7 +430,7 @@
                 "method": "POST",
                 "uri": "/api/endpoint",
                 "queryParams": { "a": "1" },
-                "headers": { "host": "api.doubao.com", "content-type": "application/json" },
+                "headers": { "host": "api-normal.doubao.com", "content-type": "application/json" },
                 "payload": "{\"key\":\"value\"}"
               }
             }
@@ -459,7 +450,7 @@
               "example": {
                 "method": "POST",
                 "uri": "/api/endpoint",
-                "headers": { "host": "api.doubao.com" },
+                "headers": { "host": "api-normal.doubao.com" },
                 "payload": "{}"
               }
             }
@@ -471,8 +462,8 @@
     "/api/signature/config": {
       "post": {
         "tags": ["Signature"],
-        "summary": "动态更新全局 AWS V4 密钥与区域（需开启 API Key）",
-        "description": "原子更新 accessKey / secretKey / regionName / serviceName；未配置 UNIDBG_API_KEY 时返回 403。",
+        "summary": "动态更新全局 AWS V4 密钥与区域",
+        "description": "原子更新 accessKey / secretKey / regionName / serviceName。",
         "requestBody": {
           "required": true,
           "content": {
@@ -487,8 +478,7 @@
           }
         },
         "responses": {
-          "200": { "description": "更新成功" },
-          "403": { "description": "未启用 UNIDBG_API_KEY 鉴权" }
+          "200": { "description": "更新成功" }
         }
       }
     },
@@ -560,7 +550,12 @@
       "post": {
         "tags": ["EnhancedDevice"],
         "summary": "生成指纹、加密签名并真实发送设备注册请求",
-        "description": "真实 POST 到 https://api5-normal-gl.doubao.com/service/2/device_register/ 并返回 upstream 响应状态码、响应头与响应体。",
+        "description": "真实 POST 到 https://api-normal.doubao.com/service/2/device_register/（16.0.0 对齐 HAR #146）并返回 upstream 响应状态码、响应头与响应体。查询参数 fresh 默认 true：每次重置生成全新软件标识（IDFV/CDID/OpenUDID/ReqID），固定真实机型画像。",
+        "parameters": [
+          { "name": "fresh", "in": "query", "required": false, "schema": { "type": "boolean", "default": true }, "description": "默认 true：每次重置生成全新软件标识（IDFV/CDID/OpenUDID/ReqID），固定真实机型画像；传 false 则复用当前缓存指纹" },
+          { "name": "deviceModel", "in": "query", "required": false, "schema": { "type": "string" }, "description": "可选机型覆盖（默认 iPhone13,2）" },
+          { "name": "iosVersion", "in": "query", "required": false, "schema": { "type": "string" }, "description": "可选系统版本覆盖（默认 16.1.1）" }
+        ],
         "responses": {
           "200": { "description": "已发送，返回 upstream 真实响应与指纹摘要" },
           "500": { "description": "构造或发送失败" }
@@ -572,6 +567,63 @@
         "tags": ["EnhancedDevice"],
         "summary": "重置当前缓存的 IDFV / OpenUDID",
         "responses": { "200": { "description": "重置成功" } }
+      }
+    },
+    "/api/enhanced/dtrait/generate": {
+      "post": {
+        "tags": ["EnhancedDevice"],
+        "summary": "使用 16.0.0 IPA 原生生成 BDInstallDtrait 绑定载荷（type=0/1）",
+        "description": "直调 16.0.0 IPA 原生 +[BDInstallDtraitBizUtil encryptDtraitWithType:timtout:path:outError:] 生成 BDInstallDtrait 绑定载荷（type=0/1，字段 bdinstall_payload_data）。scene=23(Badger) 未就绪返回 501，不合成 sinr 信封。需先调用 POST /api/enhanced/register?fresh=true 缓存 dtrait_pk1/pk2。",
+        "parameters": [
+          { "name": "deviceId", "in": "query", "required": false, "schema": { "type": "string" }, "description": "可选覆盖 did_dtrait，默认取当前设备档案 device_id" },
+          { "name": "timeoutMs", "in": "query", "required": false, "schema": { "type": "integer", "default": 15000 }, "description": "采集与加密超时（毫秒）" },
+          { "name": "bindDtrait", "in": "query", "required": false, "schema": { "type": "boolean", "default": true }, "description": "客户端配置 bind_dtrait 标志，默认 true" }
+        ],
+        "responses": {
+          "200": { "description": "生成成功，返回 bdinstall_payload_data / bdinstall_type / chain=bdinstall / signal" },
+          "501": { "description": "Badger(scene=23) 链未产出 reportData（NOT_IMPLEMENTED）" },
+          "400": { "description": "缺少 dtrait_pk1/pk2（未先注册）" },
+          "503": { "description": "unidbg 引擎未就绪" }
+        }
+      }
+    },
+    "/api/enhanced/gf-config": {
+      "post": {
+        "tags": ["EnhancedDevice"],
+        "summary": "注入 stats_collect 下发的 GF 采集配置",
+        "description": "把 POST https://log.snssdk.com/service/3/device_sdk/stats_collect/ 响应体的 data 字段（加密 GF 配置 base64 串）注入 GraceIpaEngine。注入后 -[BDInstallGFManager dtraitCollectConfigEmpty] 返回 0，encryptDtraitWithType 才能产出非空载荷。",
+        "parameters": [
+          { "name": "config", "in": "query", "required": true, "schema": { "type": "string" }, "description": "stats_collect 响应 data 字段原始 base64 串" }
+        ],
+        "responses": {
+          "200": { "description": "注入成功，返回 config_len / engine_ready" },
+          "400": { "description": "config 为空" },
+          "503": { "description": "GraceIpaEngine 未就绪" }
+        }
+      }
+    },
+    "/api/mssdk/report": {
+      "post": {
+        "tags": ["Mssdk"],
+        "summary": "mssdk 设备风险上报（mode=3 /ri/report）",
+        "description": "直调 16.0.0 IPA 原生 -[MSManagerML getReportRaw:customInfo:mode:]（mode=3），返回原生字典及 X-Khan 请求头。",
+        "parameters": [
+          { "name": "reportRaw", "in": "query", "required": false, "schema": { "type": "string" }, "description": "原生方法第 1 参数 reportRaw" },
+          { "name": "customInfo", "in": "query", "required": false, "schema": { "type": "string" }, "description": "原生方法第 2 参数 customInfo" }
+        ],
+        "responses": { "200": { "description": "返回 status、x-khan 与原生 headers 字典" } }
+      }
+    },
+    "/api/mssdk/get-token": {
+      "post": {
+        "tags": ["Mssdk"],
+        "summary": "mssdk 获取安全令牌（mode=2 /sdi/get_token）",
+        "description": "直调 16.0.0 IPA 原生 -[MSManagerML getReportRaw:customInfo:mode:]（mode=2），返回原生字典及 X-Khan 请求头。",
+        "parameters": [
+          { "name": "reportRaw", "in": "query", "required": false, "schema": { "type": "string" }, "description": "原生方法第 1 参数 reportRaw" },
+          { "name": "customInfo", "in": "query", "required": false, "schema": { "type": "string" }, "description": "原生方法第 2 参数 customInfo" }
+        ],
+        "responses": { "200": { "description": "返回 status、x-khan 与原生 headers 字典" } }
       }
     }
   }

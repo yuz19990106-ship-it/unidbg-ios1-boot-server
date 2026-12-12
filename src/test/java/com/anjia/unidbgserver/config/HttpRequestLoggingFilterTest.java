@@ -75,17 +75,14 @@ class HttpRequestLoggingFilterTest {
     }
 
     @Test
-    void maskQueryStringRedactsSensitiveParamsAndTruncates() {
-        String masked = HttpRequestLoggingFilter.maskQueryString(
-            "aid=482431&cookie=sid_12345&token=abc&api_key=xyz&url=https://a.b", 256);
-        assertTrue(masked.contains("aid=482431"));
-        assertTrue(masked.contains("cookie=***"));
-        assertTrue(masked.contains("token=***"));
-        assertTrue(masked.contains("api_key=***"));
-        assertFalse(masked.contains("sid_12345"));
-        assertFalse(masked.contains("xyz"));
+    void formatQueryStringKeepsRawParamsAndTruncates() {
+        String raw = HttpRequestLoggingFilter.formatQueryString(
+            "aid=482431&cookie=secret_cookie_val&token=abc&api_key=xyz&url=https://a.b", 256);
+        assertTrue(raw.contains("aid=482431"));
+        assertTrue(raw.contains("cookie=secret_cookie_val"));
+        assertTrue(raw.contains("token=abc"));
 
-        String truncated = HttpRequestLoggingFilter.maskQueryString("a=12345678901234567890", 10);
+        String truncated = HttpRequestLoggingFilter.formatQueryString("a=12345678901234567890", 10);
         assertTrue(truncated.endsWith("...(truncated)"));
     }
 }

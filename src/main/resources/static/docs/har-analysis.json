@@ -1,5 +1,5 @@
 {
-  "updatedAt": "2026-12-09",
+  "updatedAt": "2026-12-10",
   "appVersion": "16.0.0 (build 16000047)",
   "summary": {
     "captures": [
@@ -21,6 +21,61 @@
       "除 CDN 与 WebSocket 外，几乎所有 POST 均带完整 6/6 MetaSec 头（x-gorgon/x-argus/x-ladon/x-medusa/x-helios/x-ss-stub），GET 带 5/6",
       "device_register Query 参数由旧版 40 项扩展至 50 项，新增 bd-ticket-guard-* (4 项) 与 x-neptune 头",
       "chat/completion 新增 doubao_device_* (5 项) 与 x-omni-request 头，Body 顶层新增 user_context"
+    ]
+  },
+  "conclusions20261210": {
+    "updatedAt": "2026-12-10",
+    "items": [
+      {
+        "topic": "dtrait/sinr 是 chat/completion 前的必备前置",
+        "detail": "device_register 返回 bind_dtrait=true 与 dtrait_pk1/dtrait_pk2，要求绑定设备 trait。新注册游客设备跳过 /passport/dtrait/sinr/ 直接打 /chat/completion 会恒返 710022002「当前服务访问频繁」；/im/conversation/main 不受影响（可正常建会话）。空 payload 返回 error_code:-2 decode_fail，旧设备 payload 配新身份同样 decode_fail（payload 设备绑定，不可复用）。"
+      },
+      {
+        "topic": "Enigma 信封（badger_payload_data）",
+        "detail": "dtrait/sinr 表单 3 字段：badger_payload_data（标准 base64，解码 1205 字节高熵）、badger_scene=\"23\"、badger_signal=<毫秒时间戳>。信封由 CJPayISec EngimaImpl 生成（全局 16 字节 SM4 密钥 + 顺序 TLV：u32 BE 总长 + 每段 u32 BE 长度 + payload），field0 会话级密钥材料、field1 每次随机临时 ECC 公钥、field2 确定性 SM4 分块密文（PKCS#7 填充）。真实密钥经 KDF 派生，nil-cert 回退路径尚未完全还原。"
+      },
+      {
+        "topic": "x-medusa / x-helios 已通过线上密码学验证",
+        "detail": "用 unidbg 签名的 /api/enhanced/register?fresh=true 注册新游客设备后做隔离矩阵与单比特翻转实验：服务端对 x-medusa 与 x-helios 做密码学校验（单比特可检出），并接受了 unidbg 引擎的输出；其余 5 头在该端点不被强制校验（缺失放行、乱填拒绝）。"
+      }
+    ]
+  },
+  "newDeviceCallChain": {
+    "title": "新设备注册 → 对话完整调用链路",
+    "source": "HAR api-normal.doubao.com（冷启动 147 条）+ 2026-12-10 线上实测",
+    "steps": [
+      {
+        "seq": 1,
+        "step": "device_register",
+        "endpoint": "POST https://api-normal.doubao.com/service/2/device_register/",
+        "parseStatus": "已解析",
+        "localService": "POST /api/enhanced/register?fresh=true（JSON → GZIP → tcEncrypt + 7 签名头，真实发送）",
+        "note": "签发 device_id / install_id / klink_egdi / device_token，返回 new_user=1、bind_dtrait=true、dtrait_pk1/dtrait_pk2。HAR #146（冷启动 seq 1）。"
+      },
+      {
+        "seq": 2,
+        "step": "im/conversation/main",
+        "endpoint": "POST https://api-normal.doubao.com/im/conversation/main",
+        "parseStatus": "已解析",
+        "localService": "POST /api/unified/request（url 指向该端点，MetaSec + AWS V4 签名转发）",
+        "note": "cmd=1118 get_conv_main_uplink_body 建会话，返回 conversation_id。HAR 冷启动 seq 46；新游客设备未绑 dtrait 时也可成功。"
+      },
+      {
+        "seq": 3,
+        "step": "dtrait/sinr",
+        "endpoint": "POST https://api-normal.doubao.com/passport/dtrait/sinr/",
+        "parseStatus": "联调中（16.0.0 unidbg 直调）",
+        "localService": "POST /api/enhanced/dtrait/generate（直调 BDInstallDtraitBizUtil，当前联调中，见 docs/DTRAIT_SINR_ANALYSIS.md）",
+        "note": "chat/completion 前必备前置。form-urlencoded 3 字段（badger_payload_data / badger_scene=23 / badger_signal）。已厘清 16.0.0 原生类链并接入 unidbg 直调接口，当前排查 saveDtraitConfig: libdispatch 阻塞。HAR 冷启动 seq 97。"
+      },
+      {
+        "seq": 4,
+        "step": "chat/completion",
+        "endpoint": "POST https://api-normal.doubao.com/chat/completion",
+        "parseStatus": "已解析",
+        "localService": "POST /api/unified/request（url=https://api-normal.doubao.com/chat/completion）",
+        "note": "核心流式对话，响应 SSE text/event-stream（SSE_HEARTBEAT / SSE_ACK / FULL_MSG_NOTIFY）。HAR 冷启动 seq 98（dtrait/sinr 后 1 秒）。"
+      }
     ]
   },
   "encryptedChannels": [
@@ -80,10 +135,12 @@
       "entropy": "高熵密文",
       "size": "表单 1772 字符（约 1.2KB 密文）",
       "fields": [
-        "请求表单: badger_payload_data=<URL-encoded Base64>",
+        "请求表单: badger_payload_data=<URL-encoded Base64，解码 1205 字节高熵>",
+        "badger_scene: \"23\"",
+        "badger_signal: <毫秒时间戳>",
         "响应 JSON: {\"data\":{\"error_code\":0,\"description\":\"success\"},\"message\":\"success\"}"
       ],
-      "note": "Passport 侧 Badger / dtrait 设备特征上报通道。"
+      "note": "chat/completion 前的必备前置（2026-12-10 实测）：device_register 返回 bind_dtrait=true，跳过该端点直接打 /chat/completion 会报 710022002 当前服务访问频繁。badger_payload_data 为 Enigma 信封（CJPayISec EngimaImpl：全局 16B SM4 密钥 + 顺序 TLV），未逆向完成（TODO）。"
     },
     {
       "name": "api-normal.doubao.com/location/info/",
@@ -164,6 +221,19 @@
       "summary": "生成会话/消息分享链接与二维码短链（已接入本地 POST /api/unified/share）",
       "reqSample": "{\n  \"message_id_list\": [\"<msg_id_1>\", \"<msg_id_2>\"],\n  \"enable_generate_title\": true,\n  \"is_allow_seo\": false,\n  \"share_total_conversation\": false,\n  \"conv_id\": \"<conv_id>\"\n}",
       "respSample": "{\n  \"code\": 0,\n  \"data\": {\n    \"share_id\": \"<share_id>\",\n    \"share_url\": \"https://www.doubao.com/thread/<share_id>\",\n    \"qr_code_url\": \"https://s.doubao.com/<short>/\",\n    \"share_permission_type\": 1\n  }\n}"
+    },
+    {
+      "group": "对话与 IM",
+      "method": "POST",
+      "host": "api-normal.doubao.com",
+      "path": "/im/conversation/main",
+      "status": "200",
+      "sigs": "6/6",
+      "reqFormat": "JSON",
+      "respFormat": "JSON",
+      "summary": "创建/进入会话主链（cmd=1118，返回 conversation_id，新设备注册后对话链路第 2 步）",
+      "reqSample": "{\n  \"cmd\": 1118,\n  \"version\": \"1\",\n  \"sequence_id\": \"<uuid>\",\n  \"uplink_body\": {\n    \"get_conv_main_uplink_body\": {\n      \"ext\": {}\n    }\n  }\n}",
+      "respSample": "{\"cmd\":1118,\"sequence_id\":\"<uuid>\",\"downlink_body\":{\"get_conv_main_downlink_body\":{\"conversation_info\":{\"conversation_id\":\"<conv_id>\",\"conversation_type\":3}}}}"
     },
     {
       "group": "对话与 IM",

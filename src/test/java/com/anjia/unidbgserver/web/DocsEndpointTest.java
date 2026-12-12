@@ -40,7 +40,7 @@ class DocsEndpointTest {
         try (InputStream is = specRes.getInputStream()) {
             JsonNode root = mapper.readTree(is);
             assertEquals("3.0.3", root.path("openapi").asText());
-            assertEquals(8, root.path("tags").size());
+            assertEquals(9, root.path("tags").size());
 
             JsonNode paths = root.path("paths");
             String[] requiredPaths = {
@@ -53,7 +53,10 @@ class DocsEndpointTest {
                 "/api/location/base64",
                 "/api/signature/generate",
                 "/api/bvx2/decompress",
-                "/api/enhanced/fingerprint"
+                "/api/enhanced/fingerprint",
+                "/api/enhanced/dtrait/generate",
+                "/api/mssdk/report",
+                "/api/mssdk/get-token"
             };
             for (String p : requiredPaths) {
                 assertTrue(paths.has(p), "Missing OpenAPI path: " + p);
@@ -68,7 +71,6 @@ class DocsEndpointTest {
         try (InputStream is = htmlRes.getInputStream()) {
             String html = IOUtils.toString(is, StandardCharsets.UTF_8);
             assertTrue(html.contains("/openapi.json"));
-            assertTrue(html.contains("X-API-Key"));
         }
     }
 }

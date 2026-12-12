@@ -25,7 +25,7 @@ public class DebugLoggingProperties {
     private volatile boolean http = true;
 
     /**
-     * HTTP 日志中是否打印脱敏后的 Query 参数
+     * HTTP 日志中是否打印原始 Query 参数
      */
     private volatile boolean includeQuery = true;
 

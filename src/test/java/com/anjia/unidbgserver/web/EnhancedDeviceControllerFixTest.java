@@ -80,10 +80,16 @@ class EnhancedDeviceControllerFixTest {
         when(gorgonWorker.getGorgon(anyString(), any(byte[].class)))
                 .thenReturn(CompletableFuture.completedFuture(Collections.singletonMap("X-Gorgon", "0404")));
 
+        String mockUpstreamJson = "{\"device_id\":4412759206276216,\"device_id_str\":\"4412759206276216\","
+                + "\"install_id\":4412759206280312,\"install_id_str\":\"4412759206280312\","
+                + "\"klink_egdi\":\"EGDI_TEST_VALUE\",\"new_user\":1}";
         OutboundHttpClientService outboundClient = mock(OutboundHttpClientService.class);
         when(outboundClient.send(anyString(), anyString(), any(), any(byte[].class)))
-                .thenReturn(new OutboundHttpClientService.OutboundResponse(200,
-                        Collections.<String, String>emptyMap(), new byte[0], 0L));
+                .thenReturn(new OutboundHttpClientService.OutboundResponse(
+                        200,
+                        Collections.singletonMap("Set-Cookie", "ttreq=1$abc; Path=/, odin_tt=xyz; Path=/"),
+                        mockUpstreamJson.getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                        12L));
 
         ReflectionTestUtils.setField(controller, "fingerprintService", fpService);
         ReflectionTestUtils.setField(controller, "ttEncryptWorker", ttEncryptWorker);
@@ -95,7 +101,56 @@ class EnhancedDeviceControllerFixTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("sent"))
                 .andExpect(jsonPath("$.fingerprint.fresh").value(true))
+                .andExpect(jsonPath("$.fingerprint.device_model").value("iPhone13,2"))
+                .andExpect(jsonPath("$.fingerprint.ios_version").value("16.1.1"))
+                .andExpect(jsonPath("$.fingerprint.registered").value(true))
+                .andExpect(jsonPath("$.fingerprint.device_id").value(4412759206276216L))
+                .andExpect(jsonPath("$.registered_identity.new_user").value(1))
+                .andExpect(jsonPath("$.registered_identity.has_ttreq").value(true))
+                .andExpect(jsonPath("$.registered_identity.has_odin_tt").value(true))
                 .andExpect(jsonPath("$.has_signs").value(true));
+
+        DeviceFingerprint saved = fpService.generateFullFingerprint();
+        assertTrue(saved.isRegistered());
+        assertEquals(4412759206276216L, saved.getDeviceId());
+        assertEquals(4412759206280312L, saved.getInstallId());
+        assertEquals("EGDI_TEST_VALUE", saved.getKlinkEgdi());
+        assertEquals("1$abc", saved.getTtreq());
+        assertEquals("xyz", saved.getOdinTt());
+    }
+
+    @Test
+    void fingerprintService_defaultDeviceIsFixedAndOnlySoftwareIdsRotateOnReset() {
+        EnhancedDeviceFingerprintService service = new EnhancedDeviceFingerprintService();
+        DeviceFingerprint fp1 = service.generateFullFingerprint();
+        DeviceFingerprint fp2 = service.generateFullFingerprint();
+
+        assertEquals("iPhone13,2", fp1.getDeviceModel());
+        assertEquals("D53gAP", fp1.getHardwareModel());
+        assertEquals("16.1.1", fp1.getIosVersion());
+        assertEquals("1170*2532", fp1.getResolution());
+        assertEquals("390.0", fp1.getScreenWidth());
+        assertEquals("844.0", fp1.getScreenHeight());
+        assertEquals(0L, fp1.getDeviceId());
+        assertEquals(0L, fp1.getInstallId());
+        assertFalse(fp1.isRegistered());
+
+        // 未 reset 时档案完全稳定
+        assertEquals(fp1.getIdfv(), fp2.getIdfv());
+        assertEquals(fp1.getClientudid(), fp2.getClientudid());
+        assertEquals(fp1.getOpenudid(), fp2.getOpenudid());
+        assertEquals(fp1.getReqId(), fp2.getReqId());
+        assertEquals(fp1.getMbTime(), fp2.getMbTime());
+
+        // reset 后：机型固定不变，5 个软件标识全部换新
+        service.resetFingerprint();
+        DeviceFingerprint fp3 = service.generateFullFingerprint();
+        assertEquals("iPhone13,2", fp3.getDeviceModel());
+        assertEquals("16.1.1", fp3.getIosVersion());
+        assertNotEquals(fp1.getIdfv(), fp3.getIdfv());
+        assertNotEquals(fp1.getClientudid(), fp3.getClientudid());
+        assertNotEquals(fp1.getOpenudid(), fp3.getOpenudid());
+        assertNotEquals(fp1.getReqId(), fp3.getReqId());
     }
 
     @Test
@@ -151,5 +206,47 @@ class EnhancedDeviceControllerFixTest {
         assertNotEquals(openudid1, openudidAfterReset);
         assertEquals(idfvAfterReset, service.generateIDFV());
         assertEquals(openudidAfterReset, service.generateOpenUDID());
+    }
+
+    @Test
+    void setGfConfig_injectsStatsCollectDataIntoEngine() throws Exception {
+        EnhancedDeviceController controller = new EnhancedDeviceController();
+        com.anjia.unidbgserver.service.GraceIpaEngine engine =
+                mock(com.anjia.unidbgserver.service.GraceIpaEngine.class);
+        when(engine.getEngineId()).thenReturn(1);
+        when(engine.isReady()).thenReturn(true);
+        ReflectionTestUtils.setField(controller, "graceIpaEngine", engine);
+
+        MockMvc mvc = MockMvcBuilders.standaloneSetup(controller).build();
+        mvc.perform(post("/api/enhanced/gf-config")
+                        .param("config", "GFCFG0001"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("success"))
+                .andExpect(jsonPath("$.config_len").value(9))
+                .andExpect(jsonPath("$.engine_ready").value(true));
+
+        org.mockito.Mockito.verify(engine)
+                .setGfCollectConfig("GFCFG0001");
+    }
+
+    @Test
+    void setGfConfig_rejectsBlankConfig() throws Exception {
+        EnhancedDeviceController controller = new EnhancedDeviceController();
+        ReflectionTestUtils.setField(controller, "graceIpaEngine",
+                mock(com.anjia.unidbgserver.service.GraceIpaEngine.class));
+
+        MockMvc mvc = MockMvcBuilders.standaloneSetup(controller).build();
+        mvc.perform(post("/api/enhanced/gf-config").param("config", "   "))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.status").value("error"));
+    }
+
+    @Test
+    void setGfConfig_returns503WhenEngineMissing() throws Exception {
+        EnhancedDeviceController controller = new EnhancedDeviceController();
+        MockMvc mvc = MockMvcBuilders.standaloneSetup(controller).build();
+        mvc.perform(post("/api/enhanced/gf-config").param("config", "rAAUAA4X"))
+                .andExpect(status().isServiceUnavailable())
+                .andExpect(jsonPath("$.status").value("error"));
     }
 }

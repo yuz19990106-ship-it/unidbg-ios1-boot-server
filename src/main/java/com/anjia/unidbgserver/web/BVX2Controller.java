@@ -5,7 +5,6 @@ import com.anjia.unidbgserver.service.TTEncryptServiceWorker;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
@@ -119,11 +118,6 @@ public class BVX2Controller {
 
             return ResponseEntity.ok(response);
 
-        } catch (IllegalStateException e) {
-            log.warn("BVX2 解压超出安全限制: {}", e.getMessage());
-            response.put("success", false);
-            response.put("error", e.getMessage());
-            return ResponseEntity.status(HttpStatus.PAYLOAD_TOO_LARGE).body(response);
         } catch (IllegalArgumentException e) {
             response.put("success", false);
             response.put("error", e.getMessage());
@@ -245,11 +239,6 @@ public class BVX2Controller {
 
             return ResponseEntity.ok(response);
 
-        } catch (IllegalStateException e) {
-            log.warn("TLV+BVX2 解压超出安全限制: {}", e.getMessage());
-            response.put("success", false);
-            response.put("error", e.getMessage());
-            return ResponseEntity.status(HttpStatus.PAYLOAD_TOO_LARGE).body(response);
         } catch (IllegalArgumentException e) {
             response.put("success", false);
             response.put("error", e.getMessage());

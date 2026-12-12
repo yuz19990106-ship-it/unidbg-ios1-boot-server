@@ -14,7 +14,9 @@ import com.github.unidbg.arm.backend.Unicorn2Factory;
 import unicorn.UnicornConst;
 import com.github.unidbg.arm.context.EditableArm64RegisterContext;
 import com.github.unidbg.file.ios.DarwinFileIO;
+import com.github.unidbg.hook.DispatchAsyncCallback;
 import com.github.unidbg.hook.HookListener;
+import com.github.unidbg.hook.HookLoader;
 import com.github.unidbg.hook.ReplaceCallback;
 import com.github.unidbg.memory.SvcMemory;
 import com.github.unidbg.hook.hookzz.HookZz;
@@ -44,10 +46,13 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
@@ -75,10 +80,20 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
     private static final String DEFAULT_CHANNEL = "App Store";
 
     // Legacy (v11/v14) floors for device-bound headers: real x-argus was 216 chars, x-ladon 28..48.
-    // v16.0.0 实测（真机 Reqable 抓包）x-argus / x-ladon 恒为 8 字符，长度不再区分退化；
-    // 退化信号改为 argus 4 字节中 flag 字节的 0x10 位（真机已注册 0x20 / 离线未注册 0x30），见 isDegradedSignature。
+    // v16.0.0 实测（api-normal.doubao.com HAR 109 条）x-argus 恒为 4 字节 = khronos 小端 uint32，
+    // 不存在「注册态 flag」；退化改按结构不变量判定（见 isDegradedSignature）。
     public static final int EXPECTED_ARGUS_MIN_LEN = 64;
     public static final int EXPECTED_LADON_MIN_LEN = 20;
+
+    /** v16 x-helios 恒为 36 字节（48 个 base64 字符），109/109。 */
+    public static final int V16_HELIOS_BYTE_LENGTH = 36;
+
+    /**
+     * v16 x-medusa 长度随设备/会话状态分档，不是固定枚举：老设备 445/493/509/701，
+     * 新注册游客设备实测 461~462（2026-12-10）。服务端不按长度校验（462 字节被接受，
+     * 单比特翻转则被拒），故只做下界判定，避免白名单误报退化。
+     */
+    public static final int V16_MEDUSA_MIN_BYTE_LENGTH = 400;
 
     private final UnidbgProperties props;
     private final File ipaFile;
@@ -92,12 +107,34 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
     private final AtomicLong aesEncryptCalls = new AtomicLong(0);
     private final AtomicLong aesDecryptCalls = new AtomicLong(0);
     private final AtomicLong msHeaderCalls = new AtomicLong(0);
+    private final AtomicLong msReportRawCalls = new AtomicLong(0);
     private final AtomicLong bdlLocationCalls = new AtomicLong(0);
     private final AtomicLong topSignatureCalls = new AtomicLong(0);
     private final AtomicLong degradedHeaderCalls = new AtomicLong(0);
+    private final AtomicLong dtraitCalls = new AtomicLong(0);
+    /** Security 兼容层：dtrait 用的 RSA 公钥（DER SPKI）与调用计数。 */
+    private volatile byte[] securityPublicKeyDer;
+    private volatile long securityKeyHandlePeer;
+    private final AtomicLong securityCreateKeyCalls = new AtomicLong(0);
+    private final AtomicLong securityGetBlockSizeCalls = new AtomicLong(0);
+    private final AtomicLong securityEncryptCalls = new AtomicLong(0);
+    private final AtomicLong securityDeleteCalls = new AtomicLong(0);
+    /** stats_collect 下发的加密 GF 采集配置（base64 串），由上层按需注入；null 表示不注入。 */
+    /** Badger 采集链(scene=23)真实载荷是否已由原生回调产出并登记；BDInstall 链(type=0/1)不置位。 */
+    private volatile boolean badgerReportDataReady;
+    private volatile String gfCollectConfigCipher;
+    /** 上次成功装入的 GF 配置密文：相同密文只装一次，避免每次 generate 重置原生延迟采集计时。 */
+    private volatile String gfCollectConfigInstalledCipher;
+    /** {@code -[BDInstallGFManager delayCollectGFAfterRegisterSuccess]} 是否已为当前配置触发过。 */
+    private volatile String gfDelayCollectTriggeredCipher;
+    /** dispatch_after 泵：HookZz 拦 {@code _dispatch_after} 时入队的 block 指针（when, blockAddr）。 */
+    private final ConcurrentLinkedQueue<long[]> pendingAfterBlocks = new ConcurrentLinkedQueue<>();
+    private volatile Emulator<DarwinFileIO> afterPumpEmulator;
     private final AtomicBoolean degradedWarnLogged = new AtomicBoolean(false);
     private final Map<String, Boolean> resolvedObjcClasses = new ConcurrentHashMap<>();
     private final Map<String, ObjcClass> objcClassCache = new ConcurrentHashMap<>();
+    private final Map<Long, com.github.unidbg.memory.MemoryBlock> constantEnumerators = new ConcurrentHashMap<>();
+    private volatile long constantDictionaryEnumeratorIsa;
 
     private volatile Emulator<DarwinFileIO> emulator;
     private volatile LoadedIpa loadedIpa;
@@ -204,6 +241,18 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         return isEmulatorLoaded() && !needsRestart();
     }
 
+    private static String ptrHex(ObjcObject obj) {
+        if (obj == null) {
+            return "nil";
+        }
+        Pointer p = obj.getPointer();
+        if (p == null) {
+            return "nullptr";
+        }
+        // UnidbgPointer 屏蔽了 JNA 的 peer 字段，Pointer.nativeValue 对它恒为 0
+        return Long.toHexString(p instanceof UnidbgPointer ? ((UnidbgPointer) p).peer : Pointer.nativeValue(p));
+    }
+
     private ObjcClass lookupCachedClass(ObjC objc, String className) {
         ObjcClass cached = objcClassCache.get(className);
         if (cached != null) {
@@ -222,7 +271,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         log.debug("[UNIDBG-TRACE][Engine#{}][REQ#{}][SUBMIT] op={} callerThread={}",
             engineId, reqId, opName, Thread.currentThread().getName());
         try {
-            return emulatorExecutor.submit(() -> {
+            java.util.concurrent.Future<T> future = emulatorExecutor.submit(() -> {
                 long startAt = System.currentTimeMillis();
                 long queueMs = startAt - submitAt;
                 log.debug("[UNIDBG-TRACE][Engine#{}][REQ#{}][START] op={} queueWaitMs={}",
@@ -251,7 +300,22 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                     }
                     throw new RuntimeException(t);
                 }
-            }).get();
+            });
+            long timeoutMs = props.getOpTimeoutMs();
+            if (timeoutMs <= 0L) {
+                return future.get();
+            }
+            try {
+                return future.get(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS);
+            } catch (java.util.concurrent.TimeoutException e) {
+                boolean cancelled = future.cancel(true);
+                log.error("[UNIDBG-TRACE][Engine#{}][REQ#{}][TIMEOUT] op={} timeoutMs={} cancelled={} "
+                        + "(emulator thread may be stuck in native abort; engine needs restart)",
+                    engineId, reqId, opName, timeoutMs, cancelled);
+                // 超时时把当前寄存器/PC 打出来，便于定位挂在哪段原生代码（如 dispatch_sync / 自旋锁）
+                logEmulatorFailureContext(opName, reqId, timeoutMs, e);
+                throw new RuntimeException("Timed out after " + timeoutMs + "ms on unidbg engine thread during " + opName, e);
+            }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new RuntimeException("Interrupted on unidbg engine thread during " + opName, e);
@@ -273,6 +337,10 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                 long sp = ctx.getStackPointer() != null ? ctx.getStackPointer().peer : 0L;
                 long x0 = ctx.getXLong(0);
                 long x1 = ctx.getXLong(1);
+                long x2 = ctx.getXLong(2);
+                long x16 = ctx.getXLong(16);
+                long x17 = ctx.getXLong(17);
+                String x1Str = tryReadAsciiString(emulator, x1, 96);
                 Module pcMod = emulator.getMemory().findModuleByAddress(pc);
                 Module lrMod = emulator.getMemory().findModuleByAddress(lr);
                 String pcDesc = pcMod != null
@@ -281,13 +349,16 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                 String lrDesc = lrMod != null
                     ? String.format("%s+0x%x", lrMod.name, lr - lrMod.base)
                     : "unmapped";
-                log.error("[UNIDBG-TRACE][Engine#{}][REQ#{}][ERROR] op={} execMs={} PC=0x{}({}) LR=0x{}({}) SP=0x{} X0=0x{} X1=0x{} err={}",
+                log.error("[UNIDBG-TRACE][Engine#{}][REQ#{}][ERROR] op={} execMs={} PC=0x{}({}) LR=0x{}({}) SP=0x{} X0=0x{} X1=0x{}({}) X2=0x{} X16=0x{} X17=0x{} err={}",
                     engineId, reqId, opName, execMs,
                     Long.toHexString(pc), pcDesc,
                     Long.toHexString(lr), lrDesc,
                     Long.toHexString(sp),
                     Long.toHexString(x0),
-                    Long.toHexString(x1),
+                    Long.toHexString(x1), x1Str,
+                    Long.toHexString(x2),
+                    Long.toHexString(x16),
+                    Long.toHexString(x17),
                     t.getMessage());
                 return;
             } catch (Throwable ignored) {
@@ -295,6 +366,32 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         }
         log.error("[UNIDBG-TRACE][Engine#{}][REQ#{}][ERROR] op={} execMs={} err={}",
             engineId, reqId, opName, execMs, t.getMessage(), t);
+    }
+
+    private static String tryReadAsciiString(Emulator<DarwinFileIO> emu, long addr, int maxLen) {
+        if (addr <= 0x10000L || addr == -1L) {
+            return "";
+        }
+        try {
+            UnidbgPointer p = UnidbgPointer.pointer(emu, addr);
+            if (p == null) {
+                return "";
+            }
+            byte[] raw = p.getByteArray(0, maxLen);
+            StringBuilder sb = new StringBuilder();
+            for (byte b : raw) {
+                if (b == 0) {
+                    break;
+                }
+                if (b < 0x20 || b > 0x7e) {
+                    return "";
+                }
+                sb.append((char) b);
+            }
+            return sb.length() >= 3 ? sb.toString() : "";
+        } catch (Throwable ignored) {
+            return "";
+        }
     }
 
     public Emulator<DarwinFileIO> ensureEmulatorLoaded() {
@@ -358,6 +455,9 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             emulator = loadedIpa.getEmulator();
             graceModule = loadedIpa.getExecutable();
 
+            seedMsAppContainerFiles();
+            seedCarrierBundlesDirs();
+
             Module libobjc = emulator.getMemory().findModule("libobjc.A.dylib");
             if (libobjc != null) {
                 autoreleasePoolPush = libobjc.findSymbolByName("_objc_autoreleasePoolPush");
@@ -379,6 +479,17 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
 
             ObjC objc = ObjC.getInstance(emulator);
             installObjcTelemetryBypasses(emulator, objc);
+            installUnresolvedImportStubs(emulator);
+            installSecurityCompatShims(emulator);
+            installTicketGuardSecurityShims(emulator, objc);
+            installConstantFoundationShims(emulator, objc);
+            installBtdCategoryShims(emulator, objc);
+            installDispatchTraceHooks(emulator);
+            installDispatchAfterPumpHook(emulator);
+            installCxxThrowTraceHook(emulator);
+            installKeychainTraceHook(emulator, objc);
+            installFilePathTraceHook(emulator);
+            installObjcMessageTraceHook(emulator, objc);
             probeKeyObjcClasses(objc);
 
             long costMs = System.currentTimeMillis() - t0;
@@ -488,6 +599,1152 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         });
     }
 
+    /**
+     * 主二进制 __got 里有些导入符号在当前加载集里根本不存在（例如 _bd_log_write_OC 由字节内部库提供，
+     * IPA 内没有任何 framework 导出它）。unidbg 解析失败时会把 chained-fixup 的 bind 槽留成 0，
+     * 一旦被调用就 br 到 0 → UC_ERR_FETCH_UNMAPPED(PC=0) → NSException / 线程挂死。
+     * 这里在加载完成后把这些已知的未绑定槽改写成“返回 0”的空实现。
+     */
+    private void installUnresolvedImportStubs(Emulator<DarwinFileIO> emu) {
+        // slot 地址来自 __DATA_CONST __got（chained fixups 解码：ordinal 15505 = _bd_log_write_OC）
+        patchBdLogWriteOcSlot(emu, 0x11dd1f6f8L);
+        // Security.framework 的 SecKey* 在 unidbg 的 iOS 7.1 stub 里没有导出，
+        // chained-fixup 槽留 0，dtrait 的 RSA 组装一调用 br 到 0 就 FETCH_UNMAPPED。
+        patchSecKeySlot(emu, 0x11dd27518L, "_SecKeyGetBlockSize");
+        patchSecKeySlot(emu, 0x11dd27510L, "_SecKeyEncrypt");
+        patchSecKeySlot(emu, 0x11dd27508L, "_SecKeyDecrypt");
+        patchSecKeySlot(emu, 0x11dd27500L, "_SecKeyCreateWithData");
+        patchSecKeySlot(emu, 0x11dd27568L, "_SecRandomCopyBytes");
+    }
+
+    /**
+     * 给 Security 的未绑定导入槽装桩：
+     * SecKeyGetBlockSize 返回 RSA-2048 的 256（dtrait 信封里固定 256B 密文块），
+     * SecRandomCopyBytes 用 SecureRandom 真填充缓冲区，其余只记录调用并返回 0，
+     * 便于在日志里看出原生链路实际用到哪些 SecKey API。
+     */
+    private void patchSecKeySlot(Emulator<DarwinFileIO> emu, long slotAddress, String symbolName) {
+        try {
+            UnidbgPointer slot = UnidbgPointer.pointer(emu, slotAddress);
+            if (slot == null || slot.getLong(0) != 0L) {
+                return;
+            }
+            long peer = emu.getSvcMemory().registerSvc(new Arm64Svc("seckey_stub") {
+                @Override
+                public long handle(Emulator<?> e) {
+                    com.github.unidbg.arm.context.EditableArm64RegisterContext ctx = e.getContext();
+                    long a0 = ctx.getLongArg(0);
+                    long a1 = ctx.getLongArg(1);
+                    long a2 = ctx.getLongArg(2);
+                    long a3 = ctx.getLongArg(3);
+                    log.info("[UNIDBG-TRACE][Engine#{}][SEC-STUB] {} called arg0=0x{} arg1=0x{} arg2=0x{} arg3=0x{}",
+                        engineId, symbolName, Long.toHexString(a0), Long.toHexString(a1),
+                        Long.toHexString(a2), Long.toHexString(a3));
+                    if ("_SecKeyGetBlockSize".equals(symbolName)) {
+                        return 256L;
+                    }
+                    if ("_SecRandomCopyBytes".equals(symbolName)) {
+                        try {
+                            byte[] random = new byte[(int) a0];
+                            new java.security.SecureRandom().nextBytes(random);
+                            UnidbgPointer buf = UnidbgPointer.pointer(emu, a1);
+                            if (buf != null && a0 > 0) {
+                                buf.write(0, random, 0, random.length);
+                                return 0L;
+                            }
+                        } catch (Throwable t) {
+                            log.warn("[UNIDBG-TRACE][Engine#{}][SEC-STUB] SecRandomCopyBytes fill failed: {}",
+                                engineId, t.getMessage());
+                        }
+                        return -1L;
+                    }
+                    return 0L;
+                }
+            }).peer;
+            slot.setLong(0, peer);
+            log.info("[UNIDBG-TRACE][Engine#{}][SYM-STUB] patched unbound slot 0x{} -> 0x{} ({})",
+                engineId, Long.toHexString(slotAddress), Long.toHexString(peer), symbolName);
+        } catch (Throwable e) {
+            log.warn("[UNIDBG-TRACE][Engine#{}][SYM-STUB] failed to patch {} at 0x{}: {}",
+                engineId, symbolName, Long.toHexString(slotAddress), e.getMessage());
+        }
+    }
+
+    private void patchBdLogWriteOcSlot(Emulator<DarwinFileIO> emu, long slotAddress) {
+        try {
+            UnidbgPointer slot = UnidbgPointer.pointer(emu, slotAddress);
+            if (slot == null) {
+                log.warn("[UNIDBG-TRACE][Engine#{}][SYM-STUB] slot 0x{} not mapped for _bd_log_write_OC",
+                    engineId, Long.toHexString(slotAddress));
+                return;
+            }
+            long current = slot.getLong(0);
+            if (current != 0L) {
+                return;
+            }
+            long peer = emu.getSvcMemory().registerSvc(new Arm64Svc("bd_log_write_OC_stub") {
+                @Override
+                public long handle(Emulator<?> e) {
+                    if (Boolean.getBoolean("dtrait.traceDispatch")) {
+                        EditableArm64RegisterContext ctx = e.getContext();
+                        String file = tryReadAsciiString(emu, ctx.getLongArg(0), 128);
+                        String func = tryReadAsciiString(emu, ctx.getLongArg(1), 128);
+                        long level = ctx.getLongArg(3);
+                        long line = ctx.getLongArg(4);
+                        long msgPtr = ctx.getLongArg(5);
+                        String msg = tryReadCFStringUtf8(emu, msgPtr);
+                        log.info("[UNIDBG-TRACE][Engine#{}][BD-LOG] {}:{} {} lv={} msg={}",
+                            engineId, file, line, func, level, msg);
+                    }
+                    return 0L;
+                }
+            }).peer;
+            slot.setLong(0, peer);
+            log.info("[UNIDBG-TRACE][Engine#{}][SYM-STUB] patched unbound goto slot 0x{} -> 0x{} (_bd_log_write_OC)",
+                engineId, Long.toHexString(slotAddress), Long.toHexString(peer));
+        } catch (Throwable e) {
+            log.warn("[UNIDBG-TRACE][Engine#{}][SYM-STUB] failed to patch _bd_log_write_OC at 0x{}: {}",
+                engineId, Long.toHexString(slotAddress), e.getMessage());
+        }
+    }
+
+    /**
+     * iOS 7.1 版 Security.framework（unidbg 自带）不导出 SecKeyGetBlockSize / SecKeyEncrypt，
+     * App 的 __got 槽在加载后仍为 0，调用即 br x0 跳到 0 崩溃（实测 Grace+0x4d2c44）。
+     * 这里把这两个槽改写成 SVC 桩：GetBlockSize 返回模长，Encrypt 用寄存器里的
+     * (padding, 明文指针, 明文长度, 密文缓冲, &长度) 做 RSA PKCS#1 v1.5，密钥取注册下发的 dtrait 公钥。
+     * 只补系统 API，不替换 SDK 自身的加密流程。
+     */
+    private void installSecurityCompatShims(Emulator<DarwinFileIO> emu) {
+        // SecKeyCreateWithData 在 iOS 7.1 版实现里解析不了这套公钥数据，返回 nil，
+        // 调用方随后带着 nil key 走异常分支。这里直接返回一个真实的 CFData 对象当 key 句柄：
+        // 后续 SecKeyGetBlockSize / SecKeyEncrypt 都由本层接管，句柄内容不会被读取。
+        patchSecuritySlot(emu, "SecKeyCreateWithData", 0x11dd27500L, new Arm64Svc("SecKeyCreateWithData_stub") {
+            @Override
+            public long handle(Emulator<?> e) {
+                long data = e.getContext().getLongArg(0);
+                long handle = securityKeyHandlePeer;
+                if (securityCreateKeyCalls.incrementAndGet() <= 3) {
+                    log.info("[UNIDBG-TRACE][Engine#{}][SEC-STUB] SecKeyCreateWithData(data=0x{}) -> key=0x{}",
+                        engineId, Long.toHexString(data), Long.toHexString(handle));
+                }
+                return handle;
+            }
+        });
+        patchSecuritySlot(emu, "SecKeyGetBlockSize", 0x11dd27518L, new Arm64Svc("SecKeyGetBlockSize_stub") {
+            @Override
+            public long handle(Emulator<?> e) {
+                long key = e.getContext().getLongArg(0);
+                if (securityGetBlockSizeCalls.incrementAndGet() <= 3) {
+                    log.info("[UNIDBG-TRACE][Engine#{}][SEC-STUB] SecKeyGetBlockSize(key=0x{}) -> 256",
+                        engineId, Long.toHexString(key));
+                }
+                return 256L;
+            }
+        });
+        patchSecuritySlot(emu, "SecKeyEncrypt", 0x11dd27510L, new Arm64Svc("SecKeyEncrypt_stub") {
+            @Override
+            public long handle(Emulator<?> e) {
+                EditableArm64RegisterContext ctx = e.getContext();
+                long key = ctx.getLongArg(0);
+                long padding = ctx.getLongArg(1);
+                long inPtr = ctx.getLongArg(2);
+                long inLen = ctx.getLongArg(3);
+                long outPtr = ctx.getLongArg(4);
+                long outLenPtr = ctx.getLongArg(5);
+                long call = securityEncryptCalls.incrementAndGet();
+                try {
+                    UnidbgPointer in = UnidbgPointer.pointer(emu, inPtr);
+                    UnidbgPointer out = UnidbgPointer.pointer(emu, outPtr);
+                    if (in == null || out == null || inLen <= 0 || inLen > 512) {
+                        log.warn("[UNIDBG-TRACE][Engine#{}][SEC-STUB] SecKeyEncrypt bad args key=0x{} in=0x{} len={}",
+                            engineId, Long.toHexString(key), Long.toHexString(inPtr), inLen);
+                        return -1L;
+                    }
+                    byte[] plain = in.getByteArray(0, (int) inLen);
+                    byte[] cipher = rsaPkcs1Encrypt(securityPublicKeyDer, plain);
+                    if (cipher == null) {
+                        log.warn("[UNIDBG-TRACE][Engine#{}][SEC-STUB] SecKeyEncrypt rsa failed (pubkeyLen={})",
+                            engineId, securityPublicKeyDer != null ? securityPublicKeyDer.length : -1);
+                        return -1L;
+                    }
+                    out.write(0, cipher, 0, cipher.length);
+                    if (outLenPtr != 0L) {
+                        UnidbgPointer outLen = UnidbgPointer.pointer(emu, outLenPtr);
+                        if (outLen != null) {
+                            outLen.setInt(0, cipher.length);
+                        }
+                    }
+                    if (call <= 3) {
+                        StringBuilder hex = new StringBuilder();
+                        for (int i = 0; i < plain.length && i < 64; i++) {
+                            hex.append(String.format("%02x", plain[i] & 0xFF));
+                        }
+                        log.info("[UNIDBG-TRACE][Engine#{}][SEC-STUB] SecKeyEncrypt ok key=0x{} padding={} inLen={} plain={} -> {}B",
+                            engineId, Long.toHexString(key), padding, inLen, hex, cipher.length);
+                    }
+                    return 0L;
+                } catch (Throwable ex) {
+                    log.warn("[UNIDBG-TRACE][Engine#{}][SEC-STUB] SecKeyEncrypt failed: {}", engineId, ex.getMessage());
+                    return -1L;
+                }
+            }
+        });
+        log.info("[UNIDBG-TRACE][Engine#{}][SEC-STUB] Security compat installed (pubKey={})", engineId,
+            securityPublicKeyDer != null ? (securityPublicKeyDer.length + "B DER") : "absent");
+    }
+
+    private void patchSecuritySlot(Emulator<DarwinFileIO> emu, String name, long slotAddress, Arm64Svc svc) {
+        try {
+            UnidbgPointer slot = UnidbgPointer.pointer(emu, slotAddress);
+            if (slot == null) {
+                log.warn("[UNIDBG-TRACE][Engine#{}][SEC-STUB] slot 0x{} not mapped for {}",
+                    engineId, Long.toHexString(slotAddress), name);
+                return;
+            }
+            long peer = emu.getSvcMemory().registerSvc(svc).peer;
+            slot.setLong(0, peer);
+            log.info("[UNIDBG-TRACE][Engine#{}][SEC-STUB] patched {} slot 0x{} -> 0x{}",
+                engineId, name, Long.toHexString(slotAddress), Long.toHexString(peer));
+        } catch (Throwable ex) {
+            log.warn("[UNIDBG-TRACE][Engine#{}][SEC-STUB] failed to patch {}: {}", engineId, name, ex.getMessage());
+        }
+    }
+
+    /**
+     * TicketGuard（bd-ticket-guard-* 头）依赖的 Security.framework 常量与函数补齐。
+     *
+     * unidbg 自带 iOS 7.1 Security 框架不导出这些符号，主二进制 __DATA_CONST 里的 chained-fixup
+     * bind 槽加载后保持 0。静态反汇编已定位：
+     *   - {@code -[BDSecTeeMeta deleteKeypair:]} @ 0x112CF8F64，在 0x112cf8ffc 执行
+     *     {@code ldr x10,[x10]}，x10 来自槽 0x11dd27628 (_kSecAttrApplicationTag)，为 0 时即 NULL 解引用崩溃。
+     *   - 该函数随后用 _kSecClass/_kSecClassKey/_kSecAttrKeyType/_kSecAttrKeyTypeEC 构造
+     *     SecItemDelete 查询字典，调用 _SecItemDelete。
+     *
+     * 这里把这些 _kSec* 槽位绑定成真实的 __NSCFConstantString 对象，把缺失的 SecKey/SecItem
+     * 函数槽绑成安全桩（SecItemDelete 返回 0 表示删除成功，其余 no-op 返回 0），消除 NULL 解引用。
+     * 只补系统 API，不伪造 keychain 内容。
+     */
+    private void installTicketGuardSecurityShims(Emulator<DarwinFileIO> emu, ObjC objc) {
+        // _kSec* CFString 常量槽（地址来自 __DATA_CONST chained-fixup bind 表解码）。
+        long[][] kSecSlots = new long[][]{
+            {0x11dd27628L, 0}, // _kSecAttrApplicationTag
+            {0x11dd27690L, 0}, // _kSecAttrIsPermanent
+            {0x11dd27698L, 0}, // _kSecAttrKeyClass
+            {0x11dd276a0L, 0}, // _kSecAttrKeyClassPrivate
+            {0x11dd276a8L, 0}, // _kSecAttrKeyClassPublic
+            {0x11dd276b0L, 0}, // _kSecAttrKeySizeInBits
+            {0x11dd276b8L, 0}, // _kSecAttrKeyType
+            {0x11dd276c0L, 0}, // _kSecAttrKeyTypeEC
+            {0x11dd276c8L, 0}, // _kSecAttrKeyTypeECSECPrimeRandom
+            {0x11dd276d0L, 0}, // _kSecAttrKeyTypeRSA
+            {0x11dd27808L, 0}, // _kSecAttrTokenID
+            {0x11dd27810L, 0}, // _kSecAttrTokenIDSecureEnclave
+            {0x11dd27818L, 0}, // _kSecClass
+            {0x11dd27820L, 0}, // _kSecClassGenericPassword
+            {0x11dd27828L, 0}, // _kSecClassIdentity
+            {0x11dd27830L, 0}, // _kSecClassInternetPassword
+            {0x11dd27838L, 0}, // _kSecClassKey
+            {0x11dd278e0L, 0}, // _kSecPrivateKeyAttrs
+            {0x11dd1f938L, 0}, // _kTTNetServerConfigChangeNotification
+            {0x11dd21578L, 0}, // _UIApplicationDidBecomeActiveNotification
+            {0x11dd21598L, 0}, // _UIApplicationDidFinishLaunchingNotification
+            {0x11dd21658L, 0}, // _UIApplicationWillEnterForegroundNotification
+        };
+        for (long[] slot : kSecSlots) {
+            patchKSecConstantSlot(emu, objc, slot[0]);
+        }
+
+        // 缺省导出、App 会直接 br 到 0 的 Security 函数槽。SecItemDelete 返回 0（errSecSuccess），
+        // 其余返回 0/no-op：TicketGuard 的密钥删除/枚举只用于补偿刷新，失败不应中断请求组装。
+        long[][] securitySlots = new long[][]{
+            {0x11dd27450L, 0}, // _SecAccessControlCreateWithFlags
+            {0x11dd274b8L, 0}, // _SecItemDelete
+            {0x11dd274c8L, 0}, // _SecKeyCopyExternalRepresentation
+            {0x11dd274d0L, 0}, // _SecKeyCopyKeyExchangeResult
+            {0x11dd274d8L, 0}, // _SecKeyCopyPublicKey
+            {0x11dd274f0L, 0}, // _SecKeyCreateRandomKey
+            {0x11dd274f8L, 0}, // _SecKeyCreateSignature
+            {0x11dd27540L, 0}, // _SecKeyVerifySignature
+        };
+        for (long[] slot : securitySlots) {
+            patchTicketGuardSecuritySlot(emu, slot[0]);
+        }
+        log.info("[UNIDBG-TRACE][Engine#{}][SEC-STUB] TicketGuard Security shims installed (kSec={} fn={})",
+            engineId, kSecSlots.length, securitySlots.length);
+    }
+
+    /** 把 _kSec* / Notification 空槽绑定成指针指向真实 CFString 常量的全局变量（`NSString * const` 二级解引用语义）。 */
+    private void patchKSecConstantSlot(Emulator<DarwinFileIO> emu, ObjC objc, long slotAddress) {
+        try {
+            UnidbgPointer slot = UnidbgPointer.pointer(emu, slotAddress);
+            if (slot == null || slot.getLong(0) != 0L) {
+                return;
+            }
+            String name = kSecSlotName(slotAddress);
+            NSString cfStr = objc.newString(name == null ? "kSec" : name);
+            if (cfStr == null) {
+                return;
+            }
+            long strPeer = UnidbgPointer.nativeValue(cfStr.getPointer());
+            if (strPeer == 0L) {
+                return;
+            }
+            com.github.unidbg.memory.MemoryBlock cell = emu.getMemory().malloc(8, true);
+            UnidbgPointer cellPtr = cell.getPointer();
+            cellPtr.setLong(0, strPeer);
+            long cellPeer = UnidbgPointer.nativeValue(cellPtr);
+            constantEnumerators.put(cellPeer, cell);
+            slot.setLong(0, cellPeer);
+            log.debug("[UNIDBG-TRACE][Engine#{}][SEC-STUB] bound const slot 0x{} -> &0x{} -> 0x{} ({})",
+                engineId, Long.toHexString(slotAddress), Long.toHexString(cellPeer), Long.toHexString(strPeer), name);
+        } catch (Throwable ex) {
+            log.warn("[UNIDBG-TRACE][Engine#{}][SEC-STUB] failed to bind kSec slot 0x{}: {}",
+                engineId, Long.toHexString(slotAddress), ex.getMessage());
+        }
+    }
+
+    private void patchTicketGuardSecuritySlot(Emulator<DarwinFileIO> emu, long slotAddress) {
+        try {
+            UnidbgPointer slot = UnidbgPointer.pointer(emu, slotAddress);
+            if (slot == null || slot.getLong(0) != 0L) {
+                return;
+            }
+            final String name = kSecSlotName(slotAddress);
+            long peer = emu.getSvcMemory().registerSvc(new Arm64Svc("ticketguard_security_stub") {
+                @Override
+                public long handle(Emulator<?> e) {
+                    if (securityDeleteCalls.incrementAndGet() <= 3) {
+                        log.info("[UNIDBG-TRACE][Engine#{}][SEC-STUB] TicketGuard Security {} called (no-op)",
+                            engineId, name == null ? "?" : name);
+                    }
+                    // SecItemDelete 与其它缺失函数统一返回 0：errSecSuccess / 空结果。
+                    return 0L;
+                }
+            }).peer;
+            slot.setLong(0, peer);
+            log.debug("[UNIDBG-TRACE][Engine#{}][SEC-STUB] patched TicketGuard Security slot 0x{} -> 0x{} ({})",
+                engineId, Long.toHexString(slotAddress), Long.toHexString(peer), name);
+        } catch (Throwable ex) {
+            log.warn("[UNIDBG-TRACE][Engine#{}][SEC-STUB] failed to patch TicketGuard Security slot 0x{}: {}",
+                engineId, Long.toHexString(slotAddress), ex.getMessage());
+        }
+    }
+
+    /** 槽地址 → _kSec* / Security 符号名（仅用于日志）。 */
+    private static final Map<Long, String> SEC_SLOT_NAMES = buildSecSlotNames();    private static Map<Long, String> buildSecSlotNames() {
+        Map<Long, String> m = new java.util.HashMap<>();
+        m.put(0x11dd27450L, "_SecAccessControlCreateWithFlags");
+        m.put(0x11dd274b8L, "_SecItemDelete");
+        m.put(0x11dd274c8L, "_SecKeyCopyExternalRepresentation");
+        m.put(0x11dd274d0L, "_SecKeyCopyKeyExchangeResult");
+        m.put(0x11dd274d8L, "_SecKeyCopyPublicKey");
+        m.put(0x11dd274f0L, "_SecKeyCreateRandomKey");
+        m.put(0x11dd274f8L, "_SecKeyCreateSignature");
+        m.put(0x11dd27540L, "_SecKeyVerifySignature");
+        m.put(0x11dd27628L, "_kSecAttrApplicationTag");
+        m.put(0x11dd27690L, "_kSecAttrIsPermanent");
+        m.put(0x11dd27698L, "_kSecAttrKeyClass");
+        m.put(0x11dd276a0L, "_kSecAttrKeyClassPrivate");
+        m.put(0x11dd276a8L, "_kSecAttrKeyClassPublic");
+        m.put(0x11dd276b0L, "_kSecAttrKeySizeInBits");
+        m.put(0x11dd276b8L, "_kSecAttrKeyType");
+        m.put(0x11dd276c0L, "_kSecAttrKeyTypeEC");
+        m.put(0x11dd276c8L, "_kSecAttrKeyTypeECSECPrimeRandom");
+        m.put(0x11dd276d0L, "_kSecAttrKeyTypeRSA");
+        m.put(0x11dd27808L, "_kSecAttrTokenID");
+        m.put(0x11dd27810L, "_kSecAttrTokenIDSecureEnclave");
+        m.put(0x11dd27818L, "_kSecClass");
+        m.put(0x11dd27820L, "_kSecClassGenericPassword");
+        m.put(0x11dd27828L, "_kSecClassIdentity");
+        m.put(0x11dd27830L, "_kSecClassInternetPassword");
+        m.put(0x11dd27838L, "_kSecClassKey");
+        m.put(0x11dd278e0L, "_kSecPrivateKeyAttrs");
+        m.put(0x11dd1f938L, "kTTNetServerConfigChangeNotification");
+        m.put(0x11dd21578L, "UIApplicationDidBecomeActiveNotification");
+        m.put(0x11dd21598L, "UIApplicationDidFinishLaunchingNotification");
+        m.put(0x11dd21658L, "UIApplicationWillEnterForegroundNotification");
+        return m;
+    }
+
+    private static String kSecSlotName(long addr) {
+        return SEC_SLOT_NAMES.get(addr);
+    }
+
+    /**
+     * 修复主二进制 __DATA_CONST 里的 NSConstant* 常量容器在 unidbg iOS 7.1 下 isa=0 的问题。
+     *
+     * 背景：16.0.0 主二进制里有数千个 NSConstantArray/NSConstantDictionary/NSConstantIntegerNumber/
+     * NSConstantDoubleNumber/NSConstantFloatNumber 静态对象，它们的 isa 字段是 chained-fixup 的
+     * bind（ordinal 指向 _OBJC_CLASS_$_NSConstant*），但 unidbg 的 CoreFoundation/Foundation
+     * （iOS 7.1）根本不导出这些类。bind 失败 → isa 槽保持 0 → 任何对这些对象发消息都会在
+     * msgSend 解引用 isa 时读 0 → mem_read 崩溃 / unrecognized selector。
+     *
+     * 这些常量对象大多是只读的：数组只有 count + 元素指针、字典只有 count + keys/objects 指针、
+     * 数字只有 typeEncoding + 值。因此不 fake 任何业务数据，只把它们的 isa 槽补成等价的可信类：
+     *   - NSConstantArray   -> Foundation NSArray
+     *   - NSConstantDictionary -> Foundation NSDictionary
+     *   - NSConstantIntegerNumber / Double / Float -> Foundation NSNumber
+     * 三个基类在 unidbg Foundation 里已实现 objectAtIndex:/objectForKey:/xxxValue 核心原语，
+     * 布局也与常量对象兼容（数组 +0x08=count、+0x10=items；字典 +0x10=count、+0x18=keys、+0x20=objs）。
+     *
+     * 常量对象是只读的，所以不会把可变容器类（NSMutableArray/NSMutableDictionary）挂上去，
+     * 避免原生代码对常量对象发可变方法时写入只读内存。
+     */
+    private void installConstantFoundationShims(Emulator<DarwinFileIO> emu, ObjC objc) {
+        // __DATA_CONST 各常量 section 的精确边界（chained-fixup rebase 目标 = image_base + vmoffset）。
+        // 步长已按 tg_agent 静态分析固定：int/double/float/array/dict 对象按固定 24/16/16/24/40 字节排布。
+        // 原生运行时已正确注册 NSConstantArray / NSConstantIntegerNumber；不要把它们覆盖为抽象基类。
+        // 只有 NSDictionary 常量类缺失，后续由专用 concrete class 提供 count/objectForKey:。
+        ObjcClass constDict = ensureConstantDictionaryClass(emu, objc);
+        long dictIsa = constDict == null ? 0L : UnidbgPointer.nativeValue(constDict.getPointer());
+        if (dictIsa != 0L) {
+            patchConstantIsaRangeToClass(emu, 0x11dc632b8L, 0x11dcb3060L, 40, dictIsa, "NSConstantDictionary");
+        }
+
+        // 暂不扫描/填充 arraydata 的零槽：其 bind ordinal 不在已加载内存中保留，
+        // 将所有零值当作 kCFBooleanTrue 会静默破坏 false/空集合常量的语义。
+        log.info("[UNIDBG-TRACE][Engine#{}][CONST-SHIM] NSConstantDictionary class installed at 0x{}",
+            engineId, Long.toHexString(dictIsa));
+    }
+
+    /**
+     * 动态注册 concrete NSConstantDictionary 类：保留静态对象原有 +0x08=1、+0x10=count、
+     * +0x18=keys、+0x20=objects 布局，不重写只读常量区，只提供字典读取原语和不可变生命周期方法。
+     */
+    private ObjcClass ensureConstantDictionaryClass(Emulator<DarwinFileIO> emu, ObjC objc) {
+        ObjcClass existing = objc.lookUpClass("NSConstantDictionary");
+        if (existing != null && objc.respondsToSelector(existing, "objectForKey:")) {
+            installConstantDictionaryEnumeratorClass(emu, objc);
+            installConstantDictionaryEnumeratorMethods(emu, objc, existing);
+            return existing;
+        }
+        Module libobjc = emu.getMemory().findModule("libobjc.A.dylib");
+        if (libobjc == null) {
+            log.warn("[UNIDBG-TRACE][Engine#{}][CONST-SHIM] libobjc not loaded", engineId);
+            return null;
+        }
+        Symbol allocate = libobjc.findSymbolByName("_objc_allocateClassPair", true);
+        Symbol register = libobjc.findSymbolByName("_objc_registerClassPair", true);
+        Symbol addMethod = libobjc.findSymbolByName("_class_addMethod", true);
+        if (allocate == null || register == null || addMethod == null) {
+            log.warn("[UNIDBG-TRACE][Engine#{}][CONST-SHIM] ObjC class registration APIs unavailable", engineId);
+            return null;
+        }
+        try {
+            installConstantDictionaryEnumeratorClass(emu, objc);
+            ObjcClass dictBase = objc.lookUpClass("NSDictionary");
+            if (dictBase == null) return null;
+            com.github.unidbg.memory.MemoryBlock nameBlock = emu.getMemory().malloc(32, true);
+            nameBlock.getPointer().setString(0, "NSConstantDictionary");
+            Number allocated = allocate.call(emu, dictBase.getPointer(), nameBlock.getPointer(), 0);
+            long clsPtr = allocated == null ? 0L : allocated.longValue();
+            if (clsPtr == 0L) return objc.lookUpClass("NSConstantDictionary");
+            ObjcClass cls = ObjcClass.create(emu, UnidbgPointer.pointer(emu, clsPtr));
+            int methods = addConstantDictionaryMethods(emu, objc, addMethod, cls);
+            register.call(emu, clsPtr);
+            ObjcClass registered = objc.lookUpClass("NSConstantDictionary");
+            ObjcClass dictClass = registered != null ? registered : cls;
+            installConstantDictionaryEnumeratorClass(emu, objc);
+            installConstantDictionaryEnumeratorMethods(emu, objc, dictClass);
+            log.info("[UNIDBG-TRACE][Engine#{}][CONST-SHIM] registered NSConstantDictionary=0x{} methods={}",
+                engineId, Long.toHexString(clsPtr), methods);
+            return dictClass;
+        } catch (Throwable ex) {
+            log.warn("[UNIDBG-TRACE][Engine#{}][CONST-SHIM] failed to register NSConstantDictionary: {}",
+                engineId, ex.toString());
+            return null;
+        }
+    }
+
+    private int addConstantDictionaryMethods(Emulator<DarwinFileIO> emu, ObjC objc, Symbol addMethod, ObjcClass cls) {
+        int count = 0;
+        com.github.unidbg.memory.MemoryBlock types = emu.getMemory().malloc(32, true);
+        types.getPointer().setString(0, "Q16@0:8");
+        count += addMethod.call(emu, cls.getPointer(), objc.registerName("count"),
+            constantDictionaryCountImp(emu), types.getPointer()).intValue();
+        com.github.unidbg.memory.MemoryBlock objectTypes = emu.getMemory().malloc(32, true);
+        objectTypes.getPointer().setString(0, "@24@0:8@");
+        count += addMethod.call(emu, cls.getPointer(), objc.registerName("objectForKey:"),
+            constantDictionaryObjectForKeyImp(emu, objc), objectTypes.getPointer()).intValue();
+        com.github.unidbg.memory.MemoryBlock selfTypes = emu.getMemory().malloc(32, true);
+        selfTypes.getPointer().setString(0, "@16@0:8");
+        count += addMethod.call(emu, cls.getPointer(), objc.registerName("keyEnumerator"),
+            constantDictionaryEnumeratorFactoryImp(emu, objc, 0L), selfTypes.getPointer()).intValue();
+        count += addMethod.call(emu, cls.getPointer(), objc.registerName("objectEnumerator"),
+            constantDictionaryEnumeratorFactoryImp(emu, objc, 1L), selfTypes.getPointer()).intValue();
+        UnidbgPointer retSelf = constantDictionaryRetSelf(emu);
+        for (String sel : new String[]{"retain", "autorelease", "copyWithZone:"}) {
+            count += addMethod.call(emu, cls.getPointer(), objc.registerName(sel), retSelf, selfTypes.getPointer()).intValue();
+        }
+        com.github.unidbg.memory.MemoryBlock voidTypes = emu.getMemory().malloc(32, true);
+        voidTypes.getPointer().setString(0, "v16@0:8");
+        count += addMethod.call(emu, cls.getPointer(), objc.registerName("release"),
+            constantDictionaryRetVoid(emu), voidTypes.getPointer()).intValue();
+        com.github.unidbg.memory.MemoryBlock countTypes = emu.getMemory().malloc(32, true);
+        countTypes.getPointer().setString(0, "Q16@0:8");
+        count += addMethod.call(emu, cls.getPointer(), objc.registerName("retainCount"),
+            constantDictionaryRetainCount(emu), countTypes.getPointer()).intValue();
+        return count;
+    }
+
+    private UnidbgPointer constantDictionaryCountImp(Emulator<DarwinFileIO> emu) {
+        UnidbgPointer code = emu.getSvcMemory().allocate(16, "nsconstantdict_count");
+        code.setInt(0, 0xf9400800); // ldr x0,[x0,#0x10]
+        code.setInt(4, 0xd65f03c0);
+        return code;
+    }
+
+    private UnidbgPointer constantDictionaryObjectForKeyImp(Emulator<DarwinFileIO> emu, ObjC objc) {
+        Module libobjc = emu.getMemory().findModule("libobjc.A.dylib");
+        Symbol msgSend = libobjc == null ? null : libobjc.findSymbolByName("_objc_msgSend", true);
+        if (msgSend == null) {
+            throw new IllegalStateException("_objc_msgSend unavailable for NSConstantDictionary key comparison");
+        }
+        long equalsSel = UnidbgPointer.nativeValue(objc.registerName("isEqual:"));
+        UnidbgPointer code = emu.getSvcMemory().allocate(160, "nsconstantdict_objectForKey");
+        int o = 0;
+        code.setInt(o, 0xd10103ff); o += 4; // sub sp,sp,#64
+        code.setInt(o, 0xa90053f3); o += 4; // stp x19,x20,[sp]
+        code.setInt(o, 0xa9015bf5); o += 4; // stp x21,x22,[sp,#16]
+        code.setInt(o, 0xa90263f7); o += 4; // stp x23,x24,[sp,#32]
+        code.setInt(o, 0xf9001bfe); o += 4; // str x30,[sp,#48]
+        code.setInt(o, 0xaa0003f3); o += 4; // mov x19,x0 self
+        code.setInt(o, 0xaa0203f4); o += 4; // mov x20,x2 query key
+        code.setInt(o, 0xf9400a75); o += 4; // ldr x21,[x19,#0x10] count
+        code.setInt(o, 0xf9400e76); o += 4; // ldr x22,[x19,#0x18] keys
+        code.setInt(o, 0xf9401277); o += 4; // ldr x23,[x19,#0x20] objects
+        code.setInt(o, 0xd2800018); o += 4; // mov x24,#0 index
+        int loop = o;
+        code.setInt(o, 0xeb15031f); o += 4; // cmp x24,x21
+        int bge = o; code.setInt(o, 0); o += 4;
+        code.setInt(o, 0xf8787ac0); o += 4; // ldr x0,[x22,x24,lsl #3]
+        code.setInt(o, 0xd2800001); o += 4; // mov x1,#0 (patched by selector literal load)
+        int ldrSel = o; code.setInt(o, 0); o += 4;
+        code.setInt(o, 0xaa1403e2); o += 4; // mov x2,x20
+        int ldrMsg = o; code.setInt(o, 0); o += 4;
+        code.setInt(o, 0xd63f0200); o += 4; // blr x16 (_objc_msgSend -> isEqual:)
+        int cbnz = o; code.setInt(o, 0); o += 4;
+        code.setInt(o, 0x91000718); o += 4; // add x24,x24,#1
+        int back = o; code.setInt(o, 0); o += 4;
+        int miss = o;
+        code.setInt(o, 0xaa1f03e0); o += 4; // mov x0,xzr
+        int missToEpilogue = o; code.setInt(o, 0); o += 4;
+        int hit = o;
+        code.setInt(o, 0xf8787ae0); o += 4; // ldr x0,[x23,x24,lsl #3]
+        int epilogue = o;
+        code.setInt(o, 0xf9401bfe); o += 4; // ldr x30,[sp,#48]
+        code.setInt(o, 0xa94263f7); o += 4; // ldp x23,x24,[sp,#32]
+        code.setInt(o, 0xa9415bf5); o += 4; // ldp x21,x22,[sp,#16]
+        code.setInt(o, 0xa94053f3); o += 4; // ldp x19,x20,[sp]
+        code.setInt(o, 0x910103ff); o += 4; // add sp,sp,#64
+        code.setInt(o, 0xd65f03c0); o += 4;
+        int litSel = o; o += 8;
+        int litMsg = o; o += 8;
+        code.setInt(ldrSel, a64LdrLiteral(1, ldrSel, litSel));
+        code.setInt(ldrMsg, a64LdrLiteral(16, ldrMsg, litMsg));
+        code.setLong(litSel, equalsSel);
+        code.setLong(litMsg, msgSend.getAddress());
+        code.setInt(bge, a64BCond(bge, miss, 0xa));
+        code.setInt(cbnz, a64Cbnz(0, cbnz, hit));
+        code.setInt(back, a64B(back, loop));
+        code.setInt(missToEpilogue, a64B(missToEpilogue, epilogue));
+        return code;
+    }
+
+    private UnidbgPointer constantDictionaryRetSelf(Emulator<DarwinFileIO> emu) {
+        UnidbgPointer code = emu.getSvcMemory().allocate(16, "nsconstantdict_retself");
+        code.setInt(0, 0xd65f03c0);
+        return code;
+    }
+
+    private UnidbgPointer constantDictionaryRetVoid(Emulator<DarwinFileIO> emu) {
+        UnidbgPointer code = emu.getSvcMemory().allocate(16, "nsconstantdict_release");
+        code.setInt(0, 0xd65f03c0);
+        return code;
+    }
+
+    private UnidbgPointer constantDictionaryRetainCount(Emulator<DarwinFileIO> emu) {
+        UnidbgPointer code = emu.getSvcMemory().allocate(16, "nsconstantdict_retainCount");
+        code.setInt(0, 0x92800000); // movn x0,#0 => NSUIntegerMax
+        code.setInt(4, 0xd65f03c0);
+        return code;
+    }
+
+    private ObjcClass installConstantDictionaryEnumeratorClass(Emulator<DarwinFileIO> emu, ObjC objc) {
+        ObjcClass existing = objc.lookUpClass("NSConstantDictionaryEnumerator");
+        if (existing != null && objc.respondsToSelector(existing, "nextObject")) {
+            constantDictionaryEnumeratorIsa = UnidbgPointer.nativeValue(existing.getPointer());
+            return existing;
+        }
+        Module libobjc = emu.getMemory().findModule("libobjc.A.dylib");
+        if (libobjc == null) return null;
+        Symbol allocate = libobjc.findSymbolByName("_objc_allocateClassPair", true);
+        Symbol register = libobjc.findSymbolByName("_objc_registerClassPair", true);
+        Symbol addMethod = libobjc.findSymbolByName("_class_addMethod", true);
+        if (allocate == null || register == null || addMethod == null) return null;
+        try {
+            ObjcClass base = objc.lookUpClass("NSEnumerator");
+            if (base == null) base = objc.lookUpClass("NSObject");
+            if (base == null) return null;
+            com.github.unidbg.memory.MemoryBlock nameBlock = emu.getMemory().malloc(36, true);
+            nameBlock.getPointer().setString(0, "NSConstantDictionaryEnumerator");
+            Number allocated = allocate.call(emu, base.getPointer(), nameBlock.getPointer(), 24);
+            long clsPtr = allocated == null ? 0L : allocated.longValue();
+            if (clsPtr == 0L) return objc.lookUpClass("NSConstantDictionaryEnumerator");
+            ObjcClass cls = ObjcClass.create(emu, UnidbgPointer.pointer(emu, clsPtr));
+            com.github.unidbg.memory.MemoryBlock selfTypes = emu.getMemory().malloc(32, true);
+            selfTypes.getPointer().setString(0, "@16@0:8");
+            addMethod.call(emu, cls.getPointer(), objc.registerName("nextObject"),
+                constantDictionaryEnumeratorNextObjectImp(emu), selfTypes.getPointer());
+            UnidbgPointer retSelf = constantDictionaryRetSelf(emu);
+            for (String sel : new String[]{"retain", "autorelease"}) {
+                addMethod.call(emu, cls.getPointer(), objc.registerName(sel), retSelf, selfTypes.getPointer());
+            }
+            com.github.unidbg.memory.MemoryBlock voidTypes = emu.getMemory().malloc(32, true);
+            voidTypes.getPointer().setString(0, "v16@0:8");
+            addMethod.call(emu, cls.getPointer(), objc.registerName("release"),
+                constantDictionaryRetVoid(emu), voidTypes.getPointer());
+            register.call(emu, clsPtr);
+            ObjcClass registered = objc.lookUpClass("NSConstantDictionaryEnumerator");
+            ObjcClass result = registered != null ? registered : cls;
+            constantDictionaryEnumeratorIsa = UnidbgPointer.nativeValue(result.getPointer());
+            return result;
+        } catch (Throwable ex) {
+            log.warn("[UNIDBG-TRACE][Engine#{}][CONST-SHIM] failed to register NSConstantDictionaryEnumerator: {}",
+                engineId, ex.toString());
+            return null;
+        }
+    }
+
+    private void installConstantDictionaryEnumeratorMethods(Emulator<DarwinFileIO> emu, ObjC objc, ObjcClass dictCls) {
+        if (dictCls == null || objc.respondsToSelector(dictCls, "keyEnumerator")) return;
+        Module libobjc = emu.getMemory().findModule("libobjc.A.dylib");
+        Symbol addMethod = libobjc == null ? null : libobjc.findSymbolByName("_class_addMethod", true);
+        if (addMethod == null) return;
+        com.github.unidbg.memory.MemoryBlock selfTypes = emu.getMemory().malloc(32, true);
+        selfTypes.getPointer().setString(0, "@16@0:8");
+        addMethod.call(emu, dictCls.getPointer(), objc.registerName("keyEnumerator"),
+            constantDictionaryEnumeratorFactoryImp(emu, objc, 0L), selfTypes.getPointer());
+        addMethod.call(emu, dictCls.getPointer(), objc.registerName("objectEnumerator"),
+            constantDictionaryEnumeratorFactoryImp(emu, objc, 1L), selfTypes.getPointer());
+    }
+
+    private UnidbgPointer constantDictionaryEnumeratorFactoryImp(Emulator<DarwinFileIO> emu, ObjC objc, long mode) {
+        return emu.getSvcMemory().registerSvc(new Arm64Svc("nsconstantdict_enumerator_" + mode) {
+            @Override
+            public long handle(Emulator<?> e) {
+                long dictPeer = e.getContext().getLongArg(0);
+                long isa = constantDictionaryEnumeratorIsa;
+                if (dictPeer == 0L || isa == 0L) return 0L;
+                com.github.unidbg.memory.MemoryBlock mem = emu.getMemory().malloc(32, true);
+                UnidbgPointer block = mem.getPointer();
+                block.setLong(0, isa);
+                block.setLong(8, dictPeer);
+                block.setLong(16, 0L);
+                block.setLong(24, mode);
+                long peer = UnidbgPointer.nativeValue(block);
+                constantEnumerators.put(peer, mem);
+                return peer;
+            }
+        });
+    }
+
+    private UnidbgPointer constantDictionaryEnumeratorNextObjectImp(Emulator<DarwinFileIO> emu) {
+        return emu.getSvcMemory().registerSvc(new Arm64Svc("nsconstantdict_enum_next") {
+            @Override
+            public long handle(Emulator<?> e) {
+                long selfPeer = e.getContext().getLongArg(0);
+                if (selfPeer == 0L) return 0L;
+                UnidbgPointer self = UnidbgPointer.pointer(emu, selfPeer);
+                if (self == null) return 0L;
+                long dictPeer = self.getLong(8);
+                long index = self.getLong(16);
+                long mode = self.getLong(24);
+                if (dictPeer == 0L || index < 0L) return 0L;
+                UnidbgPointer dict = UnidbgPointer.pointer(emu, dictPeer);
+                if (dict == null) return 0L;
+                long count = dict.getLong(0x10);
+                if (index >= count) return 0L;
+                long arrayPeer = dict.getLong(mode == 0L ? 0x18 : 0x20);
+                if (arrayPeer == 0L) return 0L;
+                UnidbgPointer items = UnidbgPointer.pointer(emu, arrayPeer);
+                if (items == null) return 0L;
+                self.setLong(16, index + 1L);
+                return items.getLong(index * 8L);
+            }
+        });
+    }
+
+    private void patchConstantIsaRangeToClass(Emulator<DarwinFileIO> emu, long begin, long end, int stride,
+                                              long isa, String label) {
+        try {
+            UnidbgPointer p = UnidbgPointer.pointer(emu, begin);
+            if (p == null) return;
+            long total = (end - begin) / stride;
+            int patched = 0;
+            for (long i = 0; i < total; i++) {
+                long offset = i * stride;
+                if (p.getLong(offset) == 0L) {
+                    p.setLong(offset, isa);
+                    patched++;
+                }
+            }
+            log.info("[UNIDBG-TRACE][Engine#{}][CONST-SHIM] {} range total={} patched={} isa=0x{}",
+                engineId, label, total, patched, Long.toHexString(isa));
+        } catch (Throwable ex) {
+            log.warn("[UNIDBG-TRACE][Engine#{}][CONST-SHIM] {} isa patch failed: {}", engineId, label, ex.getMessage());
+        }
+    }
+
+    private static int a64BCond(int from, int to, int cond) {
+        return ((((to - from) >> 2) & 0x7ffff) << 5) | (cond & 0xf) | 0x54000000;
+    }
+
+
+    /**
+     * 未解析的 arraydata bind 不能按统一值回填：其中混有 true/false/空数组/空字典，
+     * 因此仅记录诊断，不改写元素语义。
+     */
+    private void patchConstantElementBinds(Emulator<DarwinFileIO> emu, ObjC objc) {
+        log.debug("[UNIDBG-TRACE][Engine#{}][CONST-SHIM] arraydata bind repair disabled (ordinal unavailable)", engineId);
+    }
+
+    /** RSA/ECB/PKCS1Padding；公钥可能是 SPKI DER，也可能是 PEM 里的 PKCS#1 RSAPublicKey。 */
+    private static byte[] rsaPkcs1Encrypt(byte[] keyDer, byte[] plain) {
+        if (keyDer == null || plain == null || plain.length == 0) {
+            return null;
+        }
+        try {
+            java.security.PublicKey pub = decodeRsaPublicKey(keyDer);
+            if (pub == null) {
+                log.warn("[UNIDBG-TRACE][SEC-STUB] rsaPkcs1Encrypt: unsupported key DER len={}", keyDer.length);
+                return null;
+            }
+            javax.crypto.Cipher c = javax.crypto.Cipher.getInstance("RSA/ECB/PKCS1Padding");
+            c.init(javax.crypto.Cipher.ENCRYPT_MODE, pub);
+            return c.doFinal(plain);
+        } catch (Exception ex) {
+            log.warn("[UNIDBG-TRACE][SEC-STUB] rsaPkcs1Encrypt failed: {}", ex.toString());
+            return null;
+        }
+    }
+
+    /** SPKI 或 PKCS#1（-----BEGIN RSA PUBLIC KEY-----）公钥 DER → PublicKey。 */
+    private static java.security.PublicKey decodeRsaPublicKey(byte[] der) {
+        java.security.KeyFactory kf;
+        try {
+            kf = java.security.KeyFactory.getInstance("RSA");
+        } catch (Exception ex) {
+            return null;
+        }
+        try {
+            return kf.generatePublic(new java.security.spec.X509EncodedKeySpec(der));
+        } catch (Exception ignored) {
+            // 继续尝试 PKCS#1
+        }
+        try {
+            // PKCS#1 RSAPublicKey ::= SEQUENCE { modulus INTEGER, publicExponent INTEGER }
+            int[] pos = {0};
+            if (der.length < 4 || (der[0] & 0xff) != 0x30) {
+                return null;
+            }
+            pos[0] = 1;
+            derReadLength(der, pos);
+            if ((der[pos[0]] & 0xff) != 0x02) {
+                return null;
+            }
+            pos[0]++;
+            int modLen = derReadLength(der, pos);
+            java.math.BigInteger modulus = new java.math.BigInteger(
+                1, java.util.Arrays.copyOfRange(der, pos[0], pos[0] + modLen));
+            pos[0] += modLen;
+            if ((der[pos[0]] & 0xff) != 0x02) {
+                return null;
+            }
+            pos[0]++;
+            int expLen = derReadLength(der, pos);
+            java.math.BigInteger exponent = new java.math.BigInteger(
+                1, java.util.Arrays.copyOfRange(der, pos[0], pos[0] + expLen));
+            return kf.generatePublic(new java.security.spec.RSAPublicKeySpec(modulus, exponent));
+        } catch (Exception ex) {
+            log.warn("[UNIDBG-TRACE][SEC-STUB] decodeRsaPublicKey pkcs1 failed: {}", ex.toString());
+            return null;
+        }
+    }
+
+    /** 读 DER 长度字段，推进 pos 到内容起点，返回内容长度。 */
+    private static int derReadLength(byte[] der, int[] pos) {
+        int first = der[pos[0]++] & 0xff;
+        if ((first & 0x80) == 0) {
+            return first;
+        }
+        int n = first & 0x7f;
+        int len = 0;
+        for (int i = 0; i < n; i++) {
+            len = (len << 8) | (der[pos[0]++] & 0xff);
+        }
+        return len;
+    }
+
+    /** 把注册下发的 dtrait 公钥字符串（base64 或 PEM）解析成 DER SPKI。 */
+    private static byte[] decodePublicKeyDer(String keyText) {
+        if (keyText == null || keyText.isEmpty()) {
+            return null;
+        }
+        try {
+            String body = keyText;
+            int begin = body.indexOf("-----BEGIN");
+            if (begin >= 0) {
+                int headEnd = body.indexOf('\n', begin);
+                int end = body.indexOf("-----END", headEnd);
+                if (headEnd > 0 && end > headEnd) {
+                    body = body.substring(headEnd + 1, end);
+                }
+            }
+            body = body.replaceAll("\\s+", "");
+            byte[] der = java.util.Base64.getMimeDecoder().decode(body);
+            if (der.length > 0 && der[0] == 0x30) {
+                return der;
+            }
+            // 外层可能又是 base64(PEM 文本)
+            String text = new String(der, StandardCharsets.US_ASCII);
+            if (text.contains("BEGIN")) {
+                return decodePublicKeyDer(text);
+            }
+            return null;
+        } catch (Exception ex) {
+            log.warn("[UNIDBG-TRACE][SEC-STUB] decode public key failed: {}", ex.toString());
+            return null;
+        }
+    }
+
+
+    /** 不触发嵌套 eFunc，直接从 CFString / NSTaggedPointerString 内存布局提取 ASCII/UTF-8 文本用于诊断日志。 */
+    private static String tryReadCFStringUtf8(Emulator<DarwinFileIO> emu, long ptr) {
+        if (ptr == 0L || (ptr & 0x8000000000000000L) != 0L) {
+            return ptr == 0L ? "nil" : ("tagged:0x" + Long.toHexString(ptr));
+        }
+        try {
+            UnidbgPointer p = UnidbgPointer.pointer(emu, ptr);
+            if (p == null) return "0x" + Long.toHexString(ptr);
+            // 常见 __NSCFConstantString: +0x10 = char*, +0x18 = len
+            long dataPtr = p.getLong(0x10);
+            long len = p.getLong(0x18);
+            if (len > 0 && len < 512 && dataPtr > 0x10000L) {
+                UnidbgPointer dp = UnidbgPointer.pointer(emu, dataPtr);
+                if (dp != null) {
+                    byte[] raw = dp.getByteArray(0, (int) len);
+                    return new String(raw, StandardCharsets.UTF_8);
+                }
+            }
+            // __NSCFString (inline ASCII): +0x10 = byte len, +0x11 = chars (或 +0x18 偏移)
+            byte[] hdr = p.getByteArray(0, 64);
+            int b16 = hdr[16] & 0xFF;
+            if (b16 > 0 && b16 < 48) {
+                boolean ascii = true;
+                for (int i = 0; i < b16; i++) {
+                    int c = hdr[17 + i] & 0xFF;
+                    if (c < 0x20 || c > 0x7e) { ascii = false; break; }
+                }
+                if (ascii) {
+                    return new String(hdr, 17, b16, StandardCharsets.UTF_8);
+                }
+            }
+            // __NSCFString (not inline): +0x10 = len (or flags), +0x18 = char*
+            long p2 = p.getLong(0x18);
+            if (p2 > 0x10000L) {
+                String s2 = tryReadAsciiString(emu, p2, 256);
+                if (!s2.isEmpty()) return s2;
+            }
+        } catch (Throwable ignored) {
+        }
+        return "0x" + Long.toHexString(ptr);
+    }
+
+    private void patchUnboundGotoSlot(Emulator<DarwinFileIO> emu, long slotAddress, String symbolName) {
+        try {
+            UnidbgPointer slot = UnidbgPointer.pointer(emu, slotAddress);
+            if (slot == null) {
+                log.warn("[UNIDBG-TRACE][Engine#{}][SYM-STUB] slot 0x{} not mapped for {}",
+                    engineId, Long.toHexString(slotAddress), symbolName);
+                return;
+            }
+            long current = slot.getLong(0);
+            if (current != 0L) {
+                log.debug("[UNIDBG-TRACE][Engine#{}][SYM-STUB] slot 0x{} already bound (0x{}) for {}",
+                    engineId, Long.toHexString(slotAddress), Long.toHexString(current), symbolName);
+                return;
+            }
+            UnidbgPointer stub = emu.getSvcMemory().allocate(16, symbolName + "-stub");
+            stub.setInt(0, 0xd2800000); // mov x0, #0
+            stub.setInt(4, 0xd65f03c0); // ret
+            slot.setLong(0, stub.peer);
+            log.info("[UNIDBG-TRACE][Engine#{}][SYM-STUB] patched unbound goto slot 0x{} -> 0x{} ({})",
+                engineId, Long.toHexString(slotAddress), Long.toHexString(stub.peer), symbolName);
+        } catch (Throwable e) {
+            log.warn("[UNIDBG-TRACE][Engine#{}][SYM-STUB] failed to patch {} at 0x{}: {}",
+                engineId, symbolName, Long.toHexString(slotAddress), e.getMessage());
+        }
+    }
+
+    /**
+     * 诊断用：-Ddtrait.traceDispatch=true 时给 libdispatch 的 async/semaphore_wait 打入 trace。
+     * 背景：encryptDtraitWithType 会在 libdispatch 的 __dispatch_semaphore_wait_slow 里挂住
+     * （PC=libdispatch+0x43b0，LR=libdispatch+0xbae8），怀疑是 dispatch_async 的 block
+     * 在 unidbg 里永远不会被执行 → 信号量永远等不到。这里把 async 调用点和 wait 调用点都打出来。
+     */
+    /** -Ddtrait.traceThrow=true 时记录 libc++abi 抛出的 C++ 异常类型与消息，用于定位原生 abort。 */
+    private void installCxxThrowTraceHook(Emulator<DarwinFileIO> emu) {
+        if (!Boolean.getBoolean("dtrait.traceThrow")) {
+            return;
+        }
+        Module abi = emu.getMemory().findModule("libc++abi.dylib");
+        if (abi == null) {
+            log.warn("[UNIDBG-TRACE][Engine#{}][CXX] libc++abi.dylib not loaded", engineId);
+            return;
+        }
+        Symbol throwSym = abi.findSymbolByName("___cxa_throw", false);
+        if (throwSym == null) {
+            throwSym = abi.findSymbolByName("__cxa_throw", false);
+        }
+        if (throwSym == null) {
+            log.warn("[UNIDBG-TRACE][Engine#{}][CXX] __cxa_throw not found", engineId);
+            return;
+        }
+        IHookZz hookZz = HookZz.getInstance(emu);
+        hookZz.replace(throwSym, new ReplaceCallback() {
+            @Override
+            public HookStatus onCall(Emulator<?> e, long originFunction) {
+                long obj = e.getContext().getLongArg(0);
+                String typeName = "?";
+                String message = "?";
+                try {
+                    UnidbgPointer o = UnidbgPointer.pointer(emu, obj);
+                    if (o != null) {
+                        long vtable = o.getLong(0);
+                        UnidbgPointer vt = UnidbgPointer.pointer(emu, vtable);
+                        if (vt != null) {
+                            long ti = vt.getLong(-8);
+                            UnidbgPointer tip = UnidbgPointer.pointer(emu, ti);
+                            if (tip != null) {
+                                long namePtr = tip.getLong(8);
+                                typeName = tryReadAsciiString(emu, namePtr, 128);
+                            }
+                        }
+                        // std::runtime_error: vptr + std::string 消息（libc++ 短串位于 +0x10）
+                        message = tryReadAsciiString(emu, obj + 0x10, 128);
+                    }
+                } catch (Throwable t) {
+                    typeName = "read-failed:" + t;
+                }
+                log.info("[UNIDBG-TRACE][Engine#{}][CXX] __cxa_throw obj=0x{} type={} msg={}",
+                    engineId, Long.toHexString(obj), typeName, message);
+                try {
+                    long lr = e.getContext().getLRPointer() != null ? e.getContext().getLRPointer().peer : 0L;
+                    UnidbgPointer o = UnidbgPointer.pointer(emu, obj);
+                    StringBuilder dump = new StringBuilder();
+                    if (o != null) {
+                        byte[] head = o.getByteArray(0, 48);
+                        for (byte b : head) {
+                            dump.append(String.format("%02x", b & 0xFF));
+                        }
+                    }
+                    log.info("[UNIDBG-TRACE][Engine#{}][CXX] throw caller={} objHead={}",
+                        engineId, describeAddress(emu, lr), dump);
+                    // objc_exception_throw → __cxa_throw，obj 通常是 NSException：+0x8 name / +0x10 reason
+                    log.info("[UNIDBG-TRACE][Engine#{}][CXX] exc[0x8]={} exc[0x10]={} exc[0x18]={}",
+                        engineId,
+                        o != null ? tryReadCFStringUtf8(emu, o.getLong(8)) : "-",
+                        o != null ? tryReadCFStringUtf8(emu, o.getLong(0x10)) : "-",
+                        o != null ? tryReadCFStringUtf8(emu, o.getLong(0x18)) : "-");
+                    // 扫描栈里的返回地址，定位抛出点调用链
+                    UnidbgPointer sp = e.getContext().getStackPointer();
+                    StringBuilder chain = new StringBuilder();
+                    if (sp != null) {
+                        for (int off = 0; off < 0x600; off += 8) {
+                            long v = sp.getLong(off);
+                            if (v >= 0x100000000L && v < 0x11e000000L) {
+                                chain.append(describeAddress(emu, v)).append(" <- ");
+                                if (chain.length() > 600) break;
+                            }
+                        }
+                    }
+                    log.info("[UNIDBG-TRACE][Engine#{}][CXX] stackChain={}", engineId, chain);
+                } catch (Throwable ignored) {
+                    // 诊断日志失败不影响原生流程
+                }
+                return HookStatus.RET(e, originFunction);
+            }
+        });
+        log.info("[UNIDBG-TRACE][Engine#{}][CXX] __cxa_throw trace installed", engineId);
+    }
+
+    /**
+     * dtrait 崩溃诊断：默认关闭，-Ddtrait.traceObjc=true 时追踪少量敏感 selector。
+     * unidbg 的 objc_msgSend 入口可能由内置分发器拦截，故同时挂钩 _objc_msgSend 与 _objc_msgSend_uncached。
+     */
+    private void installObjcMessageTraceHook(Emulator<DarwinFileIO> emu, ObjC objc) {
+        if (!Boolean.getBoolean("dtrait.traceObjc")) {
+            return;
+        }
+        try {
+            Module libobjc = emu.getMemory().findModule("libobjc.A.dylib");
+            if (libobjc == null) {
+                return;
+            }
+            IHookZz hookZz = HookZz.getInstance(emu);
+            for (String symbolName : new String[]{"_objc_msgSend", "_objc_msgSend_uncached"}) {
+                Symbol symbol = libobjc.findSymbolByName(symbolName, false);
+                if (symbol == null) {
+                    continue;
+                }
+                hookZz.replace(symbol, new ReplaceCallback() {
+                    @Override
+                    public HookStatus onCall(Emulator<?> e, long originFunction) {
+                        long receiver = e.getContext().getLongArg(0);
+                        long selector = e.getContext().getLongArg(1);
+                        String sel = "?";
+                        String clsName = "?";
+                        try {
+                            UnidbgPointer s = UnidbgPointer.pointer(emu, selector);
+                            if (s != null) sel = s.getString(0);
+                            UnidbgPointer r = UnidbgPointer.pointer(emu, receiver);
+                            if (r != null) {
+                                UnidbgPointer isa = UnidbgPointer.pointer(emu, r.getLong(0));
+                                if (isa != null) clsName = tryReadAsciiString(emu, isa.getLong(0x10), 96);
+                            }
+                        } catch (Throwable ignored) { }
+                        if ("length".equals(sel) || "dataUsingEncoding:".equals(sel)
+                            || "objectAtIndex:".equals(sel) || sel.startsWith("btd_")
+                            || matchesTraceSelector(sel)
+                            || Boolean.getBoolean("dtrait.traceObjcAll")) {
+                            long lr = e.getContext().getLRPointer() != null ? e.getContext().getLRPointer().peer : 0L;
+                            log.info("[UNIDBG-TRACE][Engine#{}][OBJC-MSG] {} thread={} receiver=0x{} class={} selector={} caller={} x1=0x{} x2=0x{} x3=0x{} x4=0x{}",
+                                engineId, symbolName, Thread.currentThread().getId(), Long.toHexString(receiver), clsName, sel, describeAddress(emu, lr),
+                                Long.toHexString(e.getContext().getLongArg(1)), Long.toHexString(e.getContext().getLongArg(2)),
+                                Long.toHexString(e.getContext().getLongArg(3)), Long.toHexString(e.getContext().getLongArg(4)));
+                        }
+                        return HookStatus.RET(e, originFunction);
+                    }
+                });
+            }
+            log.info("[UNIDBG-TRACE][Engine#{}][OBJC-MSG] diagnostic hooks installed", engineId);
+        } catch (Throwable t) {
+            log.warn("[UNIDBG-TRACE][Engine#{}][OBJC-MSG] hook install failed: {}", engineId, t.getMessage());
+        }
+    }
+
+    /**
+     * 诊断用：-Ddtrait.traceObjcSelectors=foo:,bar 可把任意 selector 子串加入 OBJC-MSG 打印白名单，
+     * 便于在不改代码的情况下追某条链路（例如 badger / sinr）。
+     */
+    private boolean matchesTraceSelector(String selector) {
+        if (selector == null || selector.isEmpty()) {
+            return false;
+        }
+        String configured = System.getProperty("dtrait.traceObjcSelectors", "");
+        if (configured.isEmpty()) {
+            return false;
+        }
+        for (String part : configured.split(",")) {
+            String needle = part.trim();
+            if (!needle.isEmpty() && selector.contains(needle)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void installDispatchTraceHooks(Emulator<DarwinFileIO> emu) {
+        final boolean trace = Boolean.getBoolean("dtrait.traceDispatch");
+        // dtrait 生成的 dispatch_async + semaphore 模式是生产链路必需的（非仅诊断）：
+        // 默认开启 thread_run + forceWaitSuccess，避免容器里默认 skip 导致 encryptDtraitWithType 直接 nil，
+        // 或 thread_run 下信号丢失导致 60s 挂死。可用 -Ddtrait.dispatchDirectRun=false 显式关闭回到诊断模式。
+        final boolean directRun = !"false".equalsIgnoreCase(System.getProperty("dtrait.dispatchDirectRun", "true"));
+        final boolean forceWaitSuccess = !"false".equalsIgnoreCase(System.getProperty("dtrait.forceSemaphoreSuccess", "true"));
+        if (!trace && !directRun && !forceWaitSuccess) {
+            return;
+        }
+        try {
+            if (directRun) {
+                // unidbg 默认把 libdispatch 的 dispatch_async 变成「只返回不执行」（Result.skip）：
+                // SDK 里 dispatch_async + dispatch_semaphore_wait 的组合就会永久挂住。
+                // direct_run 在调用点同步跑 block，但会在 UniThreadDispatcher 迭代中再嵌套
+                // emulateFunction，实测触发 java.util.ConcurrentModificationException；
+                // thread_run 让 block 走独立 emulator 线程，规避嵌套（-Ddtrait.dispatchMode=thread_run）。
+                final String mode = System.getProperty("dtrait.dispatchMode", "thread_run");
+                final DispatchAsyncCallback.Result asyncResult = "thread_run".equalsIgnoreCase(mode)
+                    ? DispatchAsyncCallback.Result.thread_run
+                    : ("skip".equalsIgnoreCase(mode) ? DispatchAsyncCallback.Result.skip
+                        : DispatchAsyncCallback.Result.direct_run);
+                HookLoader.load(emu).hookDispatchAsync(new DispatchAsyncCallback() {
+                    @Override
+                    public Result canDispatch(Emulator<?> emulator, Pointer queue, Pointer function, boolean nested) {
+                        if (trace) {
+                            log.info("[UNIDBG-TRACE][Engine#{}][DISPATCH] async thread={} queue=0x{} block=0x{} nested={} -> {}",
+                                engineId, Thread.currentThread().getId(),
+                                queue != null ? Long.toHexString(UnidbgPointer.nativeValue(queue)) : "nil",
+                                function != null ? Long.toHexString(UnidbgPointer.nativeValue(function)) : "nil",
+                                nested, asyncResult);
+                        }
+                        return asyncResult;
+                    }
+                });
+                log.info("[UNIDBG-TRACE][Engine#{}][DISPATCH] dispatch_async -> {} installed", engineId, asyncResult);
+            }
+            if (trace || forceWaitSuccess) {
+                Module libdispatch = emu.getMemory().findModule("libdispatch.dylib");
+                if (libdispatch == null) {
+                    log.warn("[UNIDBG-TRACE][Engine#{}][DISPATCH] libdispatch.dylib not loaded", engineId);
+                    return;
+                }
+                IHookZz hookZz = HookZz.getInstance(emu);
+                Symbol waitSym = libdispatch.findSymbolByName("_dispatch_semaphore_wait");
+                if (waitSym != null) {
+                    hookZz.replace(waitSym, new ReplaceCallback() {
+                        @Override
+                        public HookStatus onCall(Emulator<?> e, long originFunction) {
+                            long lr = e.getContext().getLRPointer() != null ? e.getContext().getLRPointer().peer : 0L;
+                            log.info("[UNIDBG-TRACE][Engine#{}][DISPATCH] dispatch_semaphore_wait thread={} sem=0x{} timeout=0x{} caller={} forceSuccess={}",
+                                engineId, Thread.currentThread().getId(), Long.toHexString(e.getContext().getLongArg(0)),
+                                Long.toHexString(e.getContext().getLongArg(1)),
+                                describeAddress(e, lr), forceWaitSuccess);
+                            // HookStatus.RET(e, originFunction) 继续原生实现；forceWaitSuccess 时用 LR(e, 0L) 直接返回 0
+                            return forceWaitSuccess ? HookStatus.LR(e, 0L) : HookStatus.RET(e, originFunction);
+                        }
+                    });
+                }
+                if (trace) {
+                    Symbol sigSym = libdispatch.findSymbolByName("_dispatch_semaphore_signal");
+                    if (sigSym != null) {
+                        hookZz.replace(sigSym, new ReplaceCallback() {
+                            @Override
+                            public HookStatus onCall(Emulator<?> e, long originFunction) {
+                                long lr = e.getContext().getLRPointer() != null ? e.getContext().getLRPointer().peer : 0L;
+                                log.info("[UNIDBG-TRACE][Engine#{}][DISPATCH] _dispatch_semaphore_signal arg0=0x{} caller={}",
+                                    engineId,
+                                    Long.toHexString(e.getContext().getLongArg(0)),
+                                    describeAddress(e, lr));
+                                return HookStatus.RET(e, originFunction);
+                            }
+                        });
+                    }
+                }
+                log.info("[UNIDBG-TRACE][Engine#{}][DISPATCH] trace hooks installed @0x{}", engineId, Long.toHexString(libdispatch.base));
+            }
+        } catch (Throwable t) {
+            log.warn("[UNIDBG-TRACE][Engine#{}][DISPATCH] hook install failed: {}", engineId, t.getMessage());
+        }
+    }
+
+    private static String describeAddress(Emulator<?> emu, long address) {
+        Module mod = emu.getMemory().findModuleByAddress(address);
+        return mod != null
+            ? String.format("0x%x(%s+0x%x)", address, mod.name, address - mod.base)
+            : String.format("0x%x(unmapped)", address);
+    }
+
     private void installObjcTelemetryBypasses(Emulator<DarwinFileIO> emu, ObjC objc) {
         installModernFoundationShims(emu, objc);
         try {
@@ -586,6 +1843,629 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         }
     }
 
+    /**
+     * dtrait 的 dispatch_async block 里用到字节内部的 btd_* 分类方法（实现不在 IPA 任何已加载模块中）。
+     * 这里给 Foundation 集合类补上等价的实现：btd_xxx: → 原生 xxx:，nil 参数直接忽略。
+     */
+    private void installBtdCategoryShims(Emulator<DarwinFileIO> emu, ObjC objc) {
+        if (Boolean.getBoolean("dtrait.skipBtdShims")) {
+            log.info("[UNIDBG-TRACE][Engine#{}][BTD-SHIM] skipped by dtrait.skipBtdShims=true", engineId);
+            return;
+        }
+        try {
+            Module libobjc = emu.getMemory().findModule("libobjc.A.dylib");
+            Symbol classAddMethod = libobjc != null ? libobjc.findSymbolByName("_class_addMethod") : null;
+            if (classAddMethod == null) {
+                return;
+            }
+            // 数值型 btd getter 的取值必须走 _objc_msgSend 按对象真实类分发：
+            // 配置里的数值既可能是 NSNumber 也可能是 NSString（JSON 里的 "3"），
+            // 直接按 NSNumber 的 IMP 调用会在 NSString 实例上读到错误的内部布局并崩溃。
+            Symbol objcMsgSend = libobjc.findSymbolByName("_objc_msgSend", false);
+            if (objcMsgSend == null) {
+                log.warn("[UNIDBG-TRACE][Engine#{}][BTD-SHIM] _objc_msgSend not resolvable, numeric btd getters disabled", engineId);
+            }
+            ObjcClass mutableArrayCls = objc.lookUpClass("NSMutableArray");
+            ObjcClass arrayMCls = objc.lookUpClass("__NSArrayM");
+            UnidbgPointer addObjectImp = arrayMCls != null
+                ? objc.getMethodImplementation(arrayMCls, "addObject:")
+                : null;
+            if (mutableArrayCls == null || addObjectImp == null) {
+                log.warn("[UNIDBG-TRACE][Engine#{}][BTD-SHIM] NSMutableArray/__NSArrayM addObject: not resolvable", engineId);
+                return;
+            }
+            // ARM64 stub: cbz x2, +16 ; ldr x16,[pc,#20] ; br x16 ; nop ; ret ; nop ; .quad addObjectImp
+            boolean noop = Boolean.getBoolean("dtrait.btdAddObjectNoop");
+            UnidbgPointer stub = emu.getSvcMemory().allocate(32, "btd_addObject-_shim");
+            if (noop) {
+                stub.setInt(0, 0xd2800000); // mov x0, #0
+                stub.setInt(4, 0xd65f03c0); // ret
+            } else {
+                stub.setInt(0, 0xb4000082); // cbz x2, +16 (参数为 nil 直接返回)
+                stub.setInt(4, 0x580000b0); // ldr x16, [pc, #20] -> 0x18 (Rt=x16=16, imm19=5)
+                stub.setInt(8, 0xd61f0200); // br x16
+                stub.setInt(12, 0xd503201f); // nop
+                stub.setInt(16, 0xd65f03c0); // ret
+                stub.setInt(20, 0xd503201f); // nop (8 字节对齐填充)
+                stub.setLong(24, addObjectImp.peer);
+            }
+
+            com.sun.jna.Pointer sel = objc.registerName("btd_addObject:");
+            com.github.unidbg.memory.MemoryBlock typesBlock = emu.getMemory().malloc(16, true);
+            typesBlock.getPointer().setString(0, "v24@0:8@16");
+            int added = classAddMethod.call(emu, mutableArrayCls.getPointer(), sel, stub, typesBlock.getPointer()).intValue();
+            log.info("[UNIDBG-TRACE][Engine#{}][BTD-SHIM] Added -[NSMutableArray btd_addObject:] -> __NSArrayM.addObject: 0x{} (added={})",
+                engineId, Long.toHexString(addObjectImp.peer), added);
+
+            // NSDictionary btd_*ValueForKey: 分类方法：对象型真实转发 -objectForKey:（缺失回退 default/nil），
+            // 数值型再调用一次 NSNumber 取值方法；恒返 0/default 的空桩会把 dtraitFields 读成 {}。
+            // 注意：必须同时注册到字典类簇的具体类上。SDK 解析配置时的容器往往是
+            // __NSCFDictionary/__NSDictionaryM（桥接/JSON 反序列化产物），只注册 NSDictionary
+            // 在部分运行时里查不到分类方法，会抛 unrecognized selector 直接 abort 模拟器。
+            // 另外 IMP 必须逐类解析：把 __NSDictionaryM 的 objectForKey: IMP 拿去调用
+            // __NSCFDictionary 实例会读到错误的内部结构（实测 CoreFoundation 内 mem_read 崩溃）。
+            com.github.unidbg.memory.MemoryBlock oneArgTypes = emu.getMemory().malloc(16, true);
+            oneArgTypes.getPointer().setString(0, "@24@0:8@16");
+            com.github.unidbg.memory.MemoryBlock defTypes = emu.getMemory().malloc(16, true);
+            defTypes.getPointer().setString(0, "@32@0:8@16@24");
+            long objectForKeySel = UnidbgPointer.nativeValue(objc.registerName("objectForKey:"));
+            int registered = 0;
+            for (String className : new String[]{"NSDictionary", "__NSCFDictionary", "__NSDictionaryM",
+                "__NSDictionaryI", "NSMutableDictionary"}) {
+                ObjcClass dictCls = objc.lookUpClass(className);
+                if (dictCls == null) {
+                    continue;
+                }
+                UnidbgPointer classObjectForKeyImp = objc.getMethodImplementation(dictCls, "objectForKey:");
+                if (classObjectForKeyImp == null) {
+                    log.warn("[UNIDBG-TRACE][Engine#{}][BTD-SHIM] -[{} objectForKey:] not resolvable, skip btd getters",
+                        engineId, className);
+                    continue;
+                }
+                UnidbgPointer objWithDefault = buildBtdDictObjectStub(emu, classObjectForKeyImp.peer, objectForKeySel, true);
+                UnidbgPointer objNoDefault = buildBtdDictObjectStub(emu, classObjectForKeyImp.peer, objectForKeySel, false);
+                Map<String, UnidbgPointer> numberStubs = objcMsgSend == null ? java.util.Collections.emptyMap()
+                    : buildBtdNumberForKeyStubs(emu, objcMsgSend.getAddress(), classObjectForKeyImp.peer, objectForKeySel);
+                for (String sName : new String[]{
+                    "btd_dictionaryValueForKey:",
+                    "btd_stringValueForKey:",
+                    "btd_arrayValueForKey:",
+                    "btd_numberValueForKey:",
+                    "btd_objectForKey:"
+                }) {
+                    classAddMethod.call(emu, dictCls.getPointer(), objc.registerName(sName), objNoDefault, oneArgTypes.getPointer());
+                }
+                for (String sName : new String[]{
+                    "btd_dictionaryValueForKey:default:",
+                    "btd_stringValueForKey:default:",
+                    "btd_arrayValueForKey:default:",
+                    "btd_numberValueForKey:default:",
+                    "btd_objectForKey:default:"
+                }) {
+                    classAddMethod.call(emu, dictCls.getPointer(), objc.registerName(sName), objWithDefault, defTypes.getPointer());
+                }
+                for (String[] spec : BTD_NUMBER_KEY_SPECS) {
+                    UnidbgPointer numStub = numberStubs.get(spec[0]);
+                    if (numStub == null) {
+                        continue;
+                    }
+                    com.github.unidbg.memory.MemoryBlock types = emu.getMemory().malloc(16, true);
+                    types.getPointer().setString(0, spec[2]);
+                    registered += classAddMethod.call(emu, dictCls.getPointer(), objc.registerName(spec[0]),
+                        numStub, types.getPointer()).intValue();
+                }
+            }
+            log.info("[UNIDBG-TRACE][Engine#{}][BTD-SHIM] Added NSDictionary btd_*ValueForKey passthrough (registered={})",
+                engineId, registered);
+
+            // NSArray btd_objectAtIndex: / btd_objectAtIndex:class: -> -objectAtIndex:
+            installBtdArrayObjectAtIndexShims(emu, objc, libobjc);
+
+            // 字符串类上的 btd_*ValueForKey: 取值为 0（配置里可能出现字符串形态的数值字段）
+            UnidbgPointer retZeroStub = emu.getSvcMemory().allocate(16, "btd_str_num_zero");
+            retZeroStub.setInt(0, 0xd2800000); // mov x0, #0
+            retZeroStub.setInt(4, 0xd65f03c0); // ret
+
+            // 字符串类上的 btd_*ValueForKey: 取值为 0（配置里可能出现字符串形态的数值字段）
+            for (String className : new String[]{"NSString", "__NSCFString", "__NSCFConstantString", "NSMutableString"}) {
+                ObjcClass strCls = objc.lookUpClass(className);
+                if (strCls == null) {
+                    continue;
+                }
+                for (String sName : new String[]{
+                    "btd_boolValueForKey:",
+                    "btd_intValueForKey:",
+                    "btd_integerValueForKey:",
+                    "btd_longLongValueForKey:",
+                    "btd_longValueForKey:",
+                    "btd_doubleValueForKey:",
+                    "btd_floatValueForKey:"
+                }) {
+                    classAddMethod.call(emu, strCls.getPointer(), objc.registerName(sName), retZeroStub, oneArgTypes.getPointer());
+                }
+            }
+
+            // +[UIDevice btd_platformString] 类方法：字节内部的分类方法，无实现时会让
+            // dtrait handleCollectGF 的 async 采集块直接报 unrecognized selector 崩溃，
+            // 采集永远返回空。HAR 真机是 iPhone13,2（build_common_params 的 doubao_device_type），
+            // 用 -Ddtrait.platformString 覆盖成其他机型。
+            ObjcClass uiDeviceCls = objc.lookUpClass("UIDevice");
+            if (uiDeviceCls != null) {
+                String platform = System.getProperty("dtrait.platformString",
+                    DoubaoV16RequestSupport.DEFAULT_DEVICE_MODEL);
+                com.github.unidbg.ios.objc.NSString platformStr = objc.newString(platform);
+                ObjcClass uiDeviceMeta = uiDeviceCls.getMeta();
+                long uiDeviceMetaPeer = uiDeviceMeta != null ? UnidbgPointer.nativeValue(uiDeviceMeta.getPointer()) : 0L;
+                if (uiDeviceMetaPeer != 0L && platformStr != null) {
+                UnidbgPointer retPlatform = emu.getSvcMemory().allocate(24, "btd_platform_string");
+                retPlatform.setInt(0, 0x58000040); // ldr x0, [pc, #8]
+                retPlatform.setInt(4, 0xd65f03c0); // ret
+                retPlatform.setLong(8, UnidbgPointer.nativeValue(platformStr.getPointer()));
+                com.github.unidbg.memory.MemoryBlock noArgTypesUi = emu.getMemory().malloc(16, true);
+                noArgTypesUi.getPointer().setString(0, "@16@0:8");
+                int addedPlatform = classAddMethod.call(emu, uiDeviceMetaPeer,
+                    objc.registerName("btd_platformString"), retPlatform, noArgTypesUi.getPointer()).intValue();
+                log.info("[UNIDBG-TRACE][Engine#{}][BTD-SHIM] Added +[UIDevice btd_platformString] -> {} (added={})",
+                    engineId, platform, addedPlatform);
+                } else {
+                    log.warn("[UNIDBG-TRACE][Engine#{}][BTD-SHIM] UIDevice metaclass unavailable, btd_platformString not installed", engineId);
+                }
+            }
+
+            // 原生 -[__NSDictionaryM setObject:forKey:] 对象为 nil 时抛
+            // NSInvalidArgumentException；dtrait 采集块直接调原生方法（绕过上面的
+            // btd_setObject:forKey: nil 检查桩）时会因此 abort 整个采集。HookZz 拦一下：
+            // x2(obj) 或 x3(key) 为 nil 时直接返回（void），其余照常执行原实现。
+            try {
+                IHookZz hookZzDict = HookZz.getInstance(emu);
+                for (String dictImplName : new String[]{"__NSDictionaryM", "__NSCFDictionary"}) {
+                    ObjcClass dictImplCls = objc.lookUpClass(dictImplName);
+                    if (dictImplCls == null) {
+                        continue;
+                    }
+                    UnidbgPointer setObjImp2 = objc.getMethodImplementation(dictImplCls, "setObject:forKey:");
+                    if (setObjImp2 == null || setObjImp2.peer == 0L) {
+                        continue;
+                    }
+                    hookZzDict.replace(setObjImp2.peer, new ReplaceCallback() {
+                        @Override
+                        public HookStatus onCall(Emulator<?> e, long originFunction) {
+                            long objArg = e.getContext().getLongArg(2);
+                            long keyArg = e.getContext().getLongArg(3);
+                            if (objArg == 0L || keyArg == 0L) {
+                                if (Boolean.getBoolean("dtrait.traceDispatch")) {
+                                    log.info("[UNIDBG-TRACE][Engine#{}][BTD-SHIM] dropped nil setObject:forKey: obj=0x{} key=0x{}",
+                                        engineId, Long.toHexString(objArg), Long.toHexString(keyArg));
+                                }
+                                return HookStatus.LR(e, 0L);
+                            }
+                            return HookStatus.RET(e, originFunction);
+                        }
+                    });
+                    log.info("[UNIDBG-TRACE][Engine#{}][BTD-SHIM] nil-guarded -[{} setObject:forKey:] @ 0x{}",
+                        engineId, dictImplName, Long.toHexString(setObjImp2.peer));
+                }
+            } catch (Throwable t) {
+                log.warn("[UNIDBG-TRACE][Engine#{}][BTD-SHIM] nil-guard setObject:forKey: failed: {}", engineId, t.getMessage());
+            }
+
+            ObjcClass dictCls = objc.lookUpClass("NSDictionary");
+            if (dictCls != null) {
+                // btd_jsonStringEncoded / btd_jsonStringEncoded: -> 返回 "{}" NSString 常量指针
+                com.github.unidbg.ios.objc.NSString emptyJsonObj = objc.newString("{}");
+                if (emptyJsonObj != null) {
+                    UnidbgPointer retEmptyJson = emu.getSvcMemory().allocate(24, "btd_json_empty_obj");
+                    retEmptyJson.setInt(0, 0x58000040); // ldr x0, [pc, #8] -> offset 8? 0+8=8
+                    retEmptyJson.setInt(4, 0xd65f03c0); // ret
+                    retEmptyJson.setLong(8, UnidbgPointer.nativeValue(emptyJsonObj.getPointer()));
+                    com.github.unidbg.memory.MemoryBlock noArgTypes = emu.getMemory().malloc(16, true);
+                    noArgTypes.getPointer().setString(0, "@16@0:8");
+                    classAddMethod.call(emu, dictCls.getPointer(), objc.registerName("btd_jsonStringEncoded"), retEmptyJson, noArgTypes.getPointer());
+                    classAddMethod.call(emu, dictCls.getPointer(), objc.registerName("btd_jsonStringEncoded:"), retEmptyJson, oneArgTypes.getPointer());
+                    classAddMethod.call(emu, dictCls.getPointer(), objc.registerName("btd_jsonStringPrettyEncoded"), retEmptyJson, noArgTypes.getPointer());
+                    ObjcClass arrCls = objc.lookUpClass("NSArray");
+                    if (arrCls != null) {
+                        com.github.unidbg.ios.objc.NSString emptyJsonArr = objc.newString("[]");
+                        UnidbgPointer retEmptyArr = emu.getSvcMemory().allocate(24, "btd_json_empty_arr");
+                        retEmptyArr.setInt(0, 0x58000040); // ldr x0, [pc, #8]
+                        retEmptyArr.setInt(4, 0xd65f03c0); // ret
+                        retEmptyArr.setLong(8, UnidbgPointer.nativeValue(emptyJsonArr.getPointer()));
+                        classAddMethod.call(emu, arrCls.getPointer(), objc.registerName("btd_jsonStringEncoded"), retEmptyArr, noArgTypes.getPointer());
+                        classAddMethod.call(emu, arrCls.getPointer(), objc.registerName("btd_jsonStringEncoded:"), retEmptyArr, oneArgTypes.getPointer());
+                    }
+                }
+                log.info("[UNIDBG-TRACE][Engine#{}][BTD-SHIM] Added NSDictionary btd_*ValueForKey & btd_jsonStringEncoded shims", engineId);
+            }
+
+            // NSMutableDictionary btd_setObject:forKey: -> __NSDictionaryM.setObject:forKey: (x2==nil || x3==nil 时忽略)
+            ObjcClass mutableDictCls = objc.lookUpClass("NSMutableDictionary");
+            ObjcClass dictMCls = objc.lookUpClass("__NSDictionaryM");
+            UnidbgPointer setObjImp = dictMCls != null ? objc.getMethodImplementation(dictMCls, "setObject:forKey:") : null;
+            if (mutableDictCls != null && setObjImp != null) {
+                // cbz x2, +20 (offset 20: ret)
+                // cbz x3, +16 (offset 20: ret)
+                // ldr x16, [pc, #16] -> offset 24
+                // br x16
+                // nop
+                // ret
+                // .quad setObjImp
+                UnidbgPointer setStub = emu.getSvcMemory().allocate(32, "btd_setObject_forKey_shim");
+                setStub.setInt(0, 0xb40000a2); // cbz x2, +20 (-> 0x14)
+                setStub.setInt(4, 0xb4000083); // cbz x3, +16 (-> 0x14)
+                setStub.setInt(8, 0x58000090); // ldr x16, [pc, #16] (-> 0x18)
+                setStub.setInt(12, 0xd61f0200); // br x16
+                setStub.setInt(16, 0xd503201f); // nop
+                setStub.setInt(20, 0xd65f03c0); // ret
+                setStub.setLong(24, setObjImp.peer);
+
+                com.github.unidbg.memory.MemoryBlock setTypes = emu.getMemory().malloc(16, true);
+                setTypes.getPointer().setString(0, "v32@0:8@16@24");
+                classAddMethod.call(emu, mutableDictCls.getPointer(), objc.registerName("btd_setObject:forKey:"), setStub, setTypes.getPointer());
+                classAddMethod.call(emu, mutableDictCls.getPointer(), objc.registerName("btd_setValue:forKey:"), setStub, setTypes.getPointer());
+                log.info("[UNIDBG-TRACE][Engine#{}][BTD-SHIM] Added -[NSMutableDictionary btd_setObject:forKey:] -> 0x{}",
+                    engineId, Long.toHexString(setObjImp.peer));
+            }
+
+            // NSObject btd_attachObject:forKey:[isWeak:] / btd_getAttachedObjectForKey:[isWeak:]
+            // FlowBasicDynamic.framework 未加载；通过 libobjc 的 objc_setAssociatedObject / objc_getAssociatedObject 实现。
+            ObjcClass nsObjectCls = objc.lookUpClass("NSObject");
+            com.github.unidbg.Symbol setAssocSym = libobjc.findSymbolByName("_objc_setAssociatedObject", true);
+            com.github.unidbg.Symbol getAssocSym = libobjc.findSymbolByName("_objc_getAssociatedObject", true);
+            com.github.unidbg.Symbol msgSendSym = libobjc.findSymbolByName("_objc_msgSend", true);
+            if (nsObjectCls != null && setAssocSym != null && getAssocSym != null && msgSendSym != null) {
+                long hashSel = ((UnidbgPointer) objc.registerName("hash")).peer;
+                long msgSendPeer = msgSendSym.getAddress();
+                // attach: (x0=self, x1=_cmd, x2=value, x3=key[, x4=isWeak])
+                // stp x29, x30, [sp, #-32]!; stp x19, x20, [sp, #16]; mov x19, x0; mov x20, x2;
+                // cbz x3, done; mov x0, x3; ldr x1, hashSel; ldr x16, msgSend; blr x16;
+                // mov x1, x0; mov x0, x19; mov x2, x20; mov w3, #0x301; ldr x16, setAssoc; blr x16;
+                // done: ldp x19, x20, [sp, #16]; ldp x29, x30, [sp], #32; ret
+                UnidbgPointer attachStub = emu.getSvcMemory().allocate(112, "btd_attachObject_shim");
+                int[] attachCode = {
+                    0xa9be7bfd, // 0x00: stp x29, x30, [sp, #-32]!
+                    0xa90153f3, // 0x04: stp x19, x20, [sp, #16]
+                    0xaa0003f3, // 0x08: mov x19, x0
+                    0xaa0203f4, // 0x0c: mov x20, x2
+                    0xb4000183, // 0x10: cbz x3, +48 (-> 0x40)
+                    0xaa0303e0, // 0x14: mov x0, x3
+                    0x580001c1, // 0x18: ldr x1, [pc, #56] (-> 0x50: hashSel)
+                    0x580001f0, // 0x1c: ldr x16, [pc, #60] (-> 0x58: msgSendPeer)
+                    0xd63f0200, // 0x20: blr x16
+                    0xaa0003e1, // 0x24: mov x1, x0
+                    0xaa1303e0, // 0x28: mov x0, x19
+                    0xaa1403e2, // 0x2c: mov x2, x20
+                    0x52806023, // 0x30: mov w3, #0x301
+                    0x58000170, // 0x34: ldr x16, [pc, #44] (-> 0x60: setAssocPeer)
+                    0xd63f0200, // 0x38: blr x16
+                    0xd503201f, // 0x3c: nop
+                    0xa94153f3, // 0x40: ldp x19, x20, [sp, #16]
+                    0xa8c27bfd, // 0x44: ldp x29, x30, [sp], #32
+                    0xd65f03c0, // 0x48: ret
+                    0xd503201f  // 0x4c: nop
+                };
+                for (int i = 0; i < attachCode.length; i++) {
+                    attachStub.setInt(i * 4L, attachCode[i]);
+                }
+                attachStub.setLong(0x50, hashSel);
+                attachStub.setLong(0x58, msgSendPeer);
+                attachStub.setLong(0x60, setAssocSym.getAddress());
+
+                // getAttached: (x0=self, x1=_cmd, x2=key[, x3=isWeak]) -> x0=associated object
+                UnidbgPointer getAttachStub = emu.getSvcMemory().allocate(112, "btd_getAttachedObject_shim");
+                int[] getAttachCode = {
+                    0xa9be7bfd, // 0x00: stp x29, x30, [sp, #-32]!
+                    0xa90153f3, // 0x04: stp x19, x20, [sp, #16]
+                    0xaa0003f3, // 0x08: mov x19, x0
+                    0xd2800000, // 0x0c: mov x0, #0
+                    0xb4000162, // 0x10: cbz x2, +44 (-> 0x3c)
+                    0xaa0203e0, // 0x14: mov x0, x2
+                    0x580001c1, // 0x18: ldr x1, [pc, #56] (-> 0x50: hashSel)
+                    0x580001f0, // 0x1c: ldr x16, [pc, #60] (-> 0x58: msgSendPeer)
+                    0xd63f0200, // 0x20: blr x16
+                    0xaa0003e1, // 0x24: mov x1, x0
+                    0xaa1303e0, // 0x28: mov x0, x19
+                    0x580001b0, // 0x2c: ldr x16, [pc, #52] (-> 0x60: getAssocPeer)
+                    0xd63f0200, // 0x30: blr x16
+                    0xd503201f, // 0x34: nop
+                    0xd503201f, // 0x38: nop
+                    0xa94153f3, // 0x3c: ldp x19, x20, [sp, #16]
+                    0xa8c27bfd, // 0x40: ldp x29, x30, [sp], #32
+                    0xd65f03c0, // 0x44: ret
+                    0xd503201f, // 0x48: nop
+                    0xd503201f  // 0x4c: nop
+                };
+                for (int i = 0; i < getAttachCode.length; i++) {
+                    getAttachStub.setInt(i * 4L, getAttachCode[i]);
+                }
+                getAttachStub.setLong(0x50, hashSel);
+                getAttachStub.setLong(0x58, msgSendPeer);
+                getAttachStub.setLong(0x60, getAssocSym.getAddress());
+
+                com.github.unidbg.memory.MemoryBlock attachTypes = emu.getMemory().malloc(32, true);
+                attachTypes.getPointer().setString(0, "v32@0:8@16@24");
+                attachTypes.getPointer().setString(16, "@24@0:8@16");
+                classAddMethod.call(emu, nsObjectCls.getPointer(), objc.registerName("btd_attachObject:forKey:"), attachStub, attachTypes.getPointer());
+                classAddMethod.call(emu, nsObjectCls.getPointer(), objc.registerName("btd_attachObject:forKey:isWeak:"), attachStub, attachTypes.getPointer());
+                classAddMethod.call(emu, nsObjectCls.getPointer(), objc.registerName("btd_getAttachedObjectForKey:"), getAttachStub, attachTypes.getPointer().share(16));
+                classAddMethod.call(emu, nsObjectCls.getPointer(), objc.registerName("btd_getAttachedObjectForKey:isWeak:"), getAttachStub, attachTypes.getPointer().share(16));
+                log.info("[UNIDBG-TRACE][Engine#{}][BTD-SHIM] Added -[NSObject btd_attachObject:forKey:] & btd_getAttachedObjectForKey: shims", engineId);
+            }
+        } catch (Throwable e) {
+            log.warn("[UNIDBG-TRACE][Engine#{}][BTD-SHIM-WARN] {}", engineId, e.getMessage());
+        }
+    }
+
+    /**
+     * btd_*ValueForKey: 数值型 getter 规格表：{selector, NSNumber 取值 selector, ObjC 类型编码}。
+     */
+    private static final String[][] BTD_NUMBER_KEY_SPECS = {
+        {"btd_boolValueForKey:", "boolValue", "B24@0:8@16"},
+        {"btd_boolValueForKey:default:", "boolValue", "B32@0:8@16B24"},
+        {"btd_intValueForKey:", "intValue", "i24@0:8@16"},
+        {"btd_intValueForKey:default:", "intValue", "i32@0:8@16i24"},
+        {"btd_integerValueForKey:", "integerValue", "q24@0:8@16"},
+        {"btd_integerValueForKey:default:", "integerValue", "q32@0:8@16q24"},
+        {"btd_longValueForKey:", "longValue", "q24@0:8@16"},
+        {"btd_longValueForKey:default:", "longValue", "q32@0:8@16q24"},
+        {"btd_longlongValueForKey:", "longLongValue", "q24@0:8@16"},
+        {"btd_longLongValueForKey:default:", "longLongValue", "q32@0:8@16q24"},
+        {"btd_unsignedIntValueForKey:", "unsignedIntValue", "I24@0:8@16"},
+        {"btd_unsignedIntValueForKey:default:", "unsignedIntValue", "I32@0:8@"},
+        {"btd_unsignedIntegerValueForKey:", "unsignedIntegerValue", "Q24@0:8@16"},
+        {"btd_unsignedIntegerValueForKey:default:", "unsignedIntegerValue", "Q32@0:8@16Q24"},
+        {"btd_unsignedLongValueForKey:default:", "unsignedLongValue", "Q32@0:8@16Q24"},
+        {"btd_unsignedLongLongValueForKey:default:", "unsignedLongLongValue", "Q32@0:8@16Q24"},
+        {"btd_doubleValueForKey:", "doubleValue", "d24@0:8@16"},
+        {"btd_doubleValueForKey:default:", "doubleValue", "d32@0:8@16d24"},
+        {"btd_floatValueForKey:", "floatValue", "f24@0:8@16"},
+        {"btd_floatValueForKey:default:", "floatValue", "f32@0:8@16f24"}
+    };
+
+    private static int a64LdrLiteral(int rt, int instrOffset, int literalOffset) {
+        return 0x58000000 | (((literalOffset - instrOffset) / 4) << 5) | (rt & 0x1f);
+    }
+
+    private static int a64Cbnz(int rt, int instrOffset, int targetOffset) {
+        return 0xb5000000 | (((targetOffset - instrOffset) / 4) << 5) | (rt & 0x1f);
+    }
+
+    private static int a64B(int instrOffset, int targetOffset) {
+        return 0x14000000 | (((targetOffset - instrOffset) / 4) & 0x3ffffff);
+    }
+
+    /**
+     * 生成 btd_*ValueForKey:[default:] 对象型 getter 的 ARM64 桩：
+     * <pre>
+     *   sub sp, sp, #32 ; str x30,[sp,#16] ; [str x3,[sp,#24]]
+     *   ldr x16,=objectForKey:IMP ; ldr x1,="objectForKey:" ; blr x16
+     *   [ldr x3,[sp,#24]] ; ldr x30,[sp,#16] ; add sp,sp,#32
+     *   cbnz x0, +8 ; mov x0, x3|#0 ; ret
+     * </pre>
+     * 即键存在时返回真实对象，缺失时返回 default 或 nil（而非恒返 0）。
+     */
+    private UnidbgPointer buildBtdDictObjectStub(Emulator<DarwinFileIO> emu, long impPeer, long selPeer,
+                                                 boolean withDefault) {
+        UnidbgPointer stub = emu.getSvcMemory().allocate(64, withDefault ? "btd_dict_obj_def" : "btd_dict_obj");
+        int o = 0;
+        stub.setInt(o, 0xd10083ff); o += 4; // sub sp, sp, #32
+        stub.setInt(o, 0xf9000bfe); o += 4; // str x30, [sp, #16]
+        if (withDefault) {
+            stub.setInt(o, 0xf9000fe3); o += 4; // str x3, [sp, #24]
+        }
+        int ldrImp = o; stub.setInt(o, 0); o += 4;
+        int ldrSel = o; stub.setInt(o, 0); o += 4;
+        stub.setInt(o, 0xd63f0200); o += 4; // blr x16
+        if (withDefault) {
+            stub.setInt(o, 0xf9400fe3); o += 4; // ldr x3, [sp, #24]
+        }
+        stub.setInt(o, 0xf9400bfe); o += 4; // ldr x30, [sp, #16]
+        stub.setInt(o, 0x910083ff); o += 4; // add sp, sp, #32
+        int cbnz = o; stub.setInt(o, 0); o += 4;
+        stub.setInt(o, withDefault ? 0xaa0303e0 : 0xd2800000); o += 4; // mov x0, x3 / mov x0, #0
+        stub.setInt(o, 0xd65f03c0); o += 4; // ret
+        int litImp = o; o += 8;
+        int litSel = o; o += 8;
+        stub.setInt(ldrImp, a64LdrLiteral(16, ldrImp, litImp));
+        stub.setInt(ldrSel, a64LdrLiteral(1, ldrSel, litSel));
+        stub.setInt(cbnz, a64Cbnz(0, cbnz, cbnz + 8));
+        stub.setLong(litImp, impPeer);
+        stub.setLong(litSel, selPeer);
+        return stub;
+    }
+
+    /**
+     * btd_*ValueForKey: 数值型 getter 分发用的 selector 名。
+     * 统一映射到 NSString/NSNumber 都实现的取值方法，再经 _objc_msgSend 按真实类分发。
+     */
+    private static String btdNumberDispatchSelector(String valueSelector) {
+        switch (valueSelector) {
+            case "longValue":
+            case "unsignedLongValue":
+            case "unsignedLongLongValue":
+                return "longLongValue";
+            case "unsignedIntValue":
+                return "intValue";
+            case "unsignedIntegerValue":
+                return "integerValue";
+            default:
+                return valueSelector;
+        }
+    }
+
+    /**
+     * 生成数值型 btd_*ValueForKey:[default:] 的 ARM64 桩：键存在时把对象交给 NSNumber 的取值方法，
+     * 缺失时返回 default。所有 selector 的桩在此一次性建好，供各字典类簇共用。
+     */
+    private Map<String, UnidbgPointer> buildBtdNumberForKeyStubs(Emulator<DarwinFileIO> emu, long msgSendPeer,
+                                                                long objImpPeer, long objSelPeer) {
+        Map<String, UnidbgPointer> stubs = new LinkedHashMap<>();
+        for (String[] spec : BTD_NUMBER_KEY_SPECS) {
+            String dispatchSelector = btdNumberDispatchSelector(spec[1]);
+            long valueSel = UnidbgPointer.nativeValue(ObjC.getInstance(emu).registerName(dispatchSelector));
+            boolean withDefault = spec[0].endsWith(":default:");
+            stubs.put(spec[0], buildBtdDictNumberStub(emu, objImpPeer, objSelPeer, msgSendPeer, valueSel, withDefault));
+        }
+        return stubs;
+    }
+
+    private UnidbgPointer buildBtdDictNumberStub(Emulator<DarwinFileIO> emu, long objImpPeer, long objSelPeer,
+                                                  long valueImpPeer, long valueSelPeer, boolean withDefault) {
+        UnidbgPointer stub = emu.getSvcMemory().allocate(96, "btd_dict_num");
+        int o = 0;
+        stub.setInt(o, 0xd10083ff); o += 4; // sub sp, sp, #32
+        stub.setInt(o, 0xf9000bfe); o += 4; // str x30, [sp, #16]
+        if (withDefault) {
+            stub.setInt(o, 0xf9000fe3); o += 4; // str x3, [sp, #24]
+        }
+        int ldrObjImp = o; stub.setInt(o, 0); o += 4;
+        int ldrObjSel = o; stub.setInt(o, 0); o += 4;
+        stub.setInt(o, 0xd63f0200); o += 4; // blr x16 -> objectForKey:
+        int cbnz = o; stub.setInt(o, 0); o += 4;
+        if (withDefault) {
+            stub.setInt(o, 0xf9400fe3); o += 4; // ldr x3, [sp, #24]
+        }
+        stub.setInt(o, withDefault ? 0xaa0303e0 : 0xd2800000); o += 4; // mov x0, x3 / mov x0, #0
+        int bEpilogue = o; stub.setInt(o, 0); o += 4;
+        int lookupOk = o;
+        int ldrValImp = o; stub.setInt(o, 0); o += 4;
+        int ldrValSel = o; stub.setInt(o, 0); o += 4;
+        stub.setInt(o, 0xd63f0200); o += 4; // blr x16 -> -[NSNumber xxxValue]
+        int epilogue = o;
+        stub.setInt(o, 0xf9400bfe); o += 4; // ldr x30, [sp, #16]
+        stub.setInt(o, 0x910083ff); o += 4; // add sp, sp, #32
+        stub.setInt(o, 0xd65f03c0); o += 4; // ret
+        int litObjImp = o; o += 8;
+        int litObjSel = o; o += 8;
+        int litValImp = o; o += 8;
+        int litValSel = o; o += 8;
+        stub.setInt(ldrObjImp, a64LdrLiteral(16, ldrObjImp, litObjImp));
+        stub.setInt(ldrObjSel, a64LdrLiteral(1, ldrObjSel, litObjSel));
+        stub.setInt(ldrValImp, a64LdrLiteral(16, ldrValImp, litValImp));
+        stub.setInt(ldrValSel, a64LdrLiteral(1, ldrValSel, litValSel));
+        stub.setInt(cbnz, a64Cbnz(0, cbnz, lookupOk));
+        stub.setInt(bEpilogue, a64B(bEpilogue, epilogue));
+        stub.setLong(litObjImp, objImpPeer);
+        stub.setLong(litObjSel, objSelPeer);
+        stub.setLong(litValImp, valueImpPeer);
+        stub.setLong(litValSel, valueSelPeer);
+        return stub;
+    }
+
+    /**
+     * NSArray/NSMutableArray 的 btd_objectAtIndex:[class:] 分类方法：转发到 -objectAtIndex:。
+     *
+     * 踩过的坑：
+     * 1) 不能把某个具体类的 objectAtIndex: IMP 挂到别的类簇类上（__NSArrayI/__NSArrayM 内部布局不同，会读到野指针）；
+     * 2) 只注册固定类名不够——JSON 反序列化产物可能是 __NSCFArray，未注册时直接抛 unrecognized selector；
+     * 3) unidbg 的 libobjc 不支持 objc_getClassList / objc_copyClassList（返回 -1 或野指针），无法枚举子类；
+     * 4) NSArray 本身没有这两个分类方法（class_getInstanceMethod 查不到），只能逐类 class_addMethod。
+     *
+     * 因此：对已知的具体类各注册一个「动态派发桩」——桩内用 _objc_msgSend 以对象真实类调 objectAtIndex:，
+     * 这样即使类簇内部布局不同也不会读错。
+     */
+    private void installBtdArrayObjectAtIndexShims(Emulator<DarwinFileIO> emu, ObjC objc, Module libobjc) {
+        Symbol msgSend = libobjc.findSymbolByName("_objc_msgSend", false);
+        Symbol classAddMethod = libobjc.findSymbolByName("_class_addMethod", true);
+        Symbol objcGetClass = libobjc.findSymbolByName("_objc_getClass", true);
+        if (msgSend == null || classAddMethod == null) {
+            log.warn("[UNIDBG-TRACE][Engine#{}][BTD-SHIM] libobjc API unavailable, skip array shims", engineId);
+            return;
+        }
+        long objectAtIndexSel = UnidbgPointer.nativeValue(objc.registerName("objectAtIndex:"));
+        UnidbgPointer stub = buildBtdArrayDispatchStub(emu, msgSend.getAddress(), objectAtIndexSel);
+        com.sun.jna.Pointer idxSel = objc.registerName("btd_objectAtIndex:");
+        com.sun.jna.Pointer idxClassSel = objc.registerName("btd_objectAtIndex:class:");
+        com.github.unidbg.memory.MemoryBlock oneIdxTypes = emu.getMemory().malloc(16, true);
+        oneIdxTypes.getPointer().setString(0, "@24@0:8Q16");
+        com.github.unidbg.memory.MemoryBlock classIdxTypes = emu.getMemory().malloc(16, true);
+        classIdxTypes.getPointer().setString(0, "@32@0:8Q16#24");
+        int registered = 0;
+        StringBuilder found = new StringBuilder();
+        for (String clsName : new String[]{"NSArray", "NSMutableArray", "__NSArrayI", "__NSArrayM", "__NSArray0",
+            "__NSSingleObjectArrayI", "__NSCFArray", "NSCFArray", "__NSFrozenArrayM", "__NSArrayI_Transfer"}) {
+            long cls = 0;
+            ObjcClass objcCls = objc.lookUpClass(clsName);
+            if (objcCls != null) {
+                cls = UnidbgPointer.nativeValue(objcCls.getPointer());
+            } else if (objcGetClass != null) {
+                com.github.unidbg.memory.MemoryBlock nameBlock = emu.getMemory().malloc(clsName.length() + 1, true);
+                nameBlock.getPointer().setString(0, clsName);
+                Number p = objcGetClass.call(emu, UnidbgPointer.nativeValue(nameBlock.getPointer()));
+                cls = p == null ? 0 : p.longValue();
+            }
+            if (cls == 0) {
+                continue;
+            }
+            found.append(clsName).append(' ');
+            registered += classAddMethod.call(emu, cls, idxSel, stub, oneIdxTypes.getPointer()).intValue();
+            registered += classAddMethod.call(emu, cls, idxClassSel, stub, classIdxTypes.getPointer()).intValue();
+        }
+        log.info("[UNIDBG-TRACE][Engine#{}][BTD-SHIM] NSArray btd_objectAtIndex dyn-stub registered={} classes=[{}]",
+            engineId, registered, found.toString().trim());
+    }
+
+    /**
+     * 动态派发桩：blr _objc_msgSend(self, @selector(objectAtIndex:), idx)。
+     * 保存/恢复 x30，多余参数（btd_objectAtIndex:class: 的 class）不影响调用。
+     */
+    private UnidbgPointer buildBtdArrayDispatchStub(Emulator<DarwinFileIO> emu, long msgSendPeer, long objAtIndexSelPeer) {
+        UnidbgPointer stub = emu.getSvcMemory().allocate(64, "btd_array_dispatch");
+        int o = 0;
+        stub.setInt(o, 0xd10043ff); o += 4; // sub sp, sp, #16
+        stub.setInt(o, 0xf90007fe); o += 4; // str x30, [sp, #8]
+        int ldrSel = o; stub.setInt(o, 0); o += 4;
+        int ldrMsg = o; stub.setInt(o, 0); o += 4;
+        stub.setInt(o, 0xd63f0200); o += 4; // blr x16
+        stub.setInt(o, 0xf94007fe); o += 4; // ldr x30, [sp, #8]
+        stub.setInt(o, 0x910043ff); o += 4; // add sp, sp, #16
+        stub.setInt(o, 0xd65f03c0); o += 4; // ret
+        int litSel = o; o += 8;
+        int litMsg = o;
+        stub.setInt(ldrSel, a64LdrLiteral(1, ldrSel, litSel));
+        stub.setInt(ldrMsg, a64LdrLiteral(16, ldrMsg, litMsg));
+        stub.setLong(litSel, objAtIndexSelPeer);
+        stub.setLong(litMsg, msgSendPeer);
+        return stub;
+    }
+
+    private long impOf(Symbol getInstanceMethod, Symbol methodGetImp, Emulator<DarwinFileIO> emu, long cls, long selPtr) {
+        Number method = getInstanceMethod.call(emu, cls, selPtr);
+        if (method == null || method.longValue() == 0) {
+            return 0;
+        }
+        Number imp = methodGetImp.call(emu, method.longValue());
+        return imp == null ? 0 : imp.longValue();
+    }
+
+    private boolean isSubclassOf(Symbol getSuperclass, Emulator<DarwinFileIO> emu, long cls, long baseCls) {
+        long cur = cls;
+        for (int depth = 0; depth < 64 && cur != 0; depth++) {
+            if (cur == baseCls) {
+                return true;
+            }
+            Number sup = getSuperclass.call(emu, cur);
+            if (sup == null) {
+                return false;
+            }
+            cur = sup.longValue();
+        }
+        return false;
+    }
+
+    private String classNameOf(Emulator<DarwinFileIO> emu, Module libobjc, long cls) {
+        Symbol getName = libobjc.findSymbolByName("_class_getName", true);
+        if (getName == null) {
+            return "0x" + Long.toHexString(cls);
+        }
+        Number namePtr = getName.call(emu, cls);
+        if (namePtr == null || namePtr.longValue() == 0) {
+            return "0x" + Long.toHexString(cls);
+        }
+        UnidbgPointer p = emu.getMemory().pointer(namePtr.longValue());
+        return p == null ? "0x" + Long.toHexString(cls) : p.getString(0);
+    }
+
+
     private void probeKeyObjcClasses(ObjC objc) {
         String[] keyClasses = {
             "BDTGAES256GCM",
@@ -618,9 +2498,17 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                     String lrDesc = lrMod != null
                         ? String.format("%s+0x%x(vma=0x%x)", lrMod.name, lr - lrMod.base, lr)
                         : "unmapped";
-                    log.error("[UNIDBG-TRACE][Engine#{}][UNMAPPED-TRAP] type={} addr=0x{} size={} PC=0x{} LR=0x{} [{}] X0=0x{} X1=0x{} X16=0x{} X17=0x{}",
-                        engineId, unmappedType, Long.toHexString(address), size,
-                        Long.toHexString(pc), Long.toHexString(lr), lrDesc,
+                    Module pcMod = emu.getMemory().findModuleByAddress(pc);
+                    String pcDesc = pcMod != null
+                        ? String.format("%s+0x%x", pcMod.name, pc - pcMod.base)
+                        : "unmapped";
+                    Module addrMod = emu.getMemory().findModuleByAddress(address);
+                    String addrDesc = addrMod != null
+                        ? String.format("%s+0x%x", addrMod.name, address - addrMod.base)
+                        : "unmapped";
+                    log.error("[UNIDBG-TRACE][Engine#{}][MEM-TRAP] type={} addr=0x{} [{}] size={} PC=0x{} [{}] LR=0x{} [{}] X0=0x{} X1=0x{} X16=0x{} X17=0x{}",
+                        engineId, unmappedType, Long.toHexString(address), addrDesc, size,
+                        Long.toHexString(pc), pcDesc, Long.toHexString(lr), lrDesc,
                         Long.toHexString(ctx.getXLong(0)),
                         Long.toHexString(ctx.getXLong(1)),
                         Long.toHexString(x16),
@@ -635,7 +2523,12 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                 @Override
                 public void detach() {
                 }
-            }, UnicornConst.UC_HOOK_MEM_READ_UNMAPPED | UnicornConst.UC_HOOK_MEM_WRITE_UNMAPPED | UnicornConst.UC_HOOK_MEM_FETCH_UNMAPPED, null);
+            }, UnicornConst.UC_HOOK_MEM_READ_UNMAPPED
+                | UnicornConst.UC_HOOK_MEM_WRITE_UNMAPPED
+                | UnicornConst.UC_HOOK_MEM_FETCH_UNMAPPED
+                | UnicornConst.UC_HOOK_MEM_FETCH_PROT
+                | UnicornConst.UC_HOOK_MEM_READ_PROT
+                | UnicornConst.UC_HOOK_MEM_WRITE_PROT, null);
         } catch (Throwable e) {
             log.debug("[UNIDBG-TRACE][Engine#{}][DIAG-HOOK-SKIP] {}", engineId, e.getMessage());
         }
@@ -699,6 +2592,267 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         }
         return 0L;
     }
+
+    /**
+     * 临时 trace：记录 SDK 在签名期间对 _SecItemCopyMatching 的查询指针。
+     * 只保存原始指针到 lastKeychainQueryPtr，不在 hook 里做任何 ObjC 调用
+     * （hook 回调里 objc_msgSend 会重入 emulator 抛 "running"）。
+     * 查询内容在 Java 侧（getFeatureHash 返回后）用 dumpKeychainQuery() 解析。
+     */
+    private volatile long lastKeychainQueryPtr;
+
+    /**
+     * 把 -Dunidbg.ms.seedDir 指定的文件树预置到模拟 App 容器的 Library 目录。
+     * metasec 的 iOS "keychain" 实际落盘在 &lt;container&gt;/Library/.iphonems/mssdk/ml/ 下的
+     * .mss_/.msfs_/.msf3_/.msp_ 文件，SDK 在 MSManagerML 初始化时读它决定 x-medusa 是否
+     * 带设备注册状态。预置真机导出的这批文件即可让引擎产出「已注册」形态的 medusa。
+     */
+    private void seedMsAppContainerFiles() {
+        String seedPath = System.getProperty("unidbg.ms.seedDir");
+        if (seedPath == null || seedPath.trim().isEmpty()) {
+            return;
+        }
+        File src = new File(seedPath);
+        if (!src.isDirectory()) {
+            log.warn("[UNIDBG-TRACE][Engine#{}][MS-SEED] seedDir not a directory: {}", engineId, seedPath);
+            return;
+        }
+        File appsDir = new File(workDir, workDirRelativeContainersPath());
+        if (!appsDir.isDirectory()) {
+            log.warn("[UNIDBG-TRACE][Engine#{}][MS-SEED] container dir not found: {}", engineId, appsDir.getAbsolutePath());
+            return;
+        }
+        File[] apps = appsDir.listFiles();
+        if (apps == null || apps.length == 0) {
+            log.warn("[UNIDBG-TRACE][Engine#{}][MS-SEED] no app containers under {}", engineId, appsDir.getAbsolutePath());
+            return;
+        }
+        for (File app : apps) {
+            File lib = new File(app, "Library");
+            File dst = new File(lib, ".iphonems");
+            try {
+                copyDirectory(src, dst);
+                log.info("[UNIDBG-TRACE][Engine#{}][MS-SEED] seeded {} -> {}", engineId, src.getAbsolutePath(), dst.getAbsolutePath());
+            } catch (Throwable t) {
+                log.warn("[UNIDBG-TRACE][Engine#{}][MS-SEED-WARN] {}", engineId, t.getMessage());
+            }
+        }
+    }
+
+    /**
+     * 在 workDir 文件根下补齐真机必然存在的运营商目录 {@code var/mobile/Library/Carrier Bundles{,/Overlay}}。
+     * GF 采集字段 d_c0/d_o0 读这两个目录，容器里此前整个 /var/mobile/Library 都不存在，采集恒为空。
+     * 空目录即可让 contentsOfDirectoryAtPath: 返回空数组而非 nil；-Ddtrait.seedCarrierBundles=false 可关闭。
+     */
+    private void seedCarrierBundlesDirs() {
+        if ("false".equalsIgnoreCase(System.getProperty("dtrait.seedCarrierBundles", "true"))) {
+            return;
+        }
+        try {
+            String rel = System.getProperty("unidbg.fsTopDir", "16000047");
+            File base = new File(workDir, rel + "/var/mobile/Library/Carrier Bundles").toPath()
+                .toFile();
+            File overlay = new File(base, "Overlay");
+            if (!base.exists() && !base.mkdirs()) {
+                log.warn("[UNIDBG-TRACE][Engine#{}][CARRIER] mkdirs failed: {}", engineId, base.getAbsolutePath());
+                return;
+            }
+            if (!overlay.exists() && !overlay.mkdirs()) {
+                log.warn("[UNIDBG-TRACE][Engine#{}][CARRIER] mkdirs failed: {}", engineId, overlay.getAbsolutePath());
+                return;
+            }
+            log.info("[UNIDBG-TRACE][Engine#{}][CARRIER] seeded {} (+Overlay)", engineId, base.getAbsolutePath());
+        } catch (Throwable t) {
+            log.warn("[UNIDBG-TRACE][Engine#{}][CARRIER] seed failed: {}", engineId, t.getMessage());
+        }
+    }
+
+    /** workDir 下 "var/mobile/Containers/Data/Application" 的相对路径（bundleVersion 目录名不固定，先扫再拼）。 */
+    private String workDirRelativeContainersPath() {
+        File[] tops = workDir.listFiles(File::isDirectory);
+        if (tops != null) {
+            for (File top : tops) {
+                File p = new File(top, "var/mobile/Containers/Data/Application");
+                if (p.isDirectory()) {
+                    return top.getName() + "/var/mobile/Containers/Data/Application";
+                }
+            }
+        }
+        return "16000047/var/mobile/Containers/Data/Application";
+    }
+
+    private static void copyDirectory(File src, File dst) throws java.io.IOException {
+        if (src.isDirectory()) {
+            if (!dst.exists() && !dst.mkdirs()) {
+                throw new java.io.IOException("mkdirs failed: " + dst);
+            }
+            File[] children = src.listFiles();
+            if (children == null) return;
+            for (File child : children) {
+                copyDirectory(child, new File(dst, child.getName()));
+            }
+        } else {
+            File parent = dst.getParentFile();
+            if (parent != null && !parent.exists() && !parent.mkdirs()) {
+                throw new java.io.IOException("mkdirs failed: " + parent);
+            }
+            java.nio.file.Files.copy(src.toPath(), dst.toPath(),
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        }
+    }
+
+    /**
+     * trace：打印 SDK 打开的含 iphonems/Library 的路径，确认它到底读哪些落盘 keychain 文件。
+     */
+    private void installFilePathTraceHook(Emulator<DarwinFileIO> emu) {
+        if (!Boolean.getBoolean("unidbg.ms.traceFiles")) return;
+        try {
+            IHookZz hookZz = HookZz.getInstance(emu);
+            for (String modName : new String[]{"libsystem_c.dylib", "libsystem_kernel.dylib"}) {
+                Module mod = emu.getMemory().findModule(modName);
+                if (mod == null) continue;
+                for (String sym : new String[]{"_fopen", "_open", "_stat", "_access"}) {
+                    Symbol s = mod.findSymbolByName(sym);
+                    if (s == null) continue;
+                    hookZz.replace(s, new ReplaceCallback() {
+                        @Override
+                        public HookStatus onCall(Emulator<?> e, long originFunction) {
+                            try {
+                                long p = e.getContext().getLongArg(0);
+                                if (p != 0) {
+                                    UnidbgPointer up = UnidbgPointer.pointer(e, p);
+                                    String path = up != null ? up.getString(0) : null;
+                                    if (path != null && (path.contains("iphonems") || path.contains("Library") || path.contains("Documents"))) {
+                                        log.info("[UNIDBG-TRACE][Engine#{}][FILE] {} {}", engineId, sym, path);
+                                    }
+                                }
+                            } catch (Throwable ignore) {}
+                            return HookStatus.RET(e, originFunction);
+                        }
+                    });
+                }
+            }
+            log.info("[UNIDBG-TRACE][Engine#{}][FILE] path trace hooks installed", engineId);
+        } catch (Throwable t) {
+            log.warn("[UNIDBG-TRACE][Engine#{}][FILE-WARN] {}", engineId, t.getMessage());
+        }
+    }
+
+    private void installKeychainTraceHook(Emulator<DarwinFileIO> emu, ObjC objc) {
+        try {
+            IHookZz hookZz = HookZz.getInstance(emu);
+            Module security = emu.getMemory().findModule("Security");
+            Symbol secItemCopy = security != null ? security.findSymbolByName("_SecItemCopyMatching") : null;
+            if (secItemCopy == null) {
+                log.info("[UNIDBG-TRACE][Engine#{}][KEYCHAIN] _SecItemCopyMatching NOT FOUND in Security module", engineId);
+                return;
+            }
+            hookZz.replace(secItemCopy, new ReplaceCallback() {
+                @Override
+                public HookStatus onCall(Emulator<?> e, long originFunction) {
+                    long queryPtr = e.getContext().getLongArg(0);
+                    long resultPtr = e.getContext().getLongArg(1);
+                    lastKeychainQueryPtr = queryPtr;
+                    log.info("[UNIDBG-TRACE][Engine#{}][KEYCHAIN] _SecItemCopyMatching query=0x{} resultPtr=0x{}",
+                        engineId, Long.toHexString(queryPtr), Long.toHexString(resultPtr));
+                    try {
+                        String ascii = extractAscii(e.getBackend().mem_read(queryPtr, 512), 200);
+                        log.info("[UNIDBG-TRACE][Engine#{}][KEYCHAIN-RAW] query@0x{} ascii={}",
+                            engineId, Long.toHexString(queryPtr), ascii);
+                        // 两级指针跟进：字典结构 -> 键值数组 -> CFString 内联数据
+                        for (long p1 : readPointers(e, queryPtr, 512)) {
+                            String s1 = extractAscii(e.getBackend().mem_read(p1, 512), 200);
+                            if (!s1.isEmpty()) {
+                                log.info("[UNIDBG-TRACE][Engine#{}][KEYCHAIN-PTR1] 0x{} ascii={}",
+                                    engineId, Long.toHexString(p1), s1);
+                            }
+                            for (long p2 : readPointers(e, p1, 512)) {
+                                String s2 = extractAscii(e.getBackend().mem_read(p2, 256), 200);
+                                if (!s2.isEmpty()) {
+                                    log.info("[UNIDBG-TRACE][Engine#{}][KEYCHAIN-PTR2] 0x{}->0x{} ascii={}",
+                                        engineId, Long.toHexString(p1), Long.toHexString(p2), s2);
+                                }
+                            }
+                        }
+                    } catch (Throwable t) {
+                        log.info("[UNIDBG-TRACE][Engine#{}][KEYCHAIN-RAW-WARN] {}", engineId, t.getMessage());
+                    }
+                    return HookStatus.RET(e, originFunction);
+                }
+            });
+            log.info("[UNIDBG-TRACE][Engine#{}][KEYCHAIN] trace hook installed @0x{}",
+                engineId, Long.toHexString(secItemCopy.getAddress()));
+        } catch (Throwable t) {
+            log.warn("[UNIDBG-TRACE][Engine#{}][KEYCHAIN-WARN] {}", engineId, t.getMessage());
+        }
+    }
+
+    /** 从原始字节中提取可打印 ASCII 片段（用于在 hook 里定位 CFString 内联数据，避免重入 emulator）。 */
+    private static String extractAscii(byte[] raw, int maxLen) {
+        if (raw == null) return "";
+        StringBuilder out = new StringBuilder();
+        StringBuilder cur = new StringBuilder();
+        for (byte b : raw) {
+            int c = b & 0xff;
+            if (c >= 0x20 && c < 0x7f) {
+                cur.append((char) c);
+            } else {
+                if (cur.length() >= 3) {
+                    if (out.length() > 0) out.append('|');
+                    out.append(cur);
+                }
+                cur.setLength(0);
+            }
+            if (out.length() >= maxLen) break;
+        }
+        if (cur.length() >= 3 && out.length() < maxLen) {
+            if (out.length() > 0) out.append('|');
+            out.append(cur);
+        }
+        if (out.length() > maxLen) out.setLength(maxLen);
+        return out.toString();
+    }
+
+    /** 读取一段内存里所有落在 emulator 堆区间的 8 字节指针。 */
+    private static java.util.List<Long> readPointers(Emulator<?> e, long addr, int len) {
+        java.util.List<Long> out = new java.util.ArrayList<>();
+        byte[] raw;
+        try {
+            raw = e.getBackend().mem_read(addr, len);
+        } catch (Throwable t) {
+            return out;
+        }
+        for (int i = 0; i + 8 <= raw.length; i += 8) {
+            long p = 0;
+            for (int j = 0; j < 8; j++) p |= (long) (raw[i + j] & 0xff) << (8 * j);
+            if (p > 0x100000000L && p < 0x200000000L && (p & 7) == 0) out.add(p);
+        }
+        return out;
+    }
+
+    private void dumpKeychainQuery(ObjC objc) {
+        long q = lastKeychainQueryPtr;
+        lastKeychainQueryPtr = 0L;
+        if (q == 0 || !Boolean.getBoolean("unidbg.ms.traceKeychain")) {
+            return;
+        }
+        try {
+            UnidbgPointer ptr = UnidbgPointer.pointer(emulator, q);
+            if (ptr == null) {
+                return;
+            }
+            ObjcObject dict = ObjcObject.create(emulator, ptr);
+            if (dict == null || dict.getObjClass() == null
+                    || !objc.respondsToSelector(dict.getObjClass(), "allKeys")) {
+                return;
+            }
+            Map<String, String> m = nsDictionaryToMap(objc, dict);
+            log.info("[UNIDBG-TRACE][Engine#{}][KEYCHAIN-DUMP] query=0x{} {}", engineId, Long.toHexString(q), m);
+        } catch (Throwable t) {
+            log.warn("[UNIDBG-TRACE][Engine#{}][KEYCHAIN-DUMP-WARN] {}", engineId, t.getMessage());
+        }
+    }
+
 
     public void popAutoreleasePool(Emulator<DarwinFileIO> emu, long pool) {
         if (pool != 0L && autoreleasePoolPop != null) {
@@ -882,14 +3036,16 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                 signer.callObjc("setHttpMethod:", httpMethodEnum);
                 signer.callObjc("setCanonicalURI:", objc.newString(uri != null && !uri.isEmpty() ? uri : "/"));
                 signer.callObjc("setPayload:", objc.newString(payload != null ? payload : ""));
-                if (dateTime != null && !dateTime.isEmpty()) {
-                    signer.callObjc("setCurrDateString:", objc.newString(dateTime));
+                String effectiveDateTime = resolveNativeTopSignatureDateTime(dateTime, headers);
+                if (effectiveDateTime != null && !effectiveDateTime.isEmpty()) {
+                    signer.callObjc("setCurrDateString:", objc.newString(effectiveDateTime));
                 }
                 if (queryParams != null && !queryParams.isEmpty()) {
                     signer.callObjc("setRequestParameters:", mapToNSDictionary(objc, queryParams));
                 }
-                if (headers != null && !headers.isEmpty()) {
-                    signer.callObjc("setRequestHeaders:", mapToNSDictionary(objc, headers));
+                Map<String, String> filteredHeaders = sanitizeNativeTopSignatureHeaders(headers);
+                if (!filteredHeaders.isEmpty()) {
+                    signer.callObjc("setRequestHeaders:", mapToNSDictionary(objc, filteredHeaders));
                 }
 
                 ObjcObject outDict = signer.callObjc("signerHeaders");
@@ -911,6 +3067,43 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                 popAutoreleasePool(emu, pool);
             }
         });
+    }
+
+    /**
+     * 原生 TTTopSignature 会在 signerHeaders 内部自动追加 x-amz-date；
+     * 若调用方同时把 x-amz-date 放进 setRequestHeaders:，会导致 SignedHeaders 出现重复项（x-amz-date;x-amz-date）。
+     */
+    static Map<String, String> sanitizeNativeTopSignatureHeaders(Map<String, String> headers) {
+        Map<String, String> filtered = new LinkedHashMap<>();
+        if (headers == null || headers.isEmpty()) {
+            return filtered;
+        }
+        for (Map.Entry<String, String> e : headers.entrySet()) {
+            if (e.getKey() == null || e.getValue() == null) {
+                continue;
+            }
+            if ("x-amz-date".equalsIgnoreCase(e.getKey().trim())) {
+                continue;
+            }
+            filtered.put(e.getKey(), e.getValue());
+        }
+        return filtered;
+    }
+
+    static String resolveNativeTopSignatureDateTime(String dateTime, Map<String, String> headers) {
+        if (dateTime != null && !dateTime.trim().isEmpty()) {
+            return dateTime.trim();
+        }
+        if (headers == null || headers.isEmpty()) {
+            return null;
+        }
+        for (Map.Entry<String, String> e : headers.entrySet()) {
+            if (e.getKey() != null && "x-amz-date".equalsIgnoreCase(e.getKey().trim())
+                    && e.getValue() != null && !e.getValue().trim().isEmpty()) {
+                return e.getValue().trim();
+            }
+        }
+        return null;
     }
 
     private ObjcObject mapToNSDictionary(ObjC objc, Map<String, String> map) {
@@ -947,6 +3140,15 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                     return null;
                 }
 
+                // 在 MSManagerML 初始化完成之后安装 MSConfigML getter 覆盖（初始化期间 SDK 走
+                // 首次运行路径，覆盖会导致 debugger break 崩溃；初始化后签名流程才读这些 getter）。
+                installIdentityGetterOverrides(emu, objc);
+
+                // 注入 URL 里的设备身份（-Dunidbg.ms.injectIdentity=true 时），让 metasec 用真实
+                // device_id/iid 派生 x-medusa/x-helios，而非恒产出「无身份」461B medusa。
+                applyMsIdentityFromUrl(emu, objc, mgr, url);
+
+                lastKeychainQueryPtr = 0L;
                 NSString urlStr = objc.newString(url);
                 NSData bodyData = safeBody.length > 0 ? objc.newData(safeBody) : null;
                 ObjcObject dictObj = mgr.callObjc("getFeatureHash:Body:", urlStr, bodyData);
@@ -957,6 +3159,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                 }
 
                 Map<String, String> headers = nsDictionaryToMap(objc, dictObj);
+                dumpKeychainQuery(objc);
                 String gorgonPreview = headers.get("x-gorgon");
                 if (gorgonPreview != null && gorgonPreview.length() > 16) {
                     gorgonPreview = gorgonPreview.substring(0, 16) + "...";
@@ -964,21 +3167,28 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                 log.debug("[UNIDBG-TRACE][Engine#{}][MSManagerML] getFeatureHash:Body: ok keys={} x-gorgon={} x-khronos={} bodyBytes={}",
                     engineId, headers.keySet(), gorgonPreview, headers.get("x-khronos"), safeBody.length);
 
-                // Degraded-signature detection uses the v16 registration flag and legacy header
-                // lengths. Keep the original native headers unchanged; callers can inspect the
-                // diagnostic counter/log if the SDK emits its offline stub form.
+                // Degraded-signature detection checks structural invariants measured on real v16
+                // traffic (gorgon shape, helios/medusa lengths, argus == LE(khronos)) plus the
+                // legacy header floors. Keep the original native headers unchanged; callers can
+                // inspect the diagnostic counter/log if the SDK emits its offline stub form.
                 String argus = headers.get("x-argus");
                 String ladon = headers.get("x-ladon");
-                int argusLen = argus == null ? -1 : argus.length();
-                int ladonLen = ladon == null ? -1 : ladon.length();
+                String gorgon = headers.get("x-gorgon");
+                String helios = headers.get("x-helios");
+                String medusa = headers.get("x-medusa");
                 if (isDegradedSignature(headers)) {
                     degradedHeaderCalls.incrementAndGet();
+                    String detail = "x-gorgon.len=" + (gorgon == null ? -1 : gorgon.length())
+                        + " (expect 52 hex, prefix 8404)"
+                        + ", x-argus.len=" + (argus == null ? -1 : argus.length()) + " (v16 expect 4B = LE(khronos))"
+                        + ", x-helios.len=" + (helios == null ? -1 : helios.length()) + " (expect 36B)"
+                        + ", x-medusa.len=" + (medusa == null ? -1 : medusa.length()) + " (expect >=400B)";
                     if (degradedWarnLogged.compareAndSet(false, true)) {
-                        log.warn("[UNIDBG-TRACE][Engine#{}][DEGRADED] device-bound headers are stubs: x-argus.len={} (expect>={}), x-ladon.len={} (expect>={}); MSManagerML offline init has no device identity (further occurrences logged at DEBUG)",
-                            engineId, argusLen, EXPECTED_ARGUS_MIN_LEN, ladonLen, EXPECTED_LADON_MIN_LEN);
+                        log.warn("[UNIDBG-TRACE][Engine#{}][DEGRADED] device-bound headers do not match real v16 structure: {}; MSManagerML offline init has no device identity (further occurrences logged at DEBUG)",
+                            engineId, detail);
                     } else {
-                        log.debug("[UNIDBG-TRACE][Engine#{}][DEGRADED] device-bound headers are stubs: x-argus.len={} (expect>={}), x-ladon.len={} (expect>={})",
-                            engineId, argusLen, EXPECTED_ARGUS_MIN_LEN, ladonLen, EXPECTED_LADON_MIN_LEN);
+                        log.debug("[UNIDBG-TRACE][Engine#{}][DEGRADED] device-bound headers do not match real v16 structure: {}",
+                            engineId, detail);
                     }
                 }
                 return headers.isEmpty() ? null : headers;
@@ -989,35 +3199,763 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
     }
 
     /**
-     * True when the native SDK returned device-bound headers in offline (unregistered) form.
+     * Native {@code -[MSManagerML getReportRaw:customInfo:mode:]} call.
      *
-     * v16.0.0 实测（真机 Reqable 抓包）：
-     *   - x-argus 恒为 8 字符（base64 的 4 字节）[khronos&0xFF, flag, 0x18, 0x6B]，
-     *     真机已注册设备 flag=0x20，离线未注册 flag=0x30~0x3F —— flag 的 0x10 位即离线标记。
-     *   - x-ladon 恒为 "AAAAAA=="（4 个零字节），真机与离线相同，不能作为退化信号。
-     *   - x-medusa 真机 680 字符（509 字节）、离线 596/616/636 字符（约 446~477 字节，缺约 64 字节设备注册令牌）。
-     * 因此 v16 不能用长度判断退化；对旧版本（v11/v14，argus 216 字符）保留长度判断。
+     * 依据 docs/SECURITY_SDK_ANALYSIS.md（真机 Frida 2026-12-09 验证）及运行期验证：
+     *   类型编码 {@code @36@0:8@16@24i32} —— 返回 id(NSDictionary)，参数 self@0、SEL:8、
+     *   reportRaw(NSString* @16，内部调 UTF8String)、customInfo(NSDictionary* @24，内部 fast-enumerate)、mode(int32 @32)。
+     *   mode=2 → /sdi/get_token，mode=3 → /ri/report。
+     *
+     * 重要：真机直调返回 {@code __NSDictionaryM}，仅一个键 {@code X-Khan}（长 base64，mode 2/3 值相同），
+     *   它是报告内层密文对应的请求头，独立于 getFeatureHash 产出的 6 个 x- 头。
+     */
+    public Map<String, String> getReportRaw(String reportRaw, String customInfo, int mode) {
+        msReportRawCalls.incrementAndGet();
+        final String safeReportRaw = reportRaw != null ? reportRaw : "";
+        final long modeValue = mode;
+        return executeOnEmulatorThread("MSManagerML.getReportRaw", () -> {
+            Emulator<DarwinFileIO> emu = ensureEmulatorLoaded();
+            if (emu == null) {
+                return null;
+            }
+            long pool = pushAutoreleasePool(emu);
+            try {
+                ObjC objc = ObjC.getInstance(emu);
+                ObjcObject mgr = ensureMsManagerInitialized(emu, objc);
+                if (mgr == null) {
+                    return null;
+                }
+
+                // 与 getFeatureHash 一致：初始化完成后安装 MSConfigML 身份 getter 覆盖，
+                // 让报告路径读取配置的 deviceID/BDDeviceID/installID 等，而不是离线占位身份。
+                installIdentityGetterOverrides(emu, objc);
+
+                NSString reportRawStr = objc.newString(safeReportRaw);
+                ObjcObject customInfoDict = buildNsDictionaryFromJson(objc, customInfo);
+                ObjcObject dictObj = mgr.callObjc(
+                    "getReportRaw:customInfo:mode:", reportRawStr, customInfoDict, modeValue
+                );
+                if (dictObj == null) {
+                    log.warn("[UNIDBG-TRACE][Engine#{}][MSManagerML] getReportRaw:customInfo:mode: returned nil for mode={}",
+                        engineId, mode);
+                    return null;
+                }
+
+                Map<String, String> result = nsDictionaryToMap(objc, dictObj);
+                String xKhan = result.get("x-khan");
+                log.debug("[UNIDBG-TRACE][Engine#{}][MSManagerML] getReportRaw:customInfo:mode: ok mode={} keys={} x-khanLen={}",
+                    engineId, mode, result.keySet(), xKhan == null ? -1 : xKhan.length());
+                return result.isEmpty() ? null : result;
+            } finally {
+                popAutoreleasePool(emu, pool);
+            }
+        });
+    }
+
+    private ObjcObject buildNsDictionaryFromJson(ObjC objc, String jsonOrEmpty) {
+        ObjcClass dictCls = lookupCachedClass(objc, "NSMutableDictionary");
+        if (dictCls == null) {
+            return null;
+        }
+        ObjcObject dict = dictCls.callObjc("dictionary");
+        if (dict == null || jsonOrEmpty == null || jsonOrEmpty.trim().isEmpty()) {
+            return dict;
+        }
+        String trimmed = jsonOrEmpty.trim();
+        if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+            try {
+                com.alibaba.fastjson.JSONObject parsed = com.alibaba.fastjson.JSON.parseObject(trimmed);
+                if (parsed != null) {
+                    for (Map.Entry<String, Object> entry : parsed.entrySet()) {
+                        if (entry.getKey() != null && entry.getValue() != null) {
+                            dict.call("setObject:forKey:",
+                                objc.newString(String.valueOf(entry.getValue())),
+                                objc.newString(entry.getKey()));
+                        }
+                    }
+                }
+            } catch (Exception e) {
+                log.debug("[UNIDBG-TRACE][Engine#{}] buildNsDictionaryFromJson ignored non-JSON input: {}",
+                    engineId, e.getMessage());
+            }
+        }
+        return dict;
+    }
+
+    /**
+     * Native {@code +[BDInstallDtraitBizUtil encryptDtraitWithType:timtout:path:outError:]} call
+     * to generate the BDInstallDtrait binding payload (type=0/1 only).
+     *
+     * 拆链后的契约（2026-12-13）：23 是 Badger scene、不是 BDInstallDtrait type。
+     *   - 本方法只走 BDInstallDtrait 链：type 仅 0/1（sysprop {@code dtrait.type}，默认 0=bind-dtrait），
+     *     timtout=超时 ms，path="/passport/dtrait/sinr/"（原生内部按 type 决定用途，非 sinr 信封保证）。
+     *   - Badger(scene=23) 链须 BadgerHandler collect 回调产出 reportData，未就绪拒绝合成
+     *     （入口已对 sysprop type=23 前置拦截返回 nil，不走 encryptDtraitWithType(23)）。
+     *   - config 由 register 响应构造（snake_case → {@code BDInstallDtraitConfig.configWithJsonObj:}），
+     *     键：dtrait_version / bind_dtrait / dtrait_pk1 / dtrait_pk2 / dtrait_pk1_version / dtrait_pk2_version。
+     *   - 若 encryptDtraitWithType 内部依赖 {@code BDInstallGFManager} 单例状态，需先
+     *     {@code +[BDInstallGFManager sharedInstance] saveDtraitConfig:}（二段式退回）。
+     *   - 返回值按运行时类分发：NSData 读字节、BDInstallDtraitRequestParam 读字段（见调用点），
+     *     不得在上层无条件当作 sinr badger_payload_data。
+     *
+     * 待实测前置（文档 6.3）：bind_dtrait 类型（当前按 NSString "1"/"0"）、SecRandomCopyBytes stub、
+     * config 注入路径。当前实现先走「config 构造 + saveDtraitConfig 注入 + encryptDtraitWithType」完整序列，
+     * 每步打日志以便实测定位。
+     *
+     * @param didDtrait    设备注册下发的 device_id（日志用；encryptDtraitWithType 内部可能经 GFManager 取 did）
+     */
+    /**
+     * 注入 stats_collect 下发的加密采集配置（GF）。该配置决定 dtrait 采集字段（d_c0/d_o0/...）；
+     * 未注入时 {@code -[BDInstallGFManager dtraitCollectConfigEmpty]} 为 1，原生 dtrait 生成会以
+     * "GenerateDtrait fail, config empty" 失败。参数是 stats_collect 响应 data 字段的原始 base64 串。
+     */
+    public void setGfCollectConfig(String encryptedConfig) {
+        String next = encryptedConfig != null && !encryptedConfig.isEmpty() ? encryptedConfig : null;
+        if (next == null ? gfCollectConfigCipher == null : next.equals(gfCollectConfigCipher)) {
+            return;
+        }
+        gfCollectConfigCipher = next;
+        if (next == null) {
+            gfCollectConfigInstalledCipher = null;
+            gfDelayCollectTriggeredCipher = null;
+        }
+    }
+
+    /** 登记 Badger 链(scene=23)已产出真实 reportData；探针/真机桥接拿到回调数据后调用。 */
+    public void markBadgerReportDataReady() {
+        badgerReportDataReady = true;
+    }
+
+    public boolean isBadgerReportDataReady() {
+        return badgerReportDataReady;
+    }
+
+    /** GF 采集配置是否已注入（dtrait type=23 前置条件之一）。 */
+    public boolean hasGfCollectConfig() {
+        return gfCollectConfigCipher != null && !gfCollectConfigCipher.isEmpty();
+    }
+
+    /**
+     * BDInstallDtrait 链(type 仅 0/1)与 Badger 链(scene=23)必须拆开：type=23 不是
+     * BDInstallDtraitBizUtil.encryptDtraitWithType 的合法入参，强行透传只会在
+     * dispatch_semaphore_wait 处挂住后返回 nil。Badger 载荷须经 BadgerHandler
+     * collect 回调产出 reportData，在此之前 type=23 一律前置拦截、不触原生。
+     */
+    public static boolean isSupportedBdInstallDtraitType(long type) {
+        return type == 0L || type == 1L;
+    }
+
+    /**
+     * 把 {@link #setGfCollectConfig(String)} 注入的加密配置交给
+     * {@code +[BDInstallGFConfig configWithEncryptString:]} 解密，再经
+     * {@code -[BDInstallGFManager setLocalConfig:]} 装进单例。返回是否安装成功。
+     */
+    private boolean installGfCollectConfigIfPresent(ObjC objc) {
+        String cipher = gfCollectConfigCipher;
+        if (cipher == null) {
+            return false;
+        }
+        if (cipher.equals(gfCollectConfigInstalledCipher)) {
+            // 同密文只装一次：重复 setLocalConfig: 会新建 config 对象并重置原生延迟采集的计时窗口。
+            return true;
+        }
+        ObjcClass gfConfigCls = lookupCachedClass(objc, "BDInstallGFConfig");
+        ObjcClass gfMgrCls = lookupCachedClass(objc, "BDInstallGFManager");
+        if (gfConfigCls == null || gfMgrCls == null) {
+            log.warn("[UNIDBG-TRACE][Engine#{}][DTRAIT] GF config classes missing (config={} mgr={})",
+                engineId, gfConfigCls != null, gfMgrCls != null);
+            return false;
+        }
+        ObjcObject gfCfg = gfConfigCls.callObjc("configWithEncryptString:", objc.newString(cipher));
+        if (gfCfg == null) {
+            log.warn("[UNIDBG-TRACE][Engine#{}][DTRAIT] configWithEncryptString returned nil (cipherLen={})",
+                engineId, cipher.length());
+            return false;
+        }
+        ObjcObject gf = gfMgrCls.callObjc("sharedInstance");
+        if (gf == null) {
+            log.warn("[UNIDBG-TRACE][Engine#{}][DTRAIT] BDInstallGFManager.sharedInstance returned nil", engineId);
+            return false;
+        }
+        gf.call("setLocalConfig:", gfCfg);
+        long empty = objc.respondsToSelector(gfMgrCls, "dtraitCollectConfigEmpty")
+            ? gf.callObjcLong("dtraitCollectConfigEmpty") : -1L;
+        log.info("[UNIDBG-TRACE][Engine#{}][DTRAIT] GF collect config installed: version={} delaySeconds={} dtraitCollectConfigEmpty={}",
+            engineId, gfCfg.callObjcLong("version"), gfCfg.callObjcLong("delaySeconds"), empty);
+        // 调试：dump GF config 全部属性，确认 dtrait 采集字段表是否注入
+        try {
+            String desc = gfCfg.getDescription();
+            log.info("[UNIDBG-TRACE][Engine#{}][DTRAIT] GF config desc={}", engineId,
+                desc != null && desc.length() > 500 ? desc.substring(0, 500) + "..." : desc);
+            // 尝试读取常见属性
+            String[] props = {"fields", "fieldList", "collectFields", "dtraitFields", "config", "rules", "items", "entries"};
+            for (String prop : props) {
+                try {
+                    if (objc.respondsToSelector(gfCfg.getObjClass(), prop)) {
+                        ObjcObject val = gfCfg.callObjc(prop);
+                        log.info("[UNIDBG-TRACE][Engine#{}][DTRAIT] GF config.{}={}", engineId, prop,
+                            val != null ? val.getDescription() : "nil");
+                    }
+                } catch (Throwable t) {
+                    // ignore
+                }
+            }
+        } catch (Throwable t) {
+            log.warn("[UNIDBG-TRACE][Engine#{}][DTRAIT] GF config dump failed: {}", engineId, t.getMessage());
+        }
+        boolean installed = empty == 0L;
+        if (installed) {
+            gfCollectConfigInstalledCipher = cipher;
+            triggerGfDelayCollectIfNeeded(objc, gf, gfCfg, cipher);
+        }
+        return installed;
+    }
+
+    /**
+     * 装完 GF 采集配置后同步触发原生采集 {@code -[BDInstallGFManager handleCollectGF:callback:]}。
+     * 反汇编（Grace 0x100474578）确认：入口对 callback 先 objc_retain（nil 安全），
+     * fetchConfig=NO 走本地已装配置分支直接 startStatusCollect，不必拉远程配置；
+     * callback 传 nil，采集结果经 lowRiskSecDtrait/highRiskSecDtrait 缓存供生成路径读取。
+     * 此前走 delayCollectGFAfterRegisterSuccess + dispatch_after 同步泵的路径已实测挂死
+     * （嵌套 eFunc 在 UniThreadDispatcher 迭代中触发 debugger break），故改同步直调。
+     * -Ddtrait.triggerDelayCollect=false 可关闭做对照；-Ddtrait.handleCollectFetchConfig=1 可改走拉配置分支。
+     */
+    private void triggerGfDelayCollectIfNeeded(ObjC objc, ObjcObject gf, ObjcObject gfCfg, String cipher) {
+        try {
+            if ("false".equalsIgnoreCase(System.getProperty("dtrait.triggerDelayCollect", "true"))) {
+                return;
+            }
+            if (cipher.equals(gfDelayCollectTriggeredCipher)) {
+                return;
+            }
+            if (objc.respondsToSelector(gf.getObjClass(), "handleCollectGF:callback:")) {
+                long fetchConfig = Long.getLong("dtrait.handleCollectFetchConfig", 0L);
+                gf.call("handleCollectGF:callback:", fetchConfig, null);
+                gfDelayCollectTriggeredCipher = cipher;
+                log.info("[UNIDBG-TRACE][Engine#{}][DTRAIT] handleCollectGF:callback: triggered fetchConfig={} delaySeconds={}",
+                    engineId, fetchConfig, gfCfg != null ? gfCfg.callObjcLong("delaySeconds") : -1L);
+            } else {
+                log.warn("[UNIDBG-TRACE][Engine#{}][DTRAIT] handleCollectGF:callback: selector missing", engineId);
+            }
+        } catch (Throwable t) {
+            log.warn("[UNIDBG-TRACE][Engine#{}][DTRAIT] handleCollectGF:callback: failed: {}", engineId, t.getMessage());
+        }
+    }
+
+    /**
+     * 轮询等待 GF 采集落盘（lowRisk/highRiskSecDtrait 任一非 nil 即视为采集完成）。
+     * handleCollectGF 内部经 dispatch_async 采集，同步直调只负责启动，必须等异步块跑完再走生成，
+     * 否则仍读到空缓存、collect index 为空。超时仅打日志不抛错（生成路径照走，靠返回 nil 暴露）。
+     */
+    private void waitForGfCollect(ObjC objc, ObjcClass gfCls, ObjcObject gf) {
+        long waitMs = Long.getLong("dtrait.collectWaitMs", 15000L);
+        if (waitMs <= 0L || gf == null) {
+            return;
+        }
+        long deadline = System.currentTimeMillis() + waitMs;
+        while (System.currentTimeMillis() < deadline) {
+            try {
+                boolean ready = false;
+                for (String sel : new String[]{"lowRiskSecDtrait", "highRiskSecDtrait"}) {
+                    if (objc.respondsToSelector(gfCls, sel)) {
+                        ObjcObject v = gf.callObjc(sel);
+                        if (v != null) {
+                            ready = true;
+                            break;
+                        }
+                    }
+                }
+                if (ready) {
+                    log.info("[UNIDBG-TRACE][Engine#{}][DTRAIT] GF collect ready within {}ms budget",
+                        engineId, waitMs);
+                    return;
+                }
+            } catch (Throwable t) {
+                log.warn("[UNIDBG-TRACE][Engine#{}][DTRAIT] GF collect poll failed: {}", engineId, t.getMessage());
+                return;
+            }
+            try {
+                Thread.sleep(250L);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+        }
+        log.warn("[UNIDBG-TRACE][Engine#{}][DTRAIT] GF collect not ready after {}ms (low/highRisk still nil)",
+            engineId, waitMs);
+    }
+
+    /**
+     * 泵 dispatch_after：HookZz 拦 libdispatch 的 {@code _dispatch_after(when, queue, block)}，
+     * 只入队不执行；装完 GF 配置（或每次 dtrait 生成前）把到期 block 在当前模拟器线程上 invoke。
+     * unidbg 0.9.9 没有 dispatch_after 的现成钩子，延迟块此前永不执行。
+     * -Ddtrait.pumpDispatchAfter=false 可关闭做对照。
+     */
+    private void installDispatchAfterPumpHook(Emulator<DarwinFileIO> emu) {
+        afterPumpEmulator = emu;
+        try {
+            Module libdispatch = emu.getMemory().findModule("libdispatch.dylib");
+            if (libdispatch == null) {
+                log.warn("[UNIDBG-TRACE][Engine#{}][DISPATCH-AFTER] libdispatch.dylib not loaded", engineId);
+                return;
+            }
+            Symbol sym = libdispatch.findSymbolByName("_dispatch_after");
+            if (sym == null) {
+                log.warn("[UNIDBG-TRACE][Engine#{}][DISPATCH-AFTER] _dispatch_after symbol missing", engineId);
+                return;
+            }
+            IHookZz hookZz = HookZz.getInstance(emu);
+            hookZz.replace(sym, new ReplaceCallback() {
+                @Override
+                public HookStatus onCall(Emulator<?> e, long originFunction) {
+                    long when = e.getContext().getLongArg(0);
+                    long block = e.getContext().getLongArg(2);
+                    pendingAfterBlocks.add(new long[]{when, block});
+                    log.info("[UNIDBG-TRACE][Engine#{}][DISPATCH-AFTER] queued when={} block=0x{} queueDepth={} nanoTime={} dispatchNow=0x{}",
+                        engineId, when, Long.toHexString(block), pendingAfterBlocks.size(), System.nanoTime(),
+                        e.getContext().getLongArg(0) == 0L ? 0L : 0L);
+                    // void 返回：直接 LR 返回，不执行原函数（原实现会把 block 挂到真实队列上永不运行）
+                    return HookStatus.LR(e, 0L);
+                }
+            });
+            log.info("[UNIDBG-TRACE][Engine#{}][DISPATCH-AFTER] _dispatch_after pump hook installed @0x{}",
+                engineId, Long.toHexString(libdispatch.base));
+        } catch (Throwable t) {
+            log.warn("[UNIDBG-TRACE][Engine#{}][DISPATCH-AFTER] hook install failed: {}", engineId, t.getMessage());
+        }
+    }
+
+    /** 在当前模拟器线程上执行已到期的 dispatch_after block（block 布局同 setMsIdentityViaBlock: invoke@16）。 */
+    private void pumpDueDispatchAfterBlocks(Emulator<DarwinFileIO> emu) {
+        // 默认关：实测同步 eFunc 泵 dispatch_after block 在 UniThreadDispatcher 迭代内嵌套触发 debugger break 挂死。
+        // 采集改走 handleCollectGF:callback: 同步直调（triggerGfDelayCollectIfNeeded），不再依赖延迟泵。
+        if (!"true".equalsIgnoreCase(System.getProperty("dtrait.pumpDispatchAfter", "false"))) {
+            return;
+        }
+        // 注意：when 是 mach_absolute_time() 域，与 Java nanoTime 不同源，实测数值也不相等，
+        // 故到期判断不能用 nanoTime>=when。仅有 1-2 个延迟块，直接全部泵出（延迟语义在模拟环境无意义）。
+        List<long[]> due = new ArrayList<>();
+        for (long[] item : pendingAfterBlocks) {
+            due.add(item);
+        }
+        for (long[] item : due) {
+            if (!pendingAfterBlocks.remove(item)) {
+                continue;
+            }
+            long blockAddr = item[1];
+            try {
+                com.sun.jna.Pointer blockPtr = com.github.unidbg.pointer.UnidbgPointer.pointer(emu, blockAddr);
+                if (blockPtr == null) {
+                    log.warn("[UNIDBG-TRACE][Engine#{}][DISPATCH-AFTER] block ptr null addr=0x{}", engineId, Long.toHexString(blockAddr));
+                    continue;
+                }
+                long invokePtr = blockPtr.getLong(16);
+                if (invokePtr == 0L) {
+                    log.warn("[UNIDBG-TRACE][Engine#{}][DISPATCH-AFTER] block invoke=0 addr=0x{}", engineId, Long.toHexString(blockAddr));
+                    continue;
+                }
+                log.info("[UNIDBG-TRACE][Engine#{}][DISPATCH-AFTER] pumping block=0x{} invoke=0x{}",
+                    engineId, Long.toHexString(blockAddr), Long.toHexString(invokePtr));
+                emu.eFunc(invokePtr, blockAddr);
+            } catch (Throwable t) {
+                log.warn("[UNIDBG-TRACE][Engine#{}][DISPATCH-AFTER] pump block failed: {}", engineId, t.getMessage());
+            }
+        }
+    }
+
+    private void logGfCollectState(ObjC objc, ObjcClass gfCls, ObjcObject gf, String stage) {
+        try {
+            for (String sel : new String[]{"lowRiskSecDtrait", "highRiskSecDtrait"}) {
+                if (objc.respondsToSelector(gfCls, sel)) {
+                    ObjcObject v = gf.callObjc(sel);
+                    log.info("[UNIDBG-TRACE][Engine#{}][DTRAIT] {} {}={}", engineId, stage, sel,
+                        v != null ? v.getDescription() : "nil");
+                }
+            }
+        } catch (Throwable t) {
+            log.warn("[UNIDBG-TRACE][Engine#{}][DTRAIT] {} collect-state probe failed: {}", engineId, stage, t.getMessage());
+        }
+    }
+
+    public byte[] generateDtraitBadgerPayload(String didDtrait, String dtraitPk1, String dtraitPk2,
+                                              String pk1Version, String pk2Version,
+                                              int dtraitVersion, boolean bindDtrait, long timeoutMs) {
+        return generateBdInstallDtraitPayload(didDtrait, dtraitPk1, dtraitPk2, pk1Version, pk2Version,
+            dtraitVersion, bindDtrait, timeoutMs, Long.getLong("dtrait.type", 0L));
+    }
+
+    /** BDInstallDtrait 链（type=0/1）：显式 type 由调用方传入，避免与 sysprop dtrait.type 静默不一致。
+     *  注意：本方法不合成 Badger(scene=23)；返回值语义由原生运行时类决定（NSData/RequestParam），
+     *  成功字段名见 EnhancedDeviceController（bdinstall_payload_data，不再命名为 badger_*）。 */
+    public byte[] generateBdInstallDtraitPayload(String didDtrait, String dtraitPk1, String dtraitPk2,
+                                              String pk1Version, String pk2Version,
+                                              int dtraitVersion, boolean bindDtrait, long timeoutMs, long requestedType) {
+        // 拆链前置拦截（不进模拟器线程、不触原生）：BDInstallDtrait 链 type 仅 0/1；
+        // scene=23 属 Badger 链，未产出有效 reportData 前禁止用 encryptDtraitWithType(23) 撞 nil→500。
+        if (!isSupportedBdInstallDtraitType(requestedType)) {
+            log.warn("[DTRAIT] reject BDInstallDtrait type={}: type=23 is Badger scene, not a BDInstallDtrait type "
+                    + "(badgerReportReady={} gfConfig={}); refusing encryptDtraitWithType({})",
+                requestedType, badgerReportDataReady, hasGfCollectConfig(), requestedType);
+            return null;
+        }
+        dtraitCalls.incrementAndGet();
+        final long safeTimeout = timeoutMs > 0 ? timeoutMs : 15000L;
+        return executeOnEmulatorThread("BDInstallDtraitBizUtil.encryptDtraitWithType", () -> {
+            Emulator<DarwinFileIO> emu = ensureEmulatorLoaded();
+            if (emu == null) {
+                return null;
+            }
+            long pool = pushAutoreleasePool(emu);
+            try {
+                ObjC objc = ObjC.getInstance(emu);
+
+                // 1. 构造 config：不走 +configWithJsonObj:（其内部对 NSDictionary 调 btd_* 分类方法，
+                //    unidbg 运行时未实现该分类 → unrecognized selector → abort），改用 alloc/init + setter。
+                ObjcClass cfgCls = lookupCachedClass(objc, "BDInstallDtraitConfig");
+                ObjcObject config = null;
+                if (cfgCls != null) {
+                    ObjcClass numCls = lookupCachedClass(objc, "NSNumber");
+                    ObjcObject alloc = cfgCls.callObjc("alloc");
+                    log.info("[UNIDBG-TRACE][Engine#{}][DTRAIT] alloc -> {}", engineId, ptrHex(alloc));
+                    config = alloc != null ? alloc.callObjc("init") : null;
+                    log.info("[UNIDBG-TRACE][Engine#{}][DTRAIT] init -> {}", engineId, ptrHex(config));
+                    if (config != null) {
+                        // setter 均返回 void，只能用 call() 读原始返回值，callObjc 会按对象解引用 x0 导致崩溃
+                        config.call("setNeedBindDtrait:", bindDtrait ? 1L : 0L);
+                        if (numCls != null) {
+                            ObjcObject versionNum = numCls.callObjc("numberWithInt:", (long) dtraitVersion);
+                            if (versionNum != null) {
+                                config.call("setDtraitVersion:", versionNum);
+                            }
+                        }
+                        if (pk1Version != null && !pk1Version.isEmpty()) {
+                            config.call("setDtraitPublicKey1Version:", objc.newString(pk1Version));
+                        }
+                        if (pk2Version != null && !pk2Version.isEmpty()) {
+                            config.call("setDtraitPublicKey2Version:", objc.newString(pk2Version));
+                        }
+                        if (dtraitPk1 != null && !dtraitPk1.isEmpty()) {
+                            ObjcObject key1 = cfgCls.callObjc("publicKeyWithBase64String:", objc.newString(dtraitPk1));
+                            log.info("[UNIDBG-TRACE][Engine#{}][DTRAIT] publicKey1 -> {}", engineId, ptrHex(key1));
+                            if (key1 != null) {
+                                config.call("setDtraitPublicKey1:", key1);
+                            } else {
+                                log.warn("[UNIDBG-TRACE][Engine#{}][DTRAIT] publicKeyWithBase64String(pk1) returned nil", engineId);
+                            }
+                        }
+                        if (dtraitPk2 != null && !dtraitPk2.isEmpty()) {
+                            ObjcObject key2 = cfgCls.callObjc("publicKeyWithBase64String:", objc.newString(dtraitPk2));
+                            log.info("[UNIDBG-TRACE][Engine#{}][DTRAIT] publicKey2 -> {}", engineId, ptrHex(key2));
+                            if (key2 != null) {
+                                config.call("setDtraitPublicKey2:", key2);
+                            } else {
+                                log.warn("[UNIDBG-TRACE][Engine#{}][DTRAIT] publicKeyWithBase64String(pk2) returned nil", engineId);
+                            }
+                        }
+                        ObjcObject rtVersion = config.callObjc("dtraitVersion");
+                        long rtVersionInt = rtVersion != null ? rtVersion.callObjcLong("intValue") : -1L;
+                        // needBindDtrait / isEmptyConfig 是 BOOL getter，返回标量，必须走 callObjcLong。
+                        long rtNeedBind = config.callObjcLong("needBindDtrait");
+                        long rtIsEmpty = objc.respondsToSelector(cfgCls, "isEmptyConfig")
+                            ? config.callObjcLong("isEmptyConfig") : -1L;
+                        ObjcObject rtPk1 = config.callObjc("dtraitPublicKey1");
+                        ObjcObject rtPk2 = config.callObjc("dtraitPublicKey2");
+                        log.info("[UNIDBG-TRACE][Engine#{}][DTRAIT] config verify: dtraitVersion={} needBindDtrait={} isEmpty={} pk1Class={} pk2Class={}",
+                            engineId, rtVersionInt, rtNeedBind, rtIsEmpty,
+                            rtPk1 != null ? rtPk1.getObjClass().getName() : "nil",
+                            rtPk2 != null ? rtPk2.getObjClass().getName() : "nil");
+                    }
+                    log.info("[UNIDBG-TRACE][Engine#{}][DTRAIT] config built via setters: bindDtrait={} dtraitVersion={} pk1Len={} pk2Len={} configPtr={}",
+                        engineId, bindDtrait, dtraitVersion,
+                        dtraitPk1 != null ? dtraitPk1.length() : 0,
+                        dtraitPk2 != null ? dtraitPk2.length() : 0,
+                        ptrHex(config));
+                } else {
+                    log.warn("[UNIDBG-TRACE][Engine#{}][DTRAIT] BDInstallDtraitConfig class not found", engineId);
+                }
+
+                // 2. 注入 GFManager 单例：优先尝试纯内存 setter（避免 saveDtraitConfig: 写盘/NSUserDefaults 触发 Foundation 信号量阻塞），
+                //    否则回退到 saveDtraitConfig:。-Ddtrait.skipGfManager=true 可跳过。
+                ObjcClass gfCls = lookupCachedClass(objc, "BDInstallGFManager");
+                if (gfCls != null && config != null && !Boolean.getBoolean("dtrait.skipGfManager")) {
+                    log.info("[UNIDBG-TRACE][Engine#{}][DTRAIT] sharedInstance: enter", engineId);
+                    ObjcObject gf = gfCls.callObjc("sharedInstance");
+                    log.info("[UNIDBG-TRACE][Engine#{}][DTRAIT] sharedInstance: exit gf={}", engineId, ptrHex(gf));
+                    if (gf != null) {
+                        boolean injectedInMemory = false;
+                        for (String setter : new String[]{"setLocalDtraitConfig:", "setDtraitConfig:"}) {
+                            if (objc.respondsToSelector(gfCls, setter)) {
+                                gf.call(setter, config);
+                                log.info("[UNIDBG-TRACE][Engine#{}][DTRAIT] {} injected (gf={})", engineId, setter, ptrHex(gf));
+                                injectedInMemory = true;
+                                break;
+                            }
+                        }
+                        if (!injectedInMemory) {
+                            gf.call("saveDtraitConfig:", config);
+                            log.info("[UNIDBG-TRACE][Engine#{}][DTRAIT] saveDtraitConfig: injected (gf={})", engineId, ptrHex(gf));
+                        }
+                        if (objc.respondsToSelector(gfCls, "localConfig")) {
+                            ObjcObject lc = gf.callObjc("localConfig");
+                            log.info("[UNIDBG-TRACE][Engine#{}][DTRAIT] gf.localConfig={}", engineId,
+                                lc != null ? (lc.getObjClass().getName() + "@" + ptrHex(lc)) : "nil");
+                        }
+                        if (objc.respondsToSelector(gfCls, "localDtraitConfig")) {
+                            ObjcObject ldc = gf.callObjc("localDtraitConfig");
+                            log.info("[UNIDBG-TRACE][Engine#{}][DTRAIT] gf.localDtraitConfig={} sameAsInjected={}", engineId,
+                                ldc != null ? (ldc.getObjClass().getName() + "@" + ptrHex(ldc)) : "nil",
+                                ldc != null && config != null && ldc.equals(config));
+                        }
+                        if (objc.respondsToSelector(gfCls, "dtraitCollectConfigEmpty")) {
+                            long collectEmpty = gf.callObjcLong("dtraitCollectConfigEmpty");
+                            log.info("[UNIDBG-TRACE][Engine#{}][DTRAIT] gf.dtraitCollectConfigEmpty={}", engineId, collectEmpty);
+                        }
+                    } else {
+                        log.warn("[UNIDBG-TRACE][Engine#{}][DTRAIT] BDInstallGFManager.sharedInstance returned nil", engineId);
+                    }
+                } else if (gfCls == null) {
+                    log.warn("[UNIDBG-TRACE][Engine#{}][DTRAIT] BDInstallGFManager class not found", engineId);
+                } else {
+                    log.warn("[UNIDBG-TRACE][Engine#{}][DTRAIT] config nil, skip saveDtraitConfig", engineId);
+                }
+
+                // 2.5 注入 GF 采集配置：dtrait 生成依赖 d_* 字段表，缺失时 generator 直接报 config empty
+                installGfCollectConfigIfPresent(objc);
+                // 2.6 同步泵默认关（实测嵌套 eFunc 挂死）；采集已在装配置后经 handleCollectGF:callback: 直调启动，
+                //     此处轮询等异步采集落盘，再读 lowRisk/highRiskSecDtrait 判断（非 nil ≈ 采集完成）。
+                pumpDueDispatchAfterBlocks(emu);
+                ObjcObject gfForState = gfCls != null ? gfCls.callObjc("sharedInstance") : null;
+                if (gfForState != null) {
+                    waitForGfCollect(objc, gfCls, gfForState);
+                    logGfCollectState(objc, gfCls, gfForState, "post-install");
+                }
+
+                // 3. 核心：类方法调用（拆链后仅 BDInstallDtrait type=0/1；scene=23 属 Badger 链，不在此合成）。
+                //      - type=0/1：encryptDtraitWithType 内部若返回 NSData 则按运行时类读字节（见下方分发），
+                //        若返回 BDInstallDtraitRequestParam（did_dtrait + dtrait_timestamp）走 bind-dtrait 路径；
+                //        返回值类型由原生决定，上层不得无条件视为 sinr 信封（旧「type=23→1205B NSData」说法已废弃）。
+                //    （0/1 的 HighRisk/LowRisk 枚举属于 BDInstallGFManager.getDtraitWithType:，别混淆。）
+                //    先给 Security 兼容层备好 RSA 公钥（PKCS#1 v1.5 用 pk1，失败回退 pk2）。
+                byte[] pubKeyDer = decodePublicKeyDer(dtraitPk1);
+                if (pubKeyDer == null) {
+                    pubKeyDer = decodePublicKeyDer(dtraitPk2);
+                }
+                securityPublicKeyDer = pubKeyDer;
+                // SecKeyCreateWithData 的替身句柄：一个真实 CFData，避免 nil key 走进异常分支
+                try {
+                    com.github.unidbg.ios.objc.NSData handleData = objc.newData(new byte[]{1, 2, 3, 4});
+                    securityKeyHandlePeer = handleData != null
+                        ? UnidbgPointer.nativeValue(handleData.getPointer()) : 0L;
+                    Symbol cfRetain = emu.getMemory().findModule("CoreFoundation").findSymbolByName("_CFRetain", false);
+                    if (cfRetain != null && securityKeyHandlePeer != 0L) {
+                        for (int i = 0; i < 3; i++) {
+                            cfRetain.call(emu, securityKeyHandlePeer);
+                        }
+                    }
+                } catch (Throwable t) {
+                    log.warn("[UNIDBG-TRACE][Engine#{}][DTRAIT] key handle prepare failed: {}", engineId, t.getMessage());
+                }
+                log.info("[UNIDBG-TRACE][Engine#{}][DTRAIT] rsa public key: {} keyHandle=0x{}", engineId,
+                    pubKeyDer != null ? (pubKeyDer.length + "B DER") : "unavailable",
+                    Long.toHexString(securityKeyHandlePeer));
+                // BDInstallDtrait 链 type 仅 0/1（入口已前置拦截 23）；默认 0=bind-dtrait 对照链。
+                // scene=23 属 Badger 链，须 BadgerHandler collect 回调产出 reportData，本方法不合成。
+                long dtraitType = requestedType;
+                if (!isSupportedBdInstallDtraitType(dtraitType)) {
+                    log.warn("[UNIDBG-TRACE][Engine#{}][DTRAIT] reject encryptDtraitWithType type={} (Badger scene=23, not BDInstallDtrait)",
+                        engineId, dtraitType);
+                    return null;
+                }
+                ObjcClass bizCls = lookupCachedClass(objc, "BDInstallDtraitBizUtil");
+                if (bizCls == null) {
+                    log.warn("[UNIDBG-TRACE][Engine#{}][DTRAIT] BDInstallDtraitBizUtil class not found", engineId);
+                    return null;
+                }
+                com.github.unidbg.memory.MemoryBlock errBlock = emu.getMemory().malloc(8, true);
+                errBlock.getPointer().setLong(0, 0L);
+                ObjcObject encData;
+                try {
+                    encData = bizCls.callObjc(
+                        "encryptDtraitWithType:timtout:path:outError:",
+                        dtraitType, safeTimeout, objc.newString("/passport/dtrait/sinr/"), errBlock.getPointer());
+                    long errPtrVal = errBlock.getPointer().getLong(0);
+                    if (errPtrVal != 0L) {
+                        UnidbgPointer errUp = UnidbgPointer.pointer(emu, errPtrVal);
+                        ObjcObject errObj = errUp != null ? ObjcObject.create(emu, errUp) : null;
+                        String errDesc = errObj != null ? errObj.getDescription() : ("0x" + Long.toHexString(errPtrVal));
+                        log.warn("[UNIDBG-TRACE][Engine#{}][DTRAIT] encryptDtraitWithType outError={}", engineId, errDesc);
+                    }
+                } finally {
+                    errBlock.free();
+                }
+                if (encData == null) {
+                    log.warn("[UNIDBG-TRACE][Engine#{}][DTRAIT] encryptDtraitWithType returned nil (did={} bindDtrait={})",
+                        engineId, didDtrait, bindDtrait);
+                    return null;
+                }
+                // 检查返回对象的运行时类型，据此走 sinr 或 bind-dtrait 分支：
+                //   type=0/1 且返回 NSData → 直接读字节（信封）
+                //   type=0  → BDInstallDtraitRequestParam（did_dtrait + dtrait_timestamp）→ 读字段
+                byte[] outBytes = null;
+                ObjcClass encCls = null;
+                String encClsName = "";
+                try {
+                    encCls = encData.getObjClass();
+                    encClsName = encCls != null ? encCls.getName() : "";
+                    log.info("[UNIDBG-TRACE][Engine#{}][DTRAIT] returned class={} respondsDid={} respondsTs={} desc={}",
+                        engineId, encClsName,
+                        encCls != null && objc.respondsToSelector(encCls, "did_dtrait"),
+                        encCls != null && objc.respondsToSelector(encCls, "dtrait_timestamp"),
+                        encData.getDescription());
+                } catch (Throwable t) {
+                    log.warn("[UNIDBG-TRACE][Engine#{}][DTRAIT] inspect returned object failed: {}", engineId, t.getMessage());
+                }
+
+                // NSData 私有子类名如 __NSConcreteMutableData / __NSConcreteData / _NSInlineData
+                boolean isNSData = encClsName.contains("Data")
+                    && !encClsName.contains("RequestParam");
+                if (isNSData) {
+                    // NSData 路径：type=0/1 直接返回 NSData 信封时读字节
+                    try {
+                        NSData sinrData = encData.toNSData();
+                        outBytes = sinrData != null ? sinrData.getBytes() : null;
+                        log.info("[UNIDBG-TRACE][Engine#{}][DTRAIT] encryptDtraitWithType ok chain=bdinstall type={} did={} payloadLen={}",
+                            engineId, dtraitType, didDtrait, outBytes != null ? outBytes.length : -1);
+                    } catch (Throwable t) {
+                        log.warn("[UNIDBG-TRACE][Engine#{}][DTRAIT] read NSData sinr payload failed: {}", engineId, t.getMessage());
+                    }
+                } else {
+                    // bind-dtrait 路径：BDInstallDtraitRequestParam → 读 did_dtrait 字段
+                    String didType = "<none>";
+                    String didDesc = null;
+                    long dtraitTimestamp = 0L;
+                    try {
+                        ObjcObject didObj = encData.callObjc("did_dtrait");
+                        if (didObj != null) {
+                            ObjcClass didCls = didObj.getObjClass();
+                            didType = didCls != null ? didCls.getName() : "?";
+                            didDesc = didObj.getDescription();
+                            if (didType.contains("Data")) {
+                                NSData didData = didObj.toNSData();
+                                outBytes = didData != null ? didData.getBytes() : null;
+                            } else {
+                                outBytes = didDesc != null ? didDesc.getBytes(StandardCharsets.UTF_8) : null;
+                            }
+                        }
+                        if (encCls != null && objc.respondsToSelector(encCls, "dtrait_timestamp")) {
+                            dtraitTimestamp = encData.callObjcLong("dtrait_timestamp");
+                        }
+                    } catch (Throwable t) {
+                        log.warn("[UNIDBG-TRACE][Engine#{}][DTRAIT] read requestParam failed: {}", engineId, t.getMessage());
+                    }
+                    log.info("[UNIDBG-TRACE][Engine#{}][DTRAIT] encryptDtraitWithType ok chain=bind-dtrait type={} did={} didObjType={} payloadLen={} ts={}",
+                        engineId, dtraitType, didDtrait, didType, outBytes != null ? outBytes.length : -1, dtraitTimestamp);
+                    if (didDesc != null) {
+                        log.info("[UNIDBG-TRACE][Engine#{}][DTRAIT] did_dtrait={}",
+                            engineId, didDesc.length() > 96 ? didDesc.substring(0, 96) + "..." : didDesc);
+                    }
+                }
+                return outBytes;
+            } catch (Throwable e) {
+                logEmulatorFailureContext("BDInstallDtraitBizUtil.encryptDtraitWithType", -1L, 0L, e);
+                log.warn("[UNIDBG-TRACE][Engine#{}][DTRAIT] generateDtraitBadgerPayload failed: {}",
+                    engineId, e.getMessage(), e);
+                return null;
+            } finally {
+                popAutoreleasePool(emu, pool);
+            }
+        });
+    }
+
+    /**
+     * True when the native SDK returned device-bound headers whose structure does not match real
+     * v16.0.0 traffic (i.e. the offline stub form).
+     *
+     * 依据：{@code data/captured/api-normal.doubao.com_2026_12_09_13_09_33.har}（147 条，其中 109 条带
+     * 完整 7 头），逐条验证得到的不变量：
+     *   - {@code x-argus} = base64(khronos 的小端 uint32)，4 字节；带 {@code x-khronos} 时 109/109 逐字节相等。
+     *     它**不含**「注册态 flag」——第 2 字节只是时间戳的次低字节。
+     *   - {@code x-gorgon} 恒为 52 个小写十六进制字符，前 4 字符 {@code "8404"}、第 5~8 字符（bytes 4~5）恒为
+     *     {@code "0000"}（109/109）。
+     *   - {@code x-helios} 恒为 36 字节（48 个 base64 字符）。
+     *   - {@code x-medusa} 长度随设备/会话状态分档，不是固定枚举：老设备 445（冷启动、device_register 未完成）、
+     *     509（注册刚完成）、493（稳态，74 条）、701（mssdk 端点）；新注册游客设备实测 461~462（2026-12-10）。
+     *     服务端不按长度校验（462 字节被接受、单比特翻转被拒），故只判下界 {@link #V16_MEDUSA_MIN_BYTE_LENGTH}。
+     *   - {@code x-ladon} 恒为 {@code "AAAAAA=="}（4 个零字节），真机与离线相同，不能作为退化信号。
+     * 旧版本（v11/v14，argus 216 字符）仍按长度下限判断。
      */
     public static boolean isDegradedSignature(Map<String, String> headers) {
         if (headers == null) {
             return false;
         }
+        // x-gorgon：结构不符（例如 Java 回退的 "8404c064"+khronos hex）即视为离线占位。
+        String gorgon = headers.get("x-gorgon");
+        if (gorgon != null && !gorgon.isEmpty() && !hasV16GorgonShape(gorgon)) {
+            return true;
+        }
+        // x-helios：真机恒 36 字节。
+        String helios = headers.get("x-helios");
+        if (helios != null && !helios.isEmpty()) {
+            byte[] hb = decodeBase64Quiet(helios);
+            if (hb != null && hb.length != V16_HELIOS_BYTE_LENGTH) {
+                return true;
+            }
+        }
+        // x-medusa：长度随设备/会话状态分档（445/461/462/493/509/701…），只判下界；离线占位 621 字节需另判。
+        String medusa = headers.get("x-medusa");
+        if (medusa != null && !medusa.isEmpty()) {
+            byte[] mb = decodeBase64Quiet(medusa);
+            if (mb != null && mb.length < V16_MEDUSA_MIN_BYTE_LENGTH) {
+                return true;
+            }
+        }
         String argus = headers.get("x-argus");
         if (argus != null && !argus.isEmpty()) {
             byte[] a = decodeBase64Quiet(argus);
             if (a != null && a.length == 4) {
-                // v16：4 字节 argus，flag 字节的 0x10 位 = 离线/未注册
-                return (a[1] & 0x10) != 0;
+                // v16：argus 必须等于 khronos 的小端 uint32；无 khronos 参照时不判退化。
+                String khronos = headers.get("x-khronos");
+                if (khronos != null && !khronos.isEmpty()) {
+                    try {
+                        long t = Long.parseLong(khronos.trim());
+                        if ((a[0] & 0xFF) != (int) (t & 0xFF)
+                            || (a[1] & 0xFF) != (int) ((t >> 8) & 0xFF)
+                            || (a[2] & 0xFF) != (int) ((t >> 16) & 0xFF)
+                            || (a[3] & 0xFF) != (int) ((t >> 24) & 0xFF)) {
+                            return true;
+                        }
+                    } catch (NumberFormatException ignored) {
+                        // khronos 不是十进制时间戳，无法比对
+                    }
+                }
+            } else if (argus.length() < EXPECTED_ARGUS_MIN_LEN) {
+                // 旧版本：完整 argus 为 216 字符（162 字节），低于下限视为 stub
+                return true;
             }
-            // 旧版本：完整 argus 为 216 字符（162 字节），低于下限视为 stub
-            return argus.length() < EXPECTED_ARGUS_MIN_LEN;
         }
         String ladon = headers.get("x-ladon");
         // v16 ladon 恒为 "AAAAAA=="（正常）；仅对旧版本的非零 ladon 做长度判断
         if (ladon != null && !ladon.isEmpty() && !"AAAAAA==".equals(ladon)) {
-            return ladon.length() < EXPECTED_LADON_MIN_LEN;
+            if (ladon.length() < EXPECTED_LADON_MIN_LEN) {
+                return true;
+            }
         }
         return false;
+    }
+
+    /** v16 x-gorgon 形态：52 个小写十六进制字符，前缀 "8404"，bytes 4~5 恒为 0（109/109）。 */
+    private static boolean hasV16GorgonShape(String gorgon) {
+        if (gorgon.length() != 52) {
+            return false;
+        }
+        for (int i = 0; i < gorgon.length(); i++) {
+            char c = gorgon.charAt(i);
+            boolean hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+            if (!hex) {
+                return false;
+            }
+        }
+        return gorgon.startsWith("8404") && "0000".equals(gorgon.substring(8, 12));
     }
 
     private static byte[] decodeBase64Quiet(String s) {
@@ -1036,7 +3974,6 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         int maxRetries = 10;
         for (int attempt = 1; attempt <= maxRetries; attempt++) {
             try {
-                installIdentityGetterOverrides(emu, objc);
                 ObjcClass flowMsCls = objc.lookUpClass("FlowMSManager");
                 ObjcClass msMgrCls = objc.lookUpClass("MSManagerML");
                 if (attempt == 1) {
@@ -1166,6 +4103,118 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         return System.getProperty(key);
     }
 
+    /**
+     * 从 URL 的 query 里取单个参数值（device_id / iid / install_id 等）。
+     */
+    private static String extractQueryParam(String url, String key) {
+        if (url == null || key == null) {
+            return null;
+        }
+        int q = url.indexOf('?');
+        if (q < 0 || q + 1 >= url.length()) {
+            return null;
+        }
+        String query = url.substring(q + 1);
+        for (String pair : query.split("&")) {
+            int eq = pair.indexOf('=');
+            if (eq < 0) {
+                continue;
+            }
+            String k = pair.substring(0, eq);
+            if (!key.equals(k)) {
+                continue;
+            }
+            String v = pair.substring(eq + 1);
+            try {
+                return java.net.URLDecoder.decode(v, "UTF-8");
+            } catch (Exception ignored) {
+                return v;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * 通过 SDK 自带 setter block 注入设备身份（替代早前 HookZz 替换 MSConfigML getter 的崩溃方案）。
+     *
+     * 实测（frida）: -[MSManagerML setDeviceID] / setInstallID / setSessionID / setChannel /
+     * setBDDeviceID / setIDFA 都是无冒号方法，返回一个 block（类型编码 @?），block 才是真正的 setter。
+     * 调用 block 即可设置身份，无需 hook 任何 getter。
+     * block 布局 (arm64): isa@0(8) flags@8(4) reserved@12(4) invoke@16(8)。
+     */
+    private boolean setMsIdentityViaBlock(Emulator<DarwinFileIO> emu, ObjC objc, ObjcObject mgr,
+                                          String selector, String value) {
+        if (mgr == null || selector == null || value == null || value.isEmpty()) {
+            return false;
+        }
+        try {
+            ObjcObject block = mgr.callObjc(selector);
+            if (block == null) {
+                log.warn("[UNIDBG-TRACE][Engine#{}][MS-SET] -[MSManagerML {}] returned nil block", engineId, selector);
+                return false;
+            }
+            long blockAddr = Pointer.nativeValue(block.getPointer());
+            if (blockAddr == 0) {
+                log.warn("[UNIDBG-TRACE][Engine#{}][MS-SET] -[MSManagerML {}] block addr = 0", engineId, selector);
+                return false;
+            }
+            long invokePtr = block.getPointer().getLong(16);
+            if (invokePtr == 0) {
+                log.warn("[UNIDBG-TRACE][Engine#{}][MS-SET] -[MSManagerML {}] block invoke ptr = 0", engineId, selector);
+                return false;
+            }
+            NSString ns = objc.newString(value);
+            long nsAddr = Pointer.nativeValue(ns.getPointer());
+            emu.eFunc(invokePtr, blockAddr, nsAddr);
+            log.info("[UNIDBG-TRACE][Engine#{}][MS-SET] -[MSManagerML {}] block invoked (len={})",
+                engineId, selector, value.length());
+            return true;
+        } catch (Throwable t) {
+            log.warn("[UNIDBG-TRACE][Engine#{}][MS-SET-WARN] -[MSManagerML {}] block invoke failed: {}",
+                engineId, selector, t.getMessage());
+            return false;
+        }
+    }
+
+    /**
+     * 把 URL query 里的设备身份注入 MSManagerML（真机 metasec 用设备身份派生 x-medusa/x-helios；
+     * 不注入则引擎恒产出「无身份」461B medusa，线上 chat 被 710022002 拒绝）。
+     * 仅当 -Dunidbg.ms.injectIdentity=true 时启用；device_id=0/空（新设备注册）跳过，保持注册链路不变。
+     */
+    private void applyMsIdentityFromUrl(Emulator<DarwinFileIO> emu, ObjC objc, ObjcObject mgr, String url) {
+        if (!Boolean.getBoolean("unidbg.ms.injectIdentity")) {
+            return;
+        }
+        String deviceId = firstNonZero(extractQueryParam(url, "device_id"),
+            envOrProperty("UNIDBG_MS_DEVICE_ID"));
+        String installId = firstNonZero(extractQueryParam(url, "iid"),
+            extractQueryParam(url, "install_id"),
+            envOrProperty("UNIDBG_MS_INSTALL_ID"));
+        String sessionId = firstNonZero(extractQueryParam(url, "sessionid"),
+            extractQueryParam(url, "session_id"),
+            envOrProperty("UNIDBG_MS_SESSION_ID"));
+
+        if (deviceId != null) {
+            setMsIdentityViaBlock(emu, objc, mgr, "setDeviceID", deviceId);
+            setMsIdentityViaBlock(emu, objc, mgr, "setBDDeviceID", deviceId);
+        }
+        if (installId != null) {
+            setMsIdentityViaBlock(emu, objc, mgr, "setInstallID", installId);
+        }
+        if (sessionId != null) {
+            setMsIdentityViaBlock(emu, objc, mgr, "setSessionID", sessionId);
+        }
+    }
+
+    private static String firstNonZero(String... candidates) {
+        for (String c : candidates) {
+            if (c != null && !c.isEmpty() && !"0".equals(c)) {
+                return c;
+            }
+        }
+        return null;
+    }
+
     private Map<String, String> nsDictionaryToMap(ObjC objc, ObjcObject dict) {
         Map<String, String> map = new LinkedHashMap<>();
         ObjcObject allKeys = dict.callObjc("allKeys");
@@ -1212,6 +4261,8 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         opCounts.put("BDTGAES256GCM.encrypt", aesEncryptCalls.get());
         opCounts.put("BDTGAES256GCM.decrypt", aesDecryptCalls.get());
         opCounts.put("MSManagerML.getFeatureHash", msHeaderCalls.get());
+        opCounts.put("MSManagerML.getReportRaw", msReportRawCalls.get());
+        opCounts.put("BDInstallDtraitBizUtil.encryptDtrait", dtraitCalls.get());
         opCounts.put("BDLEncryptUtil.base64", bdlLocationCalls.get());
         opCounts.put("TTTopSignature.signerHeaders", topSignatureCalls.get());
         diag.put("operationCounts", opCounts);
@@ -1227,6 +4278,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
     @Override
     public void close() {
         if (!emulatorExecutor.isShutdown()) {
+            long closeTimeoutMs = props.getOpTimeoutMs() > 0 ? props.getOpTimeoutMs() : 30_000L;
             try {
                 emulatorExecutor.submit(() -> {
                     if (emulator != null) {
@@ -1240,11 +4292,15 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                             objcClassCache.clear();
                         }
                     }
-                }).get();
+                }).get(closeTimeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS);
+            } catch (java.util.concurrent.TimeoutException e) {
+                // 模拟器线程已挂在原生 abort 上，无法回收；daemon 线程随 JVM 退出即可
+                log.warn("[UNIDBG-TRACE][Engine#{}][CLOSE-TIMEOUT] close timed out after {}ms (emulator thread stuck)",
+                    engineId, closeTimeoutMs);
             } catch (Exception e) {
                 log.warn("[UNIDBG-TRACE][Engine#{}][CLOSE-ERR] {}", engineId, e.getMessage());
             } finally {
-                emulatorExecutor.shutdown();
+                emulatorExecutor.shutdownNow();
             }
         }
         FileUtils.deleteQuietly(workDir);

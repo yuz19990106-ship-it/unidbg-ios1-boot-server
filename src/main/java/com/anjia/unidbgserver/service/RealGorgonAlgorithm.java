@@ -101,11 +101,15 @@ public class RealGorgonAlgorithm {
     }
 
     private static String generateRealArgus(byte[] signBytes, String url, long khronos) throws Exception {
-        // v16.0.0 真机实测：x-argus 恒为 8 字符 = base64 的 4 字节 [khronos&0xFF, flag, 0x18, 0x6B]。
-        // 真机已注册设备 flag=0x20，离线未注册 flag=0x30/0x31。此处是无设备注册身份的
-        // Java 回退，必须按离线 0x30 输出，不能冒用 0x20（已注册）标记。
+        // v16.0.0 真机实测（api-normal.doubao.com HAR 109 条带 x-argus 的请求，109/109 全等）：
+        //   x-argus = base64(khronos 的小端 uint32)，即字节序 [kh&0xFF, kh>>8, kh>>16, kh>>24]。
+        // 它不含任何「注册态」标记：第 2 字节只是时间戳的次低字节。早前记录的
+        // 「flag=0x20 已注册 / 0x30~0x3F 离线」是对时间戳字节的误读，已作废。
         byte[] argus = new byte[] {
-            (byte) (khronos & 0xFF), 0x30, 0x18, 0x6B
+            (byte) (khronos & 0xFF),
+            (byte) ((khronos >> 8) & 0xFF),
+            (byte) ((khronos >> 16) & 0xFF),
+            (byte) ((khronos >> 24) & 0xFF)
         };
         return Base64.getEncoder().encodeToString(argus);
     }

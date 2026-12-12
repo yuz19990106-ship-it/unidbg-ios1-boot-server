@@ -1,6 +1,5 @@
 package com.anjia.unidbgserver.service;
 
-import com.anjia.unidbgserver.config.ApiKeyFilter;
 import com.anjia.unidbgserver.web.TTSignatureController;
 import com.anjia.unidbgserver.web.UnifiedCryptoController;
 import org.junit.jupiter.api.Test;
@@ -37,10 +36,9 @@ class SignatureAndUnifiedFixTest {
         return MockMvcBuilders.standaloneSetup(controller).build();
     }
 
-    private static MockMvc signatureMvc(TTTopSignatureService svc, ApiKeyFilter filter) {
+    private static MockMvc signatureMvc(TTTopSignatureService svc) {
         TTSignatureController controller = new TTSignatureController();
         ReflectionTestUtils.setField(controller, "signatureService", svc);
-        ReflectionTestUtils.setField(controller, "apiKeyFilter", filter);
         return MockMvcBuilders.standaloneSetup(controller).build();
     }
 
@@ -83,7 +81,7 @@ class SignatureAndUnifiedFixTest {
     @Test
     void signatureControllerHandlesNullFieldsWrongTypesAndPreservesBadDateTime500() throws Exception {
         TTTopSignatureService service = new TTTopSignatureService();
-        MockMvc mvc = signatureMvc(service, new ApiKeyFilter("secret-key"));
+        MockMvc mvc = signatureMvc(service);
 
         // Explicit JSON null values fall back safely
         mvc.perform(post("/api/signature/generate")
@@ -315,5 +313,347 @@ class SignatureAndUnifiedFixTest {
             .andExpect(jsonPath("$.request.headers.x-date").doesNotExist())
             .andExpect(jsonPath("$.request.headers.Content-Type").doesNotExist())
             .andExpect(jsonPath("$.request.headers.content-type").value("application/json; encoding=utf-8"));
+    }
+
+    @Test
+    void unifiedRequestUsesImCompatibleDefaultContentTypeAndShareForwardsCookie() throws Exception {
+        UnifiedCryptoService service = new UnifiedCryptoService();
+        GorgonServiceWorker gorgonWorker = org.mockito.Mockito.mock(GorgonServiceWorker.class);
+        TTTopSignatureService sigService = new TTTopSignatureService();
+
+        Map<String, String> signed = new LinkedHashMap<String, String>();
+        signed.put("x-gorgon", "8404abcd");
+        org.mockito.Mockito.when(gorgonWorker.getGorgon(
+                org.mockito.ArgumentMatchers.anyString(),
+                org.mockito.ArgumentMatchers.any(byte[].class)))
+            .thenReturn(java.util.concurrent.CompletableFuture.completedFuture(signed));
+        org.mockito.Mockito.when(gorgonWorker.getGorgon(
+                org.mockito.ArgumentMatchers.anyString(),
+                org.mockito.ArgumentMatchers.any(byte[].class),
+                org.mockito.ArgumentMatchers.eq("odin_tt=guest_tok")))
+            .thenReturn(java.util.concurrent.CompletableFuture.completedFuture(signed));
+
+        ReflectionTestUtils.setField(service, "gorgonServiceWorker", gorgonWorker);
+        ReflectionTestUtils.setField(service, "signatureService", sigService);
+
+        UnifiedCryptoController controller = new UnifiedCryptoController();
+        ReflectionTestUtils.setField(controller, "unifiedCryptoService", service);
+        MockMvc mvc = MockMvcBuilders.standaloneSetup(controller).build();
+
+        // /im/conversation/main 默认 Content-Type 应为 application/json; encoding=utf-8（避免 712012002）
+        mvc.perform(post("/api/unified/request")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"url\":\"https://api-normal.doubao.com/im/conversation/main?aid=482431\",\"body\":\"{}\",\"send\":false,\"includeAwsV4\":false}"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.success").value(true))
+            .andExpect(jsonPath("$.request.headers['Content-Type']").value("application/json; encoding=utf-8"));
+
+        // /api/unified/share 应透传 Cookie 给签名器，并支持 includeAwsV4=false
+        mvc.perform(post("/api/unified/share")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"conv_id\":\"38448569884954626\",\"share_total_conversation\":true,\"send\":false,\"includeAwsV4\":false,\"headers\":{\"Cookie\":\"odin_tt=guest_tok\"}}"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.success").value(true))
+            .andExpect(jsonPath("$.request.headers.Cookie").value("odin_tt=guest_tok"))
+            .andExpect(jsonPath("$.request.headers.Authorization").doesNotExist())
+            .andExpect(jsonPath("$.request.headers['Content-Type']").value("application/json; encoding=utf-8"));
+
+        org.mockito.Mockito.verify(gorgonWorker).getGorgon(
+            org.mockito.ArgumentMatchers.contains("/im/message/share/save"),
+            org.mockito.ArgumentMatchers.any(byte[].class),
+            org.mockito.ArgumentMatchers.eq("odin_tt=guest_tok"));
+    }
+
+    @Test
+    void unifiedShareAutoEnrichesDefaultUrlAndGuestCookieFromDeviceProfile() throws Exception {
+        UnifiedCryptoService service = new UnifiedCryptoService();
+        GorgonServiceWorker gorgonWorker = org.mockito.Mockito.mock(GorgonServiceWorker.class);
+        TTTopSignatureService sigService = new TTTopSignatureService();
+
+        Map<String, String> signed = new LinkedHashMap<String, String>();
+        signed.put("x-gorgon", "8404feed");
+        org.mockito.Mockito.when(gorgonWorker.getGorgon(
+                org.mockito.ArgumentMatchers.anyString(),
+                org.mockito.ArgumentMatchers.any(byte[].class),
+                org.mockito.ArgumentMatchers.anyString()))
+            .thenReturn(java.util.concurrent.CompletableFuture.completedFuture(signed));
+
+        ReflectionTestUtils.setField(service, "gorgonServiceWorker", gorgonWorker);
+        ReflectionTestUtils.setField(service, "signatureService", sigService);
+
+        EnhancedDeviceFingerprintService fpService = org.mockito.Mockito.mock(EnhancedDeviceFingerprintService.class);
+        EnhancedDeviceFingerprintService.DeviceFingerprint fp = new EnhancedDeviceFingerprintService.DeviceFingerprint();
+        fp.setDeviceId(1234567890L);
+        fp.setInstallId(9876543210L);
+        fp.setOpenudid("abcdef0123456789");
+        fp.setKlinkEgdi("EGDI_TEST_VAL");
+        fp.setOdinTt("odin_test_val");
+        fp.setTtreq("1$test");
+        org.mockito.Mockito.when(fpService.generateFullFingerprint()).thenReturn(fp);
+
+        UnifiedCryptoController controller = new UnifiedCryptoController();
+        ReflectionTestUtils.setField(controller, "unifiedCryptoService", service);
+        ReflectionTestUtils.setField(controller, "fingerprintService", fpService);
+        MockMvc mvc = MockMvcBuilders.standaloneSetup(controller).build();
+
+        mvc.perform(post("/api/unified/share")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"conv_id\":\"38448569884954626\",\"share_total_conversation\":true,\"send\":false,\"includeAwsV4\":false}"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.success").value(true))
+            .andExpect(jsonPath("$.request.url", org.hamcrest.Matchers.allOf(
+                org.hamcrest.Matchers.containsString("device_id=1234567890"),
+                org.hamcrest.Matchers.containsString("iid=9876543210"),
+                org.hamcrest.Matchers.containsString("openudid=abcdef0123456789"),
+                org.hamcrest.Matchers.containsString("klink_egdi=EGDI_TEST_VAL"),
+                org.hamcrest.Matchers.containsString("user_is_login=0")
+            )))
+            .andExpect(jsonPath("$.request.headers.Cookie", org.hamcrest.Matchers.containsString("odin_tt=odin_test_val")));
+    }
+
+    @Test
+    void mssdkServiceReturnsOkAndXKhanFromNativeEngine() {
+        GraceIpaEngine engine = org.mockito.Mockito.mock(GraceIpaEngine.class);
+        org.mockito.Mockito.when(engine.isIpaAvailable()).thenReturn(true);
+        Map<String, String> nativeHeaders = new LinkedHashMap<String, String>();
+        nativeHeaders.put("x-khan", "CMSQgIIE_TEST_KHAN");
+        org.mockito.Mockito.when(engine.getReportRaw("scene_test", "{\"k\":\"v\"}", MssdkService.MODE_REPORT))
+            .thenReturn(nativeHeaders);
+
+        MssdkService mssdkService = new MssdkService();
+        ReflectionTestUtils.setField(mssdkService, "graceIpaEngine", engine);
+
+        Map<String, Object> out = mssdkService.report("scene_test", "{\"k\":\"v\"}");
+        assertEquals("ok", out.get("status"));
+        assertEquals("/ri/report", out.get("endpoint"));
+        assertEquals(MssdkService.MODE_REPORT, out.get("mode"));
+        assertEquals("CMSQgIIE_TEST_KHAN", out.get("x-khan"));
+    }
+
+    @Test
+    void outboundProxyParserSupportsHttpSocks5AndMasksCredentials() {
+        OutboundHttpClientService.ParsedProxy socks = OutboundHttpClientService.parseProxy("socks5://122.246.13.220:10007");
+        assertEquals(java.net.Proxy.Type.SOCKS, socks.proxy.type());
+        assertEquals("socks5://122.246.13.220:10007", socks.maskedLabel);
+        assertEquals(null, socks.basicAuthHeader);
+
+        OutboundHttpClientService.ParsedProxy httpAuth = OutboundHttpClientService.parseProxy("http://alice:secret@10.0.0.1:8080");
+        assertEquals(java.net.Proxy.Type.HTTP, httpAuth.proxy.type());
+        assertEquals("http://10.0.0.1:8080", httpAuth.maskedLabel);
+        org.junit.jupiter.api.Assertions.assertTrue(httpAuth.basicAuthHeader.startsWith("Basic "));
+        org.junit.jupiter.api.Assertions.assertFalse(httpAuth.maskedLabel.contains("secret"));
+
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
+            () -> OutboundHttpClientService.parseProxy("ftp://10.0.0.1:21"));
+    }
+
+    @Test
+    void pureJavaGuestRegisterAndShareForwardsProxyWithoutHar() throws Exception {
+        UnifiedCryptoService service = new UnifiedCryptoService();
+        GorgonServiceWorker gorgonWorker = org.mockito.Mockito.mock(GorgonServiceWorker.class);
+        TTTopSignatureService sigService = new TTTopSignatureService();
+
+        Map<String, String> signed = new LinkedHashMap<String, String>();
+        signed.put("x-gorgon", "8404cafe");
+        org.mockito.Mockito.when(gorgonWorker.getGorgon(
+                org.mockito.ArgumentMatchers.anyString(),
+                org.mockito.ArgumentMatchers.any(byte[].class),
+                org.mockito.ArgumentMatchers.anyString()))
+            .thenReturn(java.util.concurrent.CompletableFuture.completedFuture(signed));
+        ReflectionTestUtils.setField(service, "gorgonServiceWorker", gorgonWorker);
+        ReflectionTestUtils.setField(service, "signatureService", sigService);
+
+        EnhancedDeviceFingerprintService fpService = org.mockito.Mockito.mock(EnhancedDeviceFingerprintService.class);
+        EnhancedDeviceFingerprintService.DeviceFingerprint fp = new EnhancedDeviceFingerprintService.DeviceFingerprint();
+        fp.setDeviceId(9988776655L);
+        fp.setInstallId(1122334455L);
+        fp.setOpenudid("0123456789abcdef0123456789abcdef01234567");
+        fp.setKlinkEgdi("EGDI_PURE_JAVA");
+        fp.setOdinTt("odin_pure_java");
+        fp.setTtreq("1$pure");
+        org.mockito.Mockito.when(fpService.generateFullFingerprint()).thenReturn(fp);
+
+        com.anjia.unidbgserver.web.EnhancedDeviceController regController =
+            org.mockito.Mockito.mock(com.anjia.unidbgserver.web.EnhancedDeviceController.class);
+        Map<String, Object> regPayload = new LinkedHashMap<String, Object>();
+        Map<String, Object> ident = new LinkedHashMap<String, Object>();
+        ident.put("device_id", 9988776655L);
+        ident.put("install_id", 1122334455L);
+        regPayload.put("registered_identity", ident);
+        org.mockito.Mockito.when(regController.testRegister(true, null, null, "socks5://1.2.3.4:1080"))
+            .thenReturn(org.springframework.http.ResponseEntity.ok(regPayload));
+
+        OutboundHttpClientService outbound = org.mockito.Mockito.mock(OutboundHttpClientService.class);
+        org.mockito.Mockito.when(outbound.send(
+                org.mockito.ArgumentMatchers.eq("POST"),
+                org.mockito.ArgumentMatchers.contains("/im/conversation/main"),
+                org.mockito.ArgumentMatchers.anyMap(),
+                org.mockito.ArgumentMatchers.any(byte[].class),
+                org.mockito.ArgumentMatchers.eq("socks5://1.2.3.4:1080")))
+            .thenReturn(new OutboundHttpClientService.OutboundResponse(
+                200, new LinkedHashMap<String, String>(),
+                "{\"downlink_body\":{\"get_conv_main_downlink_body\":{\"conversation_info\":{\"conversation_id\":\"384500001\",\"last_section_id\":\"384500002\",\"creator_id\":\"777\"}}}}".getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                12L));
+        org.mockito.Mockito.when(outbound.send(
+                org.mockito.ArgumentMatchers.eq("POST"),
+                org.mockito.ArgumentMatchers.contains("/im/message/share/save"),
+                org.mockito.ArgumentMatchers.anyMap(),
+                org.mockito.ArgumentMatchers.any(byte[].class),
+                org.mockito.ArgumentMatchers.eq("socks5://1.2.3.4:1080")))
+            .thenReturn(new OutboundHttpClientService.OutboundResponse(
+                200, new LinkedHashMap<String, String>(),
+                "{\"code\":0,\"data\":{\"share_id\":\"xPureJava123\",\"share_url\":\"https://www.doubao.com/thread/xPureJava123\",\"qr_code_url\":\"https://s.doubao.com/abc/\"}}".getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                15L));
+
+        UnifiedCryptoController controller = new UnifiedCryptoController();
+        ReflectionTestUtils.setField(controller, "unifiedCryptoService", service);
+        ReflectionTestUtils.setField(controller, "fingerprintService", fpService);
+        ReflectionTestUtils.setField(controller, "enhancedDeviceController", regController);
+        ReflectionTestUtils.setField(controller, "outboundHttpClientService", outbound);
+        MockMvc mvc = MockMvcBuilders.standaloneSetup(controller).build();
+
+        mvc.perform(post("/api/unified/guest/register-and-share")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"fresh\":true,\"proxy\":\"socks5://1.2.3.4:1080\"}"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.success").value(true))
+            .andExpect(jsonPath("$.proxy").value("socks5://1.2.3.4:1080"))
+            .andExpect(jsonPath("$.conversation_id").value("384500001"))
+            .andExpect(jsonPath("$.share_url").value("https://www.doubao.com/thread/xPureJava123"));
+    }
+
+    @Test
+    void pureJavaChatCompletionParsesSseReplyAndStreamErrorWithoutHar() throws Exception {
+        UnifiedCryptoService service = new UnifiedCryptoService();
+        GorgonServiceWorker gorgonWorker = org.mockito.Mockito.mock(GorgonServiceWorker.class);
+        TTTopSignatureService sigService = new TTTopSignatureService();
+
+        Map<String, String> signed = new LinkedHashMap<String, String>();
+        signed.put("x-gorgon", "8404beef");
+        org.mockito.Mockito.when(gorgonWorker.getGorgon(
+                org.mockito.ArgumentMatchers.anyString(),
+                org.mockito.ArgumentMatchers.any(byte[].class),
+                org.mockito.ArgumentMatchers.anyString()))
+            .thenReturn(java.util.concurrent.CompletableFuture.completedFuture(signed));
+        ReflectionTestUtils.setField(service, "gorgonServiceWorker", gorgonWorker);
+        ReflectionTestUtils.setField(service, "signatureService", sigService);
+
+        EnhancedDeviceFingerprintService fpService = org.mockito.Mockito.mock(EnhancedDeviceFingerprintService.class);
+        EnhancedDeviceFingerprintService.DeviceFingerprint fp = new EnhancedDeviceFingerprintService.DeviceFingerprint();
+        fp.setDeviceId(9988776655L);
+        fp.setInstallId(1122334455L);
+        fp.setOdinTt("odin_chat_test");
+        org.mockito.Mockito.when(fpService.generateFullFingerprint()).thenReturn(fp);
+
+        OutboundHttpClientService outbound = org.mockito.Mockito.mock(OutboundHttpClientService.class);
+        String sseReply = "id: 0\nevent: SSE_ACK\ndata: {\"query_list\":[{\"question_id\":\"q1001\"}],\"ack_client_meta\":{\"conversation_id\":\"384599999\"}}\n\n"
+            + "id: 1\nevent: CHUNK_DELTA\ndata: {\"message_id\":\"m2002\",\"patch_op\":[{\"patch_value\":{\"content_block\":[{\"content\":{\"text_block\":{\"text\":\"地球是太阳系第三颗行星\"}}}]}}]}\n\n";
+        org.mockito.Mockito.when(outbound.send(
+                org.mockito.ArgumentMatchers.eq("POST"),
+                org.mockito.ArgumentMatchers.contains("/chat/completion"),
+                org.mockito.ArgumentMatchers.anyMap(),
+                org.mockito.ArgumentMatchers.any(byte[].class),
+                org.mockito.ArgumentMatchers.eq("socks5://1.2.3.4:1080")))
+            .thenReturn(new OutboundHttpClientService.OutboundResponse(
+                200, new LinkedHashMap<String, String>(),
+                sseReply.getBytes(java.nio.charset.StandardCharsets.UTF_8), 20L));
+
+        UnifiedCryptoController controller = new UnifiedCryptoController();
+        ReflectionTestUtils.setField(controller, "unifiedCryptoService", service);
+        ReflectionTestUtils.setField(controller, "fingerprintService", fpService);
+        ReflectionTestUtils.setField(controller, "outboundHttpClientService", outbound);
+        MockMvc mvc = MockMvcBuilders.standaloneSetup(controller).build();
+
+        mvc.perform(post("/api/unified/chat/completion")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"message\":\"介绍地球\",\"conversation_id\":\"384599999\",\"proxy\":\"socks5://1.2.3.4:1080\"}"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.success").value(true))
+            .andExpect(jsonPath("$.request.headers.Accept").value("text/event-stream"))
+            .andExpect(jsonPath("$.conversation_id").value("384599999"))
+            .andExpect(jsonPath("$.reply_text").value("地球是太阳系第三颗行星"))
+            .andExpect(jsonPath("$.message_id_list[0]").value("q1001"))
+            .andExpect(jsonPath("$.message_id_list[1]").value("m2002"));
+    }
+
+    @Test
+    void chatCompletionSupportsDeepThinkAndExpertModeOptionsAndChunkDelta() throws Exception {
+        UnifiedCryptoService service = new UnifiedCryptoService();
+        GorgonServiceWorker gorgonWorker = org.mockito.Mockito.mock(GorgonServiceWorker.class);
+        TTTopSignatureService sigService = new TTTopSignatureService();
+
+        Map<String, String> signed = new LinkedHashMap<String, String>();
+        signed.put("x-gorgon", "8404beef");
+        org.mockito.Mockito.when(gorgonWorker.getGorgon(
+                org.mockito.ArgumentMatchers.anyString(),
+                org.mockito.ArgumentMatchers.any(byte[].class),
+                org.mockito.ArgumentMatchers.anyString()))
+            .thenReturn(java.util.concurrent.CompletableFuture.completedFuture(signed));
+        ReflectionTestUtils.setField(service, "gorgonServiceWorker", gorgonWorker);
+        ReflectionTestUtils.setField(service, "signatureService", sigService);
+
+        EnhancedDeviceFingerprintService fpService = org.mockito.Mockito.mock(EnhancedDeviceFingerprintService.class);
+        EnhancedDeviceFingerprintService.DeviceFingerprint fp = new EnhancedDeviceFingerprintService.DeviceFingerprint();
+        fp.setDeviceId(9988776655L);
+        fp.setInstallId(1122334455L);
+        fp.setOdinTt("odin_chat_test");
+        org.mockito.Mockito.when(fpService.generateFullFingerprint()).thenReturn(fp);
+
+        OutboundHttpClientService outbound = org.mockito.Mockito.mock(OutboundHttpClientService.class);
+        String sseReply = "id: 0\nevent: SSE_ACK\ndata: {\"query_list\":[{\"question_id\":\"q2001\"}],\"ack_client_meta\":{\"conversation_id\":\"384599999\"}}\n\n"
+            + "id: 1\nevent: STREAM_MSG_NOTIFY\ndata: {\"content\":{\"content_block\":[{\"content\":{\"text_block\":{\"text\":\"答\"}}}]}}\n\n"
+            + "id: 2\nevent: STREAM_CHUNK\ndata: {\"message_id\":\"m3003\",\"patch_op\":[{\"patch_value\":{\"content_block\":[{\"content\":{\"thinking_block\":{\"text\":\"先列方程\"},\"text_block\":{\"text\":\"案\"}}}]}}]}\n\n"
+            + "id: 3\nevent: CHUNK_DELTA\ndata: {\"text\":\"是42\"}\n\n";
+        org.mockito.Mockito.when(outbound.send(
+                org.mockito.ArgumentMatchers.eq("POST"),
+                org.mockito.ArgumentMatchers.contains("/chat/completion"),
+                org.mockito.ArgumentMatchers.anyMap(),
+                org.mockito.ArgumentMatchers.any(byte[].class)))
+            .thenReturn(new OutboundHttpClientService.OutboundResponse(
+                200, new LinkedHashMap<String, String>(),
+                sseReply.getBytes(java.nio.charset.StandardCharsets.UTF_8), 25L));
+
+        UnifiedCryptoController controller = new UnifiedCryptoController();
+        ReflectionTestUtils.setField(controller, "unifiedCryptoService", service);
+        ReflectionTestUtils.setField(controller, "fingerprintService", fpService);
+        ReflectionTestUtils.setField(controller, "outboundHttpClientService", outbound);
+        MockMvc mvc = MockMvcBuilders.standaloneSetup(controller).build();
+
+        String respJson = mvc.perform(post("/api/unified/chat/completion")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"message\":\"算质数\",\"conversation_id\":\"384599999\",\"need_deep_think\":3,\"reasoning_effort\":5,\"model_item_key\":\"3\",\"mode_id\":\"1\",\"agent_mode\":2,\"support_chunk_delta\":false,\"click_clear_context\":false}"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.success").value(true))
+            .andExpect(jsonPath("$.chat_options.need_deep_think").value(3))
+            .andExpect(jsonPath("$.chat_options.reasoning_effort").value(5))
+            .andExpect(jsonPath("$.chat_options.model_item_key").value("3"))
+            .andExpect(jsonPath("$.chat_options.mode_id").value("1"))
+            .andExpect(jsonPath("$.chat_options.agent_mode").value(2))
+            .andExpect(jsonPath("$.chat_options.support_chunk_delta").value(false))
+            .andExpect(jsonPath("$.chat_options.click_clear_context").value(false))
+            .andExpect(jsonPath("$.reply_text").value("答案是42"))
+            .andExpect(jsonPath("$.thinking_text").value("先列方程"))
+            .andReturn().getResponse().getContentAsString();
+
+        com.fasterxml.jackson.databind.ObjectMapper mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+        com.fasterxml.jackson.databind.JsonNode root = mapper.readTree(respJson);
+        com.fasterxml.jackson.databind.JsonNode reqBody = mapper.readTree(root.path("request").path("body").asText());
+        assertEquals("3", reqBody.path("ext").path("need_deep_think").asText());
+        assertEquals("2", reqBody.path("ext").path("agent_mode").asText());
+        assertEquals("false", reqBody.path("ext").path("click_clear_context").asText());
+        assertEquals(3, reqBody.path("option").path("need_deep_think").asInt());
+        assertEquals(2, reqBody.path("option").path("agent_mode").asInt());
+        assertEquals("3", reqBody.path("option").path("model_config").path("model_item_key").asText());
+        assertEquals(5, reqBody.path("option").path("model_config").path("reasoning_effort").asInt());
+        assertEquals("1", reqBody.path("option").path("aggregate_params").path("mode_id").asText());
+        assertEquals("5", reqBody.path("option").path("aggregate_params").path("reasoning_effort").asText());
+        assertEquals(false, reqBody.path("option").path("sse_recv_event_options").path("support_chunk_delta").asBoolean());
+
+        // Invalid int parameter returns 400
+        mvc.perform(post("/api/unified/chat/completion")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"message\":\"hi\",\"need_deep_think\":\"not-an-int\",\"send\":false}"))
+            .andExpect(status().isBadRequest())
+            .andExpect(jsonPath("$.success").value(false));
     }
 }

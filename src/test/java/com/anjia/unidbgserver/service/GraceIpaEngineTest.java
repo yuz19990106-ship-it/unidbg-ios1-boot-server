@@ -122,5 +122,26 @@ class GraceIpaEngineTest {
         );
         System.out.println("Native TTTopSignature result: " + res);
         assertNotNull(res, "原生 TTTopSignature 应返回签名头字典");
+        String auth = res.get("authorization");
+        assertNotNull(auth, "原生 TTTopSignature 应返回 authorization 头");
+        assertTrue(auth.contains("SignedHeaders=host;x-amz-date,"),
+            "SignedHeaders 应包含 host;x-amz-date 且不重复，实际=" + auth);
+        assertTrue(!auth.contains("x-amz-date;x-amz-date"),
+            "SignedHeaders 不应重复包含 x-amz-date，实际=" + auth);
+    }
+
+    @Test
+    void testNativeMsManagerGetReportRaw() {
+        Map<String, String> reportHeaders = engine.getReportRaw(null, null, MssdkService.MODE_REPORT);
+        System.out.println("Native MSManagerML getReportRaw(mode=3): " + reportHeaders);
+        assertNotNull(reportHeaders, "getReportRaw(mode=3) 不应返回 null");
+        assertNotNull(reportHeaders.get("x-khan"), "getReportRaw(mode=3) 应返回 x-khan");
+        assertTrue(!reportHeaders.get("x-khan").isEmpty(), "x-khan 不应为空");
+
+        Map<String, String> tokenHeaders = engine.getReportRaw("init", "{\"k\":\"v\"}", MssdkService.MODE_GET_TOKEN);
+        System.out.println("Native MSManagerML getReportRaw(mode=2): " + tokenHeaders);
+        assertNotNull(tokenHeaders, "getReportRaw(mode=2) 不应返回 null");
+        assertNotNull(tokenHeaders.get("x-khan"), "getReportRaw(mode=2) 应返回 x-khan");
+        assertTrue(!tokenHeaders.get("x-khan").isEmpty(), "x-khan 不应为空");
     }
 }

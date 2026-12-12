@@ -483,10 +483,6 @@
       <label for="baseUrl">Base URL</label>
       <input id="baseUrl" class="mono" />
     </div>
-    <div class="field-inline">
-      <label for="apiKey">X-API-Key</label>
-      <input id="apiKey" class="mono" type="password" placeholder="可选（未开启则留空）" />
-    </div>
     <button class="status-pill" id="readyBtn" title="点击刷新就绪状态">
       <span class="status-dot" id="readyDot"></span>
       <span id="readyText">检测中...</span>
@@ -525,7 +521,6 @@
   };
 
   const baseUrlEl = document.getElementById("baseUrl");
-  const apiKeyEl = document.getElementById("apiKey");
   const searchEl = document.getElementById("searchInput");
   const navEl = document.getElementById("navList");
   const wsEl = document.getElementById("workspace");
@@ -536,7 +531,6 @@
     ? location.origin
     : "http://127.0.0.1:9999";
   baseUrlEl.value = localStorage.getItem("unidbg_docs_base") || defaultOrigin;
-  apiKeyEl.value = localStorage.getItem("unidbg_docs_apikey") || "";
   if (localStorage.getItem("unidbg_docs_theme") === "light") {
     document.body.classList.add("light");
   }
@@ -544,10 +538,6 @@
   baseUrlEl.addEventListener("change", () => {
     localStorage.setItem("unidbg_docs_base", baseUrlEl.value.trim());
     checkReady();
-    renderCurl();
-  });
-  apiKeyEl.addEventListener("input", () => {
-    localStorage.setItem("unidbg_docs_apikey", apiKeyEl.value);
     renderCurl();
   });
   document.getElementById("themeBtn").addEventListener("click", () => {
@@ -767,8 +757,6 @@
     if (!ep || !preview) return;
     const url = buildTargetUrl();
     const parts = [`curl -X ${ep.method.toUpperCase()} '${url.replace(/'/g, "'\\''")}'`];
-    const key = apiKeyEl.value.trim();
-    if (key) parts.push(`  -H 'X-API-Key: ${key.replace(/'/g, "'\\''")}'`);
     const ctEl = document.getElementById("ctSelect");
     const bodyEl = document.getElementById("bodyInput");
     if (ep.method === "post" && bodyEl && bodyEl.value !== "") {
@@ -786,8 +774,6 @@
     const respHeaders = document.getElementById("respHeaders");
     const url = buildTargetUrl();
     const headers = {};
-    const key = apiKeyEl.value.trim();
-    if (key) headers["X-API-Key"] = key;
 
     const initOpts = { method: ep.method.toUpperCase(), headers };
     const bodyEl = document.getElementById("bodyInput");

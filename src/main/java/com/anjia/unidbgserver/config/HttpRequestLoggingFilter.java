@@ -14,7 +14,6 @@ import javax.servlet.ServletException;
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
 import java.io.IOException;
-import java.util.Locale;
 import java.util.UUID;
 
 /**
@@ -22,7 +21,6 @@ import java.util.UUID;
  * <ul>
  *   <li>为每个请求绑定短 {@code reqId} 到 SLF4J MDC（并回写 {@code X-Request-Id} 响应头），方便串联整条调用链日志</li>
  *   <li>受 {@link DebugLoggingProperties#isHttpLoggingActive()} 开关控制，调试默认开启，生产可一键关闭</li>
- *   <li>对敏感 Query 参数（cookie/token/secret/key/authorization 等）自动脱敏，避免泄漏凭据</li>
  * </ul>
  */
 @Component
@@ -55,7 +53,7 @@ public class HttpRequestLoggingFilter extends OncePerRequestFilter {
 
         if (active) {
             String querySummary = loggingProperties.isIncludeQuery()
-                ? maskQueryString(request.getQueryString(), loggingProperties.getMaxPayloadPreview())
+                ? formatQueryString(request.getQueryString(), loggingProperties.getMaxPayloadPreview())
                 : "<hidden>";
             if (healthProbe) {
                 log.debug("[HTTP-IN][reqId={}] {} {} remote={}", reqId, method, uri, request.getRemoteAddr());
@@ -112,43 +110,13 @@ public class HttpRequestLoggingFilter extends OncePerRequestFilter {
         return uri.endsWith("/health") || uri.endsWith("/ready") || uri.equals("/nginx-health");
     }
 
-    static String maskQueryString(String rawQuery, int maxLen) {
+    static String formatQueryString(String rawQuery, int maxLen) {
         if (rawQuery == null || rawQuery.isEmpty()) {
             return "";
         }
-        String[] pairs = rawQuery.split("&");
-        StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < pairs.length; i++) {
-            if (i > 0) {
-                sb.append('&');
-            }
-            String pair = pairs[i];
-            int eq = pair.indexOf('=');
-            if (eq < 0) {
-                sb.append(pair);
-            } else {
-                String k = pair.substring(0, eq);
-                String v = pair.substring(eq + 1);
-                if (isSensitiveKey(k)) {
-                    sb.append(k).append("=***");
-                } else {
-                    sb.append(k).append('=').append(v);
-                }
-            }
-            if (sb.length() > maxLen) {
-                return sb.substring(0, maxLen) + "...(truncated)";
-            }
+        if (rawQuery.length() > maxLen) {
+            return rawQuery.substring(0, maxLen) + "...(truncated)";
         }
-        return sb.toString();
-    }
-
-    private static boolean isSensitiveKey(String key) {
-        String lower = key.toLowerCase(Locale.ROOT);
-        return lower.contains("cookie")
-            || lower.contains("token")
-            || lower.contains("secret")
-            || lower.contains("key")
-            || lower.contains("auth")
-            || lower.contains("pass");
+        return rawQuery;
     }
 }
