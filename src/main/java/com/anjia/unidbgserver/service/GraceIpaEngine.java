@@ -3352,6 +3352,97 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
     }
 
     /**
+     * 调用原生 {@code -[BDInstallGFManager swordData:]} 将明文 JSON 字节封装为
+     * BDInstall Sword 帧（Base64 字符串，解码后以 {@code AC 00 14 00} 开头，对应
+     * {@code /service/3/device_sdk/stats_collect/} 的两段式请求体与内层 {@code header}）。
+     *
+     * @param plainBytes 待封装明文字节（通常为 UTF-8 JSON）
+     * @return Sword Base64 字符串；引擎未就绪或原生返回 nil 时返回 null
+     */
+    public String swordPack(byte[] plainBytes) {
+        if (!isIpaAvailable() || plainBytes == null || plainBytes.length == 0) {
+            return null;
+        }
+        return executeOnEmulatorThread("BDInstallGFManager.swordData", () -> {
+            Emulator<DarwinFileIO> emu = ensureEmulatorLoaded();
+            ObjC objc = ObjC.getInstance(emu);
+            long pool = pushAutoreleasePool(emu);
+            try {
+                ObjcClass gfCls = lookupCachedClass(objc, "BDInstallGFManager");
+                if (gfCls == null) {
+                    log.warn("[UNIDBG-TRACE][Engine#{}][SWORD] BDInstallGFManager class not found", engineId);
+                    return null;
+                }
+                ObjcObject gf = gfCls.callObjc("sharedInstance");
+                if (gf == null) {
+                    log.warn("[UNIDBG-TRACE][Engine#{}][SWORD] BDInstallGFManager.sharedInstance returned nil", engineId);
+                    return null;
+                }
+                if (!objc.respondsToSelector(gfCls, "swordData:")) {
+                    log.warn("[UNIDBG-TRACE][Engine#{}][SWORD] swordData: selector missing", engineId);
+                    return null;
+                }
+                // 优先按 NSData 调用（方法名 swordData:）；若返回 nil 再尝试 NSJSONSerialization -> NSDictionary 与 NSString。
+                ObjcObject out = null;
+                String usedInput = "NSData";
+                NSData dataArg = objc.newData(plainBytes);
+                if (dataArg != null) {
+                    out = gf.callObjc("swordData:", dataArg);
+                }
+                if (out == null) {
+                    ObjcClass jsonCls = lookupCachedClass(objc, "NSJSONSerialization");
+                    if (jsonCls != null && dataArg != null) {
+                        try {
+                            ObjcObject parsed = jsonCls.callObjc("JSONObjectWithData:options:error:", dataArg, 0L, null);
+                            if (parsed != null) {
+                                usedInput = "NSDictionary";
+                                out = gf.callObjc("swordData:", parsed);
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+                if (out == null) {
+                    String plainStr = new String(plainBytes, StandardCharsets.UTF_8);
+                    usedInput = "NSString";
+                    out = gf.callObjc("swordData:", objc.newString(plainStr));
+                }
+                if (out == null) {
+                    log.warn("[UNIDBG-TRACE][Engine#{}][SWORD] swordData: returned nil (inLen={})", engineId, plainBytes.length);
+                    return null;
+                }
+                ObjcClass outCls = out.getObjClass();
+                String outClsName = outCls != null ? outCls.getName() : "?";
+                String b64Result;
+                if (outClsName.contains("Data")) {
+                    NSData outData = out.toNSData();
+                    byte[] raw = outData != null ? outData.getBytes() : null;
+                    b64Result = (raw != null && raw.length > 0) ? java.util.Base64.getEncoder().encodeToString(raw) : null;
+                } else {
+                    String desc = out.getDescription();
+                    if (desc != null && !desc.isEmpty()) {
+                        // iOS swordData: 可能带 Base64 换行符(\r\n)，规范化为单行标准 Base64（对齐 HAR #46/#43）
+                        b64Result = desc.replace("\r", "").replace("\n", "").trim();
+                    } else {
+                        b64Result = null;
+                    }
+                }
+                log.info("[UNIDBG-TRACE][Engine#{}][SWORD] swordData: ok input={} inLen={} outCls={} b64Len={} prefix={}",
+                    engineId, usedInput, plainBytes.length, outClsName,
+                    b64Result != null ? b64Result.length() : -1,
+                    b64Result != null ? b64Result.substring(0, Math.min(16, b64Result.length())) : "nil");
+                return b64Result;
+            } catch (Throwable e) {
+                logEmulatorFailureContext("BDInstallGFManager.swordData", -1L, 0L, e);
+                log.warn("[UNIDBG-TRACE][Engine#{}][SWORD] swordPack failed: {}", engineId, e.getMessage(), e);
+                return null;
+            } finally {
+                popAutoreleasePool(emu, pool);
+            }
+        });
+    }
+
+    /**
      * BDInstallDtrait 链(type 仅 0/1)与 Badger 链(scene=23)必须拆开：type=23 不是
      * BDInstallDtraitBizUtil.encryptDtraitWithType 的合法入参，强行透传只会在
      * dispatch_semaphore_wait 处挂住后返回 nil。Badger 载荷须经 BadgerHandler

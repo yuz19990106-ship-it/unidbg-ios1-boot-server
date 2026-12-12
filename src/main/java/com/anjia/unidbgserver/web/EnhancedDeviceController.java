@@ -355,6 +355,57 @@ public class EnhancedDeviceController {
     }
 
     /**
+     * POST /api/enhanced/sword-pack
+     * 调用原生 {@code -[BDInstallGFManager swordData:]} 将请求体明文（JSON/UTF-8 字节）
+     * 封装为 BDInstall Sword 帧（Base64 文本，解码后以 {@code AC 00 14 00} 开头），
+     * 用于动态构造 {@code /service/3/device_sdk/stats_collect/} 的 {@code header} 与外层请求体。
+     */
+    @PostMapping("sword-pack")
+    public ResponseEntity<Map<String, Object>> swordPack(
+        @RequestBody(required = false) byte[] body
+    ) {
+        Map<String, Object> result = new LinkedHashMap<>();
+        try {
+            if (graceIpaEngine == null || !graceIpaEngine.isReady()) {
+                result.put("status", "error");
+                result.put("message", "GraceIpaEngine 未就绪（IPA 缺失或未加载完成）");
+                return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(result);
+            }
+            if (body == null || body.length == 0) {
+                result.put("status", "error");
+                result.put("message", "body 不能为空");
+                return ResponseEntity.status(HttpStatus.BAD_REQUEST).body(result);
+            }
+            String swordB64 = graceIpaEngine.swordPack(body);
+            if (swordB64 == null || swordB64.isEmpty()) {
+                result.put("status", "error");
+                result.put("message", "原生 BDInstallGFManager.swordData: 返回为空");
+                return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(result);
+            }
+            result.put("status", "success");
+            result.put("sword_b64", swordB64);
+            result.put("b64_length", swordB64.length());
+            try {
+                byte[] decoded = Base64.getDecoder().decode(swordB64);
+                result.put("bin_length", decoded.length);
+                StringBuilder hex = new StringBuilder();
+                for (int i = 0; i < Math.min(8, decoded.length); i++) {
+                    hex.append(String.format("%02x", decoded[i] & 0xFF));
+                }
+                result.put("head_hex", hex.toString());
+            } catch (IllegalArgumentException ignored) {
+                // 原生若返回非标准 Base64 字符集，跳过解码元数据
+            }
+            return ResponseEntity.ok(result);
+        } catch (Exception e) {
+            log.error("[SWORD-PACK] 封装失败", e);
+            result.put("status", "error");
+            result.put("message", e.getMessage());
+            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(result);
+        }
+    }
+
+    /**
      * 构造注册请求URL（16.0.0 对齐 HAR #146 device_register）
      * 域名从 api5-normal-gl 切换为 api-normal，Query 参数补全至真机 16.0.0 结构。
      */

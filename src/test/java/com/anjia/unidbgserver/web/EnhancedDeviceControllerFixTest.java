@@ -289,4 +289,41 @@ class EnhancedDeviceControllerFixTest {
 
         org.mockito.Mockito.verify(engine).setGfCollectConfig("GFCFG_INLINE");
     }
+
+    @Test
+    void swordPack_returnsBase64FrameAndHeadHex() throws Exception {
+        EnhancedDeviceController controller = new EnhancedDeviceController();
+        com.anjia.unidbgserver.service.GraceIpaEngine engine =
+                mock(com.anjia.unidbgserver.service.GraceIpaEngine.class);
+        when(engine.isReady()).thenReturn(true);
+        // AC 00 14 00 01 02 03 04 -> base64 "rAAUAAECAwQ="
+        String mockSword = java.util.Base64.getEncoder().encodeToString(
+                new byte[]{(byte) 0xAC, 0x00, 0x14, 0x00, 0x01, 0x02, 0x03, 0x04});
+        when(engine.swordPack(any(byte[].class))).thenReturn(mockSword);
+        ReflectionTestUtils.setField(controller, "graceIpaEngine", engine);
+
+        MockMvc mvc = MockMvcBuilders.standaloneSetup(controller).build();
+        mvc.perform(post("/api/enhanced/sword-pack")
+                        .contentType(org.springframework.http.MediaType.APPLICATION_JSON)
+                        .content("{\"fetch_config\":true}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("success"))
+                .andExpect(jsonPath("$.sword_b64").value(mockSword))
+                .andExpect(jsonPath("$.bin_length").value(8))
+                .andExpect(jsonPath("$.head_hex").value("ac00140001020304"));
+    }
+
+    @Test
+    void swordPack_rejectsEmptyBody() throws Exception {
+        EnhancedDeviceController controller = new EnhancedDeviceController();
+        com.anjia.unidbgserver.service.GraceIpaEngine engine =
+                mock(com.anjia.unidbgserver.service.GraceIpaEngine.class);
+        when(engine.isReady()).thenReturn(true);
+        ReflectionTestUtils.setField(controller, "graceIpaEngine", engine);
+
+        MockMvc mvc = MockMvcBuilders.standaloneSetup(controller).build();
+        mvc.perform(post("/api/enhanced/sword-pack"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.status").value("error"));
+    }
 }
