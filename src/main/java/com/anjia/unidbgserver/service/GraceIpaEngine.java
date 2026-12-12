@@ -3443,6 +3443,90 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
     }
 
     /**
+     * 调用原生 {@code -[BDInstallGFManager generateGFCollectHeader:]}（类型 {@code @24@0:8@16}，
+     * IMP 0x100475d4c，探针 GfCollectHeaderProbeTest 已实测）生成 stats_collect 第二段内层
+     * header 基础字典，并经 NSJSONSerialization 序列化为 JSON 文本返回。
+     *
+     * <p>实测语义：入参对象被原样写入返回字典的 {@code encrypted_dtrait} 键，入参 nil 时
+     * 整键省略；GF 配置是否安装不影响生成。返回 13 键
+     * （aid/app_version/device_brand/device_model/device_platform/device_type/display_name/
+     * encrypted_dtrait/os/os_version/package/sdk_version/version_code）。⚠️ 其中
+     * aid/device_model/os_version/sdk_version 在 unidbg 占位环境下为不可靠值
+     * （aid=0、iPhone6,2、7.1、每次调用变化的指针样值），调用方必须用设备指纹值覆写，
+     * 本方法只负责原生基础字段生成，不做覆写、不臆造 sdk_version。
+     *
+     * @param encryptedDtrait 设备侧采集产出的真实 encrypted_dtrait 串；null 时原生省略该键
+     * @return header 明文 JSON 文本；引擎未就绪/原生返回 nil/非字典时返回 null
+     */
+    public String generateGfCollectHeader(String encryptedDtrait) {
+        if (!isIpaAvailable()) {
+            return null;
+        }
+        return executeOnEmulatorThread("BDInstallGFManager.generateGFCollectHeader", () -> {
+            Emulator<DarwinFileIO> emu = ensureEmulatorLoaded();
+            ObjC objc = ObjC.getInstance(emu);
+            long pool = pushAutoreleasePool(emu);
+            try {
+                ObjcClass gfCls = lookupCachedClass(objc, "BDInstallGFManager");
+                if (gfCls == null) {
+                    log.warn("[UNIDBG-TRACE][Engine#{}][GF-HEADER] BDInstallGFManager class not found", engineId);
+                    return null;
+                }
+                ObjcObject gf = gfCls.callObjc("sharedInstance");
+                if (gf == null) {
+                    log.warn("[UNIDBG-TRACE][Engine#{}][GF-HEADER] BDInstallGFManager.sharedInstance returned nil", engineId);
+                    return null;
+                }
+                if (!objc.respondsToSelector(gfCls, "generateGFCollectHeader:")) {
+                    log.warn("[UNIDBG-TRACE][Engine#{}][GF-HEADER] generateGFCollectHeader: selector missing", engineId);
+                    return null;
+                }
+                Object out = encryptedDtrait == null ? null : objc.newString(encryptedDtrait);
+                ObjcObject headerDict = gf.callObjc("generateGFCollectHeader:", out);
+                if (headerDict == null) {
+                    log.warn("[UNIDBG-TRACE][Engine#{}][GF-HEADER] generateGFCollectHeader: returned nil (dtraitLen={})",
+                        engineId, encryptedDtrait != null ? encryptedDtrait.length() : -1);
+                    return null;
+                }
+                ObjcClass outCls = headerDict.getObjClass();
+                String outClsName = outCls != null ? outCls.getName() : "?";
+                if (outClsName.contains("Data")) {
+                    NSData outData = headerDict.toNSData();
+                    byte[] raw = outData != null ? outData.getBytes() : null;
+                    String json = raw != null ? new String(raw, StandardCharsets.UTF_8) : null;
+                    log.info("[UNIDBG-TRACE][Engine#{}][GF-HEADER] generateGFCollectHeader: ok outCls={} jsonLen={}",
+                        engineId, outClsName, json != null ? json.length() : -1);
+                    return json;
+                }
+                // NSDictionary：经 NSJSONSerialization 序列化为 JSON 文本
+                ObjcClass jsonCls = lookupCachedClass(objc, "NSJSONSerialization");
+                if (jsonCls == null) {
+                    log.warn("[UNIDBG-TRACE][Engine#{}][GF-HEADER] NSJSONSerialization class not found", engineId);
+                    return null;
+                }
+                ObjcObject jsonDataObj = jsonCls.callObjc("dataWithJSONObject:options:error:", headerDict, 0L, null);
+                if (jsonDataObj == null) {
+                    log.warn("[UNIDBG-TRACE][Engine#{}][GF-HEADER] dataWithJSONObject returned nil outCls={}",
+                        engineId, outClsName);
+                    return null;
+                }
+                NSData jsonData = jsonDataObj.toNSData();
+                byte[] raw = jsonData != null ? jsonData.getBytes() : null;
+                String json = raw != null ? new String(raw, StandardCharsets.UTF_8) : null;
+                log.info("[UNIDBG-TRACE][Engine#{}][GF-HEADER] generateGFCollectHeader: ok outCls={} jsonLen={}",
+                    engineId, outClsName, json != null ? json.length() : -1);
+                return json;
+            } catch (Throwable e) {
+                logEmulatorFailureContext("BDInstallGFManager.generateGFCollectHeader", -1L, 0L, e);
+                log.warn("[UNIDBG-TRACE][Engine#{}][GF-HEADER] generateGfCollectHeader failed: {}", engineId, e.getMessage(), e);
+                return null;
+            } finally {
+                popAutoreleasePool(emu, pool);
+            }
+        });
+    }
+
+    /**
      * BDInstallDtrait 链(type 仅 0/1)与 Badger 链(scene=23)必须拆开：type=23 不是
      * BDInstallDtraitBizUtil.encryptDtraitWithType 的合法入参，强行透传只会在
      * dispatch_semaphore_wait 处挂住后返回 nil。Badger 载荷须经 BadgerHandler

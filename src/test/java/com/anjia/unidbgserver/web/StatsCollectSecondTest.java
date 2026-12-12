@@ -67,7 +67,7 @@ class StatsCollectSecondTest {
     @Test
     void missingCollectResultIsIncompleteAndNeverPacks() {
         ResponseEntity<Map<String, Object>> resp =
-            controller.statsCollectSecond(null, null, null, null, null, null);
+            controller.statsCollectSecond(null, null, null, null, null, null, null);
 
         assertEquals(HttpStatus.UNPROCESSABLE_ENTITY, resp.getStatusCode());
         Map<String, Object> body = resp.getBody();
@@ -76,6 +76,7 @@ class StatsCollectSecondTest {
         @SuppressWarnings("unchecked")
         List<String> missing = (List<String>) body.get("missing");
         assertTrue(missing.stream().anyMatch(s -> s.startsWith("headerJson")), missing.toString());
+        verify(engine, never()).generateGfCollectHeader(any(String.class));
         assertTrue(missing.stream().anyMatch(s -> s.startsWith("dataJson")), missing.toString());
         assertTrue(missing.stream().anyMatch(s -> s.startsWith("versionJson")), missing.toString());
         verify(engine, never()).swordPack(any(byte[].class));
@@ -86,7 +87,7 @@ class StatsCollectSecondTest {
     void headerWithoutEncryptedDtraitIsIncomplete() {
         String headerJson = "{\"aid\":\"482431\",\"os\":\"iOS\"}";
         ResponseEntity<Map<String, Object>> resp = controller.statsCollectSecond(
-            "GF-CIPHER", headerJson, 1700000000L, "{\"d_c0\":\"x\"}", "\"v1\"", null);
+            "GF-CIPHER", headerJson, null, 1700000000L, "{\"d_c0\":\"x\"}", "\"v1\"", null);
 
         assertEquals(HttpStatus.UNPROCESSABLE_ENTITY, resp.getStatusCode());
         @SuppressWarnings("unchecked")
@@ -101,7 +102,7 @@ class StatsCollectSecondTest {
         when(engine.ensureGfCollectConfigInstalled()).thenReturn(false);
         String headerJson = "{\"aid\":\"482431\",\"encrypted_dtrait\":\"caller-provided\"}";
         ResponseEntity<Map<String, Object>> resp = controller.statsCollectSecond(
-            "GF-CIPHER", headerJson, 1700000000L, "{\"d_c0\":\"x\"}", "\"v1\"", null);
+            "GF-CIPHER", headerJson, null, 1700000000L, "{\"d_c0\":\"x\"}", "\"v1\"", null);
 
         assertEquals(HttpStatus.UNPROCESSABLE_ENTITY, resp.getStatusCode());
         assertEquals("GF_CONFIG_NOT_INSTALLED", resp.getBody().get("code"));
@@ -119,7 +120,7 @@ class StatsCollectSecondTest {
             .thenReturn(CompletableFuture.completedFuture(fakeTc));
 
         ResponseEntity<Map<String, Object>> resp = controller.statsCollectSecond(
-            "GF-CIPHER", headerJson, 1700000000L,
+            "GF-CIPHER", headerJson, null, 1700000000L,
             "{\"d_c0\":\"keep-verbatim\"}", "{\"build\":16000047}", null);
 
         assertEquals(HttpStatus.OK, resp.getStatusCode());
@@ -149,5 +150,51 @@ class StatsCollectSecondTest {
         assertTrue(outerArg.contains("\"data\":{\"d_c0\":\"keep-verbatim\"}"), outerArg);
         assertTrue(outerArg.contains("\"version\":{\"build\":16000047}"), outerArg);
         assertFalse(outerArg.contains("fetch_config"), outerArg);
+    }
+
+    @Test
+    void nativeGeneratedHeaderWithFingerprintOverridesWhenHeaderJsonAbsent() throws Exception {
+        when(engine.generateGfCollectHeader("real-dtrait-xyz")).thenReturn(
+            "{\"aid\":0,\"app_version\":\"16.0.0\",\"device_brand\":\"iPhone\","
+            + "\"device_model\":\"iPhone6,2\",\"device_platform\":\"ipad\",\"device_type\":\"x\","
+            + "\"display_name\":\"豆包\",\"encrypted_dtrait\":\"real-dtrait-xyz\",\"os\":\"iOS\","
+            + "\"os_version\":\"7.1\",\"package\":\"com.bot.doubao\",\"sdk_version\":\"4934809456\","
+            + "\"version_code\":\"16.0.0\"}");
+        when(engine.swordPack(any(byte[].class))).thenReturn("PACKED_HEADER_B64").thenReturn("PACKED_OUTER_B64");
+        when(ttEncryptWorker.tcEncrypt(any(byte[].class)))
+            .thenReturn(CompletableFuture.completedFuture(new byte[]{0x74,0x63,0x05,0x10,0,0,1,2,3}));
+        ResponseEntity<Map<String, Object>> resp = controller.statsCollectSecond(
+            "GF-CIPHER", null, "real-dtrait-xyz", 1700000000L, "{\"d_c0\":\"keep-verbatim\"}", "{\"build\":16000047}", null);
+        assertEquals(HttpStatus.OK, resp.getStatusCode());
+        Map<String,Object> body=resp.getBody();
+        assertEquals("native-generateGFCollectHeader", body.get("header_source"));
+        @SuppressWarnings("unchecked") List<String> ov=(List<String>)body.get("header_overrides");
+        assertTrue(ov.stream().anyMatch(x->x.startsWith("aid=482431")), ov.toString());
+        assertTrue(ov.stream().anyMatch(x->x.startsWith("device_model=iPhone13,2")), ov.toString());
+        assertTrue(ov.stream().anyMatch(x->x.startsWith("os_version=16.1.1")), ov.toString());
+        ArgumentCaptor<byte[]> cap=ArgumentCaptor.forClass(byte[].class);
+        verify(engine).generateGfCollectHeader("real-dtrait-xyz");
+        verify(engine, org.mockito.Mockito.times(2)).swordPack(cap.capture());
+        String inner=new String(cap.getAllValues().get(0), StandardCharsets.UTF_8);
+        assertTrue(inner.contains("\"aid\":\"482431\""), inner);
+        assertTrue(inner.contains("\"device_model\":\"iPhone13,2\""), inner);
+        assertTrue(inner.contains("\"device_platform\":\"iphone\""), inner);
+        assertTrue(inner.contains("\"os_version\":\"16.1.1\""), inner);
+        assertTrue(inner.contains("\"encrypted_dtrait\":\"real-dtrait-xyz\""), inner);
+        assertFalse(inner.contains("iPhone6,2"), inner);
+        assertFalse(inner.contains("7.1"), inner);
+        assertTrue(inner.contains("\"sdk_version\":\"4934809456\""), inner);
+        @SuppressWarnings("unchecked") List<String> gaps=(List<String>)body.get("gaps");
+        assertTrue(gaps.stream().anyMatch(g->g.contains("sdk_version")), gaps.toString());
+    }
+
+    @Test
+    void nativeHeaderGenerationFailureIsError() {
+        when(engine.generateGfCollectHeader("real-dtrait-xyz")).thenReturn(null);
+        ResponseEntity<Map<String,Object>> resp=controller.statsCollectSecond(
+            "GF-CIPHER", null, "real-dtrait-xyz", 1700000000L, "{\"d_c0\":\"x\"}", "\"v1\"", null);
+        assertEquals(HttpStatus.INTERNAL_SERVER_ERROR, resp.getStatusCode());
+        verify(engine, never()).swordPack(any(byte[].class));
+        verify(ttEncryptWorker, never()).tcEncrypt(any(byte[].class));
     }
 }

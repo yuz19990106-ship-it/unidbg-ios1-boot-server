@@ -419,8 +419,10 @@ public class EnhancedDeviceController {
      *
      * <p>仓库内无第二段内层明文样本（仅结构叙述），故 {@code data} 与 {@code version} 的
      * 语义/类型不猜、不合成：由调用方原样透传 {@code dataJson}/{@code versionJson} 的
-     * JSON 文本；{@code headerJson} 须为调用方已采集的明文对象且含 {@code encrypted_dtrait}
-     * 字段（本接口只做字段存在性校验，不校验其值）。缺任一必填项显式返回
+     * JSON 文本。{@code headerJson} 可选（须含 {@code encrypted_dtrait}，走旧透传路径）；
+     * 不提供时须传 {@code encryptedDtrait}，由本服务直调原生
+     * {@code generateGFCollectHeader:} 生成 13 键基础头并用设备指纹值覆写设备身份字段
+     * （{@code sdk_version} 为原生指针样值不覆写，见返回 gaps）。缺任一必填项显式返回
      * 422 {@code INCOMPLETE_COLLECT_RESULT} + {@code missing} 清单，绝不合成假采集数据。
      *
      * @param gfConfig        stats_collect 第一段响应 data（原始 base64 串），非空时先注入；
@@ -435,6 +437,7 @@ public class EnhancedDeviceController {
     public ResponseEntity<Map<String, Object>> statsCollectSecond(
         @RequestParam(required = false) String gfConfig,
         @RequestParam(required = false) String headerJson,
+        @RequestParam(required = false) String encryptedDtrait,
         @RequestParam(required = false) Long clientTime,
         @RequestParam(required = false) String dataJson,
         @RequestParam(required = false) String versionJson,
@@ -448,14 +451,18 @@ public class EnhancedDeviceController {
                 return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(result);
             }
 
-            // 1) 必填采集结果完整性：缺失即 incomplete，不合成任何字段
+            // 1) 必填采集结果完整性：缺失即 incomplete，不合成任何字段。
+            //    header 二选一：调用方 headerJson（须含 encrypted_dtrait），或 encryptedDtrait
+            //    交原生 generateGFCollectHeader: 生成（生成步在 GF 安装后执行）。
             List<String> missing = new ArrayList<>();
             String header = headerJson == null ? "" : headerJson.trim();
-            if (header.isEmpty()) {
-                missing.add("headerJson (内层 header 明文 JSON，须含 encrypted_dtrait)");
-            } else if (!isJsonObject(header)) {
+            String encryptedDtraitValue = encryptedDtrait == null ? "" : encryptedDtrait.trim();
+            boolean headerFromCaller = !header.isEmpty();
+            if (!headerFromCaller && encryptedDtraitValue.isEmpty()) {
+                missing.add("headerJson (内层 header 明文 JSON，须含 encrypted_dtrait) 或 encryptedDtrait (真实 encrypted_dtrait 串，原生生成 header 用)");
+            } else if (headerFromCaller && !isJsonObject(header)) {
                 missing.add("headerJson (须为 JSON 对象文本)");
-            } else if (!containsTopLevelKey(header, "encrypted_dtrait")) {
+            } else if (headerFromCaller && !containsTopLevelKey(header, "encrypted_dtrait")) {
                 missing.add("headerJson.encrypted_dtrait (第二段 header 必备字段，须由设备侧采集产出)");
             }
             if (dataJson == null || dataJson.trim().isEmpty()) {
@@ -492,6 +499,36 @@ public class EnhancedDeviceController {
                 result.put("message", "GF 采集配置未安装到引擎（dtraitCollectConfigEmpty!=0），"
                     + "第二段 header 的采集字段无配置来源，不继续拼帧上报");
                 return ResponseEntity.status(HttpStatus.UNPROCESSABLE_ENTITY).body(result);
+            }
+
+            // 2b) header 来源：调用方未提供 headerJson 时直调原生 generateGFCollectHeader:
+            //     生成 13 键基础头，再用设备指纹值覆写设备身份字段（原生占位值不可靠）。
+            //     sdk_version 为原生每次变化的指针样值，不覆写、不臆造，其值原样保留并在 gaps 标注。
+            String headerSource = "caller";
+            List<String> headerOverrides = new ArrayList<>();
+            if (!headerFromCaller) {
+                String generated = graceIpaEngine.generateGfCollectHeader(encryptedDtraitValue);
+                if (generated == null || generated.trim().isEmpty()) {
+                    result.put("status", "error");
+                    result.put("message", "原生 generateGFCollectHeader: 生成 header 返回为空");
+                    return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(result);
+                }
+                try {
+                    header = applyFingerprintOverridesToHeader(generated.trim(), headerOverrides);
+                    headerSource = "native-generateGFCollectHeader";
+                } catch (Exception e) {
+                    result.put("status", "error");
+                    result.put("message", "原生 header JSON 解析/覆写失败: " + e.getMessage());
+                    return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(result);
+                }
+                if (!containsTopLevelKey(header, "encrypted_dtrait")) {
+                    result.put("status", "incomplete");
+                    result.put("code", "INCOMPLETE_COLLECT_RESULT");
+                    result.put("missing", Arrays.asList(
+                        "header.encrypted_dtrait (原生 generateGFCollectHeader: 未写入 encrypted_dtrait，须传真实 encryptedDtrait)"));
+                    result.put("message", "原生生成的 header 缺 encrypted_dtrait，不继续拼帧");
+                    return ResponseEntity.status(HttpStatus.UNPROCESSABLE_ENTITY).body(result);
+                }
             }
 
             // 3) 内层/外层两次 swordData:（外层键序按 APPLOG:290 叙述 header, client_time, data, version；
@@ -537,6 +574,8 @@ public class EnhancedDeviceController {
             result.put("sword_b64", swordB64);
             result.put("sword_b64_length", swordB64.length());
             result.put("packed_header_b64", packedHeader);
+            result.put("header_source", headerSource);
+            result.put("header_overrides", headerOverrides);
             result.put("client_time", clientTimeSec);
             result.put("outer_json_length", outerJson.getBytes(StandardCharsets.UTF_8).length);
             result.put("body_b64", Base64.getEncoder().encodeToString(encryptedBody));
@@ -548,11 +587,16 @@ public class EnhancedDeviceController {
             result.put("send_note", "body_b64 解码后为 tc 帧（74 63 05 10 00 00 开头），"
                 + "发送前须按该 body 生成 x-gorgon/x-khronos/x-ladon/x-argus/x-medusa/x-helios/x-ss-stub 签名头；"
                 + "本接口不实际发送、不生成签名头");
-            result.put("gaps", Arrays.asList(
+            List<String> gaps = new ArrayList<>(Arrays.asList(
                 "第二段内层 data/version 的字段语义仓库无明文样本（仅 APPLOG_PROTOCOL_ANALYSIS.md:290 叙述），"
-                    + "本接口按调用方透传原文封装，其正确性由调用方采集结果负责",
-                "generateGFCollectHeader 原生明文（header 基础字段集合）未在 unidbg 内复现，"
-                    + "headerJson 须由设备侧采集/调用方提供"));
+                    + "本接口按调用方透传原文封装，其正确性由调用方采集结果负责"));
+            if ("caller".equals(headerSource)) {
+                gaps.add("headerJson 由调用方提供（旧透传路径），其字段值正确性由调用方负责");
+            } else {
+                gaps.add("header 由原生 generateGFCollectHeader: 生成后覆写设备身份字段 "
+                    + headerOverrides + "；sdk_version 为原生占位环境下每次变化的指针样值，未覆写、不保证与真机一致");
+            }
+            result.put("gaps", gaps);
             log.info("[STATS-COLLECT-2] 第二段帧构造完成 swordLen={} gzLen={} bodyLen={} gfInstalled={}",
                 swordB64.length(), gzipped.length, encryptedBody.length, gfInstalled);
             return ResponseEntity.ok(result);
@@ -562,6 +606,51 @@ public class EnhancedDeviceController {
             result.put("message", e.getMessage());
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(result);
         }
+    }
+
+    /**
+     * 把原生 {@code generateGFCollectHeader:} 生成的 header JSON 用设备指纹值覆写设备身份
+     * 字段（aid/device_model/device_platform/os_version/app_version/version_code/package/
+     * device_brand），替换 unidbg 占位环境下的不可靠值（aid=0、iPhone6,2、7.1 等）。
+     * aid/app_version/version_code/package 与 {@link #buildStatsCollectQuery()} 同常量；
+     * device_model/os_version/device_brand 取当前设备档案指纹；
+     * device_platform 按档案模型前缀归一（iPhone→iphone，iPad→ipad）。
+     * sdk_version 不覆写（原生指针样值来源不明，见返回 gaps）。覆写清单回填 overrides。
+     */
+    private String applyFingerprintOverridesToHeader(String generatedHeaderJson, List<String> overrides) {
+        com.alibaba.fastjson.JSONObject obj = com.alibaba.fastjson.JSON.parseObject(generatedHeaderJson);
+        if (obj == null) {
+            throw new IllegalArgumentException("generated header is not a JSON object");
+        }
+        DeviceFingerprint fp = null;
+        try {
+            fp = fingerprintService.generateFullFingerprint();
+        } catch (Exception ignored) {
+        }
+        String deviceModel = fp != null && fp.getDeviceModel() != null ? fp.getDeviceModel() : "iPhone13,2";
+        String osVersion = fp != null && fp.getIosVersion() != null ? fp.getIosVersion() : "16.1.1";
+        String deviceBrand = fp != null && fp.getDeviceBrand() != null && !fp.getDeviceBrand().isEmpty()
+            ? fp.getDeviceBrand() : "iPhone";
+        String devicePlatform = deviceModel != null && deviceModel.toLowerCase(Locale.ROOT).startsWith("ipad")
+            ? "ipad" : "iphone";
+        putOverride(obj, overrides, "aid", "482431");
+        putOverride(obj, overrides, "app_version", "16.0.0");
+        putOverride(obj, overrides, "version_code", "16.0.0");
+        putOverride(obj, overrides, "package", "com.bot.doubao");
+        putOverride(obj, overrides, "device_model", deviceModel);
+        putOverride(obj, overrides, "device_platform", devicePlatform);
+        putOverride(obj, overrides, "os_version", osVersion);
+        putOverride(obj, overrides, "device_brand", deviceBrand);
+        return obj.toJSONString();
+    }
+
+    private static void putOverride(com.alibaba.fastjson.JSONObject obj, List<String> overrides,
+                                    String key, String value) {
+        if (value == null || value.isEmpty()) {
+            return;
+        }
+        obj.put(key, value);
+        overrides.add(key + "=" + value);
     }
 
     /** stats_collect 默认 query：设备档案拼装，与第一段同 URL/同 query 键集（HAR #46/#43）。 */
