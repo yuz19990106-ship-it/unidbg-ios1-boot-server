@@ -226,6 +226,7 @@ public class EnhancedDeviceController {
         @RequestParam(required = false) String pk2Override,
         @RequestParam(required = false) String pk1Version,
         @RequestParam(required = false) String pk2Version,
+        @RequestParam(required = false) String gfConfig,
         @RequestParam(required = false, defaultValue = "0") long type,
         @RequestParam(required = false) String scene
     ) {
@@ -272,6 +273,9 @@ public class EnhancedDeviceController {
                 err.put("message", "缺少 dtrait_pk1/pk2，请先 POST /api/enhanced/register?fresh=true 完成注册");
                 return ResponseEntity.status(HttpStatus.BAD_REQUEST).body(err);
             }
+            if (gfConfig != null && !gfConfig.trim().isEmpty()) {
+                graceIpaEngine.setGfCollectConfig(gfConfig.trim());
+            }
             int dtraitVersion = fp.getDtraitVersion() != null ? fp.getDtraitVersion() : 0;
             byte[] payload = graceIpaEngine.generateBdInstallDtraitPayload(
                 deviceId, pk1, pk2,
@@ -287,6 +291,9 @@ public class EnhancedDeviceController {
             Map<String, Object> result = new LinkedHashMap<>();
             result.put("status", "success");
             result.put("bdinstall_payload_data", Base64.getEncoder().encodeToString(payload));
+            if (isPrintableAscii(payload)) {
+                result.put("encrypted_dtrait", new String(payload, StandardCharsets.UTF_8));
+            }
             result.put("bdinstall_type", type);
             result.put("chain", "bdinstall");
             result.put("signal", String.valueOf(signal));
@@ -620,5 +627,18 @@ public class EnhancedDeviceController {
             gzos.write(input);
         }
         return baos.toByteArray();
+    }
+
+    private static boolean isPrintableAscii(byte[] bytes) {
+        if (bytes == null || bytes.length == 0) {
+            return false;
+        }
+        for (byte b : bytes) {
+            int v = b & 0xFF;
+            if (v < 0x20 || v > 0x7E) {
+                return false;
+            }
+        }
+        return true;
     }
 }

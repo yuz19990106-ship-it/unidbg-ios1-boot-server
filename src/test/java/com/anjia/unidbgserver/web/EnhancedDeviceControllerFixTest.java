@@ -249,4 +249,44 @@ class EnhancedDeviceControllerFixTest {
                 .andExpect(status().isServiceUnavailable())
                 .andExpect(jsonPath("$.status").value("error"));
     }
+
+    @Test
+    void generateDtrait_injectsInlineGfConfigAndReturnsPlainEncryptedDtrait() throws Exception {
+        EnhancedDeviceController controller = new EnhancedDeviceController();
+        EnhancedDeviceFingerprintService fpService = new EnhancedDeviceFingerprintService();
+        com.anjia.unidbgserver.service.GraceIpaEngine engine =
+                mock(com.anjia.unidbgserver.service.GraceIpaEngine.class);
+        when(engine.isReady()).thenReturn(true);
+        String rawDtrait = "a0_FAKE_RSA_BASE64_PAYLOAD==";
+        when(engine.generateBdInstallDtraitPayload(
+                org.mockito.ArgumentMatchers.eq("123456"),
+                org.mockito.ArgumentMatchers.eq("PK1_PEM"),
+                org.mockito.ArgumentMatchers.eq("PK2_PEM"),
+                org.mockito.ArgumentMatchers.eq("a0"),
+                org.mockito.ArgumentMatchers.eq("b0"),
+                org.mockito.ArgumentMatchers.eq(0),
+                org.mockito.ArgumentMatchers.eq(true),
+                org.mockito.ArgumentMatchers.eq(15000L),
+                org.mockito.ArgumentMatchers.eq(0L)))
+                .thenReturn(rawDtrait.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+
+        ReflectionTestUtils.setField(controller, "fingerprintService", fpService);
+        ReflectionTestUtils.setField(controller, "graceIpaEngine", engine);
+
+        MockMvc mvc = MockMvcBuilders.standaloneSetup(controller).build();
+        mvc.perform(post("/api/enhanced/dtrait/generate")
+                        .param("deviceId", "123456")
+                        .param("pk1Override", "PK1_PEM")
+                        .param("pk2Override", "PK2_PEM")
+                        .param("pk1Version", "a0")
+                        .param("pk2Version", "b0")
+                        .param("gfConfig", "GFCFG_INLINE"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("success"))
+                .andExpect(jsonPath("$.chain").value("bdinstall"))
+                .andExpect(jsonPath("$.encrypted_dtrait").value(rawDtrait))
+                .andExpect(jsonPath("$.payload_length").value(rawDtrait.length()));
+
+        org.mockito.Mockito.verify(engine).setGfCollectConfig("GFCFG_INLINE");
+    }
 }
