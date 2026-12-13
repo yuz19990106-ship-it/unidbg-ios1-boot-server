@@ -20,6 +20,7 @@
 3. **设备注册与安全通道**
    - 匿名设备指纹、16.0.0 `device_register`、`dtrait` 与 `stats_collect` 全链路：`GET /api/enhanced/fingerprint`、`POST /api/enhanced/register`、`POST /api/enhanced/gf-config`、`POST /api/enhanced/dtrait/generate`、`POST /api/enhanced/stats-collect/second`、`POST /api/enhanced/reset`
    - `mssdk` 原生通道（`-[MSManagerML getReportRaw:customInfo:mode:]`）：`POST /api/mssdk/report`、`POST /api/mssdk/get-token`
+   - `bd-ticket-guard` App Attest / TEE 材料（缺口契约，恒 501 `unavailable_no_native_app_attest`，不伪造材料）：`POST /api/bd-ticket-guard/material`
 4. **一站式门面与监控**
    - `POST /api/unified/request`、`POST /api/unified/share`、`GET /api/unified/health`、`GET /api/unified/ready`、`GET /api/unified/stats`
    - 本地接口文档与 16.0.0 HAR 分析台：`http://127.0.0.1:9999/docs`（OpenAPI 3.0 规范：`/openapi.json`）

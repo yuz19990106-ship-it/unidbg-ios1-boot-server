@@ -122,6 +122,28 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
     /** stats_collect 下发的加密 GF 采集配置（base64 串），由上层按需注入；null 表示不注入。 */
     /** Badger 采集链(scene=23)真实载荷是否已由原生回调产出并登记；BDInstall 链(type=0/1)不置位。 */
     private volatile boolean badgerReportDataReady;
+    /** BadgerHandler / 上下文类名（sinr 采集链，见 BadgerBaselineProbeTest 静态确认）。 */
+    private static final String BADGER_HANDLER_CLASS = "UcKmLDIQJOfnwibvJ7Gb0YFj0X74";
+    private static final String BADGER_COLLECT_SELECTOR = "exuwSGorKOFqAp1s4YFQc:completion:";
+    private static final String BADGER_CONTEXT_CLASS = "HwDLUgiDdcaDRdJzDMmv52P4ddgd";
+    /** 真机 sinr 信封解码后约 1205B（含 RSA-2048 块）；降级 nil-cert 产物仅 ~475–517B，以此下界判有效。 */
+    private static final int BADGER_REAL_PAYLOAD_BYTES = 1205;
+    /** 按设备登记的已校验 Badger reportData（base64 NSString 原文），仅校验通过时写入。 */
+    private final Map<String, String> badgerPayloadByDevice = new ConcurrentHashMap<>();
+    /** Badger scene=23 已校验通过的设备集合（按设备判定 ready，避免全局单布尔串扰）。 */
+    private final java.util.Set<String> badgerReadyDevices = ConcurrentHashMap.newKeySet();
+    /** 按设备登记的回调 arg1 真实 signal（cached 复用时回传生成时值，不合成时间戳）；未登记返回 null。 */
+    private final Map<String, Long> badgerSignalByDevice = new ConcurrentHashMap<>();
+    /** @deprecated 全局单值已弃用：多设备响应请以 getBadgerPayload(deviceId) 现场计算长度。保留字段仅为兼容旧诊断。 */
+    private volatile int badgerPayloadDecodedLen;
+    private volatile String badgerPayloadHead8Hex;
+    /**
+     * Badger completion stub 的 svc 代码块：SvcMemory.allocate 无 free 接口（javap 0.9.9 确认），
+     * 每次 collect 新 allocate 会泄漏 112B。故按 emu 缓存一份代码块并复用（代码为位置无关的
+     * 字面量加载 scratch/retain 地址，运行时仅改写 0x60/0x68 两槽），总量上界 = 每 emulator 一块。
+     */
+    private volatile UnidbgPointer badgerCompletionStubCode;
+    private volatile Emulator<DarwinFileIO> badgerCompletionStubEmulator;
     private volatile String gfCollectConfigCipher;
     /** 上次成功装入的 GF 配置密文：相同密文只装一次，避免每次 generate 重置原生延迟采集计时。 */
     private volatile String gfCollectConfigInstalledCipher;
@@ -3340,13 +3362,28 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         }
     }
 
-    /** 登记 Badger 链(scene=23)已产出真实 reportData；探针/真机桥接拿到回调数据后调用。 */
+    /** 登记 Badger 链(scene=23)已产出真实 reportData；探针/真机桥接拿到回调数据后调用。置位全局诊断标志与设备集合（deviceId 非空时）。 */
     public void markBadgerReportDataReady() {
         badgerReportDataReady = true;
+    }
+    public void markBadgerReportDataReady(String deviceId) {
+        badgerReportDataReady = true;
+        if (deviceId != null && !deviceId.trim().isEmpty()) {
+            badgerReadyDevices.add(deviceId.trim());
+        }
     }
 
     public boolean isBadgerReportDataReady() {
         return badgerReportDataReady;
+    }
+
+    /** 按设备判定 Badger 就绪：该设备已登记有效 payload 或显式置位过。deviceId 为空回退全局标志（旧调用兼容）。 */
+    public boolean isBadgerReportDataReady(String deviceId) {
+        if (deviceId == null || deviceId.trim().isEmpty()) {
+            return badgerReportDataReady;
+        }
+        String key = deviceId.trim();
+        return badgerReadyDevices.contains(key) || badgerPayloadByDevice.containsKey(key);
     }
 
     /** GF 采集配置是否已注入（dtrait type=23 前置条件之一）。 */
@@ -3357,6 +3394,351 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
     /** 最近一次成功安装的 BDInstallGFConfig.version（未安装时返回 null）。 */
     public Long getGfCollectConfigVersion() {
         return gfCollectConfigVersion;
+    }
+
+    /** Badger 原生 collect 的一次结果（未校验通过时 payload 为 null，decodedLen/head8 供诊断）。
+     *  signal 为原生回调 arg1（status/signal）读回的真实值；回调未传或读不到时为 0，禁止合成。 */
+    public static final class BadgerCollectResult {
+        public final String payloadB64;
+        public final int decodedLen;
+        public final String head8Hex;
+        public final boolean valid;
+        public final String error;
+        /** 原生回调 arg1 真实值（long），未捕获时 0；调用方不得用时间戳伪造替代。 */
+        public final long signal;
+
+        public BadgerCollectResult(String payloadB64, int decodedLen, String head8Hex, boolean valid, String error) {
+            this(payloadB64, decodedLen, head8Hex, valid, error, 0L);
+        }
+
+        public BadgerCollectResult(String payloadB64, int decodedLen, String head8Hex, boolean valid, String error, long signal) {
+            this.payloadB64 = payloadB64;
+            this.decodedLen = decodedLen;
+            this.head8Hex = head8Hex;
+            this.valid = valid;
+            this.error = error;
+            this.signal = signal;
+        }
+    }
+
+    /** 校验 Badger reportData 是否为真机形态信封：base64 解码后长度达标（含 RSA 块）。
+     *  启发式分档：降级 nil-cert 产物仅 ~475–517B，真机 ~1205B，以 1000B 为下界；
+     *  1000–1204B 的截断尾巴会被放行，属已知取舍。解码统一 trim + MIME 解码器（含换行的合法串不误杀）。 */
+    public static boolean isValidBadgerPayload(String payloadB64) {
+        if (payloadB64 == null || payloadB64.isEmpty()) {
+            return false;
+        }
+        try {
+            byte[] dec = java.util.Base64.getMimeDecoder().decode(payloadB64.trim());
+            return dec.length >= 1000;
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+    }
+
+    /** 按设备取已校验通过的 Badger payload；未登记返回 null。 */
+    public String getBadgerPayload(String deviceId) {
+        return deviceId == null ? null : badgerPayloadByDevice.get(deviceId);
+    }
+
+    /** 按设备取生成时登记的真实回调 signal；未登记返回 null（不得用当前时间伪造）。 */
+    public Long getBadgerPayloadSignal(String deviceId) {
+        return deviceId == null ? null : badgerSignalByDevice.get(deviceId.trim());
+    }
+
+    /** 按设备现场计算已登记 payload 的解码长度（避免全局单值多设备错位）；未登记或解码失败返回 0。 */
+    public int getBadgerPayloadDecodedLen(String deviceId) {
+        String p = getBadgerPayload(deviceId);
+        if (p == null) {
+            return 0;
+        }
+        try {
+            return java.util.Base64.getMimeDecoder().decode(p.trim()).length;
+        } catch (IllegalArgumentException e) {
+            return 0;
+        }
+    }
+
+    /** @deprecated 全局单值（最近一次成功长度），多设备场景勿用；请用 getBadgerPayloadDecodedLen(deviceId)。 */
+    @Deprecated
+    public int getBadgerPayloadDecodedLen() {
+        return badgerPayloadDecodedLen;
+    }
+
+    /**
+     * Badger 链(scene=23)：在 emulator 线程原生调用
+     * {@code +[BadgerHandler collect:completion:]}（上下文按真机 scene-23 语义构造：
+     * collectMode=5、needAsync=0、频控间隔 0、challengeOriginKey=deviceId），
+     * 自建全局 block stub 捕获回调 x2(reportData NSString) 后读回。
+     * 前置与 BDInstall 链一致：注入 dtrait_pk1/pk2 配置 + GF 采集配置 + SecKey 句柄备料。
+     * 仅当解码长度达标（真机形态）才登记 payload 并置位 badgerReportDataReady；
+     * 降级残缺产物只回诊断长度，不置位、不对外冒充有效信封（调用方应回 501）。
+     */
+    public BadgerCollectResult generateBadgerPayload(String deviceId, String dtraitPk1, String dtraitPk2,
+                                                     String pk1Version, String pk2Version,
+                                                     int dtraitVersion, boolean bindDtrait, long timeoutMs) {
+        if (!isIpaAvailable()) {
+            return new BadgerCollectResult(null, 0, "", false, "IPA unavailable");
+        }
+        final long safeTimeout = timeoutMs > 0 ? timeoutMs : 15000L;
+        try {
+            return executeOnEmulatorThread("BadgerHandler.collect", () -> {
+                Emulator<DarwinFileIO> emu = ensureEmulatorLoaded();
+                if (emu == null) {
+                    return new BadgerCollectResult(null, 0, "", false, "emulator not loaded");
+                }
+                long pool = pushAutoreleasePool(emu);
+                com.github.unidbg.memory.MemoryBlock scratchBlock = null;
+                com.github.unidbg.memory.MemoryBlock descBlock = null;
+                com.github.unidbg.memory.MemoryBlock blkBlock = null;
+                try {
+                    ObjC objc = ObjC.getInstance(emu);
+                    // --- cert 前置：dtrait config 注入 + GF 配置安装 + SecKey 句柄（与 generateBdInstallDtraitPayload 同序） ---
+                    prepareBadgerCertConfig(emu, objc, deviceId, dtraitPk1, dtraitPk2, pk1Version, pk2Version,
+                        dtraitVersion, bindDtrait);
+                    installGfCollectConfigIfPresent(objc);
+                    pumpDueDispatchAfterBlocks(emu);
+
+                    ObjcClass globalBlockCls = objc.lookUpClass("_NSConcreteGlobalBlock");
+                    if (globalBlockCls == null) {
+                        globalBlockCls = objc.lookUpClass("__NSGlobalBlock__");
+                    }
+                    if (globalBlockCls == null) {
+                        globalBlockCls = objc.lookUpClass("__NSGlobalBlock");
+                    }
+                    if (globalBlockCls == null) {
+                        return new BadgerCollectResult(null, 0, "", false, "global block class not found");
+                    }
+                    scratchBlock = emu.getMemory().malloc(32, true);
+                    UnidbgPointer scratch = scratchBlock.getPointer();
+                    scratch.setLong(0, 0L);
+                    scratch.setLong(8, 0L);
+                    scratch.setInt(16, 0);
+                    scratch.setInt(20, 0);
+                    scratch.setInt(24, 0);
+                    Module libobjcMod = emu.getMemory().findModule("libobjc.A.dylib");
+                    Symbol retainSym = libobjcMod != null ? libobjcMod.findSymbolByName("_objc_retain", true) : null;
+                    if (retainSym == null) {
+                        return new BadgerCollectResult(null, 0, "", false, "libobjc _objc_retain unavailable");
+                    }
+                    long objcRetainPeer = retainSym.getAddress();
+                    // SvcMemory.allocate 无 free：同 emu 复用一份 112B 代码块（每 emu 至多一块），
+                    // 仅改写 0x60(scratch)/0x68(retain) 两槽，避免每次 collect 泄漏。
+                    UnidbgPointer code;
+                    if (badgerCompletionStubEmulator == emu && badgerCompletionStubCode != null) {
+                        code = badgerCompletionStubCode;
+                    } else {
+                        code = emu.getSvcMemory().allocate(112, "badger_completion_stub");
+                        int[] stubInsns = {
+                            0xa9be7bfd, 0xa90153f3, 0x580002c9, 0xf9000121, 0xf9000522,
+                            0x5280002a, 0xb900112a, 0xb900152a, 0xb40000c2, 0xaa0203e0,
+                            0x58000210, 0xd63f0200, 0x58000189, 0x5280004a, 0xb900192a,
+                            0xd2800000, 0xa94153f3, 0xa8c27bfd, 0xd65f03c0, 0xd503201f
+                        };
+                        for (int i = 0; i < stubInsns.length; i++) {
+                            code.setInt(i * 4L, stubInsns[i]);
+                        }
+                        badgerCompletionStubCode = code;
+                        badgerCompletionStubEmulator = emu;
+                    }
+                    code.setLong(0x60, scratch.peer);
+                    code.setLong(0x68, objcRetainPeer);
+                    descBlock = emu.getMemory().malloc(16, true);
+                    UnidbgPointer desc = descBlock.getPointer();
+                    desc.setLong(0, 0L);
+                    desc.setLong(8, 48L);
+                    blkBlock = emu.getMemory().malloc(48, true);
+                    UnidbgPointer blk = blkBlock.getPointer();
+                    blk.setLong(0, UnidbgPointer.nativeValue(globalBlockCls.getPointer()));
+                    blk.setInt(8, 0x10000000);
+                    blk.setInt(12, 0);
+                    blk.setLong(16, code.peer);
+                    blk.setLong(24, desc.peer);
+                    ObjcObject blockObj = ObjcObject.create(emu, blk);
+
+                    ObjcClass ctxCls = lookupCachedClass(objc, BADGER_CONTEXT_CLASS);
+                    if (ctxCls == null) {
+                        return new BadgerCollectResult(null, 0, "", false, "context class not found: " + BADGER_CONTEXT_CLASS);
+                    }
+                    ObjcObject ctx = ctxCls.callObjc("alloc");
+                    if (ctx != null) {
+                        ctx = ctx.callObjc("init");
+                    }
+                    if (ctx == null) {
+                        return new BadgerCollectResult(null, 0, "", false, "context init returned nil");
+                    }
+                    ctx.callObjc("setBadgerScene:", 23L);
+                    ctx.callObjc("setCollectMode:", 5L);
+                    ctx.callObjc("setNeedAsync:", 0L);
+                    ctx.callObjc("setIsCheckAppActivity:", 0L);
+                    ctx.callObjc("setSingleScenefrequencyControlInterval:", 0L);
+                    ctx.callObjc("setFrequencyControlInterval:", 0L);
+                    ctx.callObjc("setPath:", objc.newString("/passport/dtrait/sinr/"));
+                    ctx.callObjc("setTimeout:", safeTimeout);
+                    ctx.callObjc("setLogId:", objc.newString("unidbg-badger"));
+                    if (deviceId != null && !deviceId.isEmpty()) {
+                        ctx.callObjc("setDeviceId:", objc.newString(deviceId));
+                        ctx.callObjc("setChallengeOriginKey:", objc.newString(deviceId));
+                    }
+                    ObjcClass handlerCls = lookupCachedClass(objc, BADGER_HANDLER_CLASS);
+                    if (handlerCls == null) {
+                        return new BadgerCollectResult(null, 0, "", false, "handler class not found: " + BADGER_HANDLER_CLASS);
+                    }
+                    long startedAt = System.nanoTime();
+                    try {
+                        objc.msgSend(emu, handlerCls, objc.registerName(BADGER_COLLECT_SELECTOR), ctx, blockObj);
+                    } catch (Throwable t) {
+                        return new BadgerCollectResult(null, 0, "", false, "collect threw: " + t.getMessage());
+                    }
+                    long elapsedMs = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt);
+                    // 回调签名 (signal?, NSString*)：stub 将 arg1 写入 scratch+0、arg2 写入 scratch+8、called 写入 scratch+16。
+                    // signal 取 arg1 真实值读回；回调未传 arg1 时 stub 槽位为 0（初始化清零），如实回 0，不用时间戳伪造。
+                    long callbackSignal = scratch.getLong(0);
+                    long arg2 = scratch.getLong(8);
+                    int called = scratch.getInt(16);
+                    if (called == 0 || arg2 == 0L) {
+                        return new BadgerCollectResult(null, 0, "", false,
+                            "callback not reached (elapsedMs=" + elapsedMs + ")", callbackSignal);
+                    }
+                    String rawStr;
+                    try {
+                        rawStr = ObjcObject.create(emu, UnidbgPointer.pointer(emu, arg2)).toNSString().getString();
+                    } catch (Throwable t) {
+                        return new BadgerCollectResult(null, 0, "", false, "callback data read failed: " + t.getMessage(), callbackSignal);
+                    }
+                    if (rawStr == null || rawStr.trim().isEmpty()) {
+                        return new BadgerCollectResult(null, 0, "", false, "callback data empty (elapsedMs=" + elapsedMs + ")", callbackSignal);
+                    }
+                    String payloadB64 = rawStr.trim();
+                    int decodedLen = 0;
+                    String head8 = "";
+                    try {
+                        byte[] dec = java.util.Base64.getMimeDecoder().decode(payloadB64);
+                        decodedLen = dec.length;
+                        StringBuilder hex = new StringBuilder();
+                        for (int i = 0; i < Math.min(8, dec.length); i++) {
+                            hex.append(String.format("%02x", dec[i] & 0xFF));
+                        }
+                        head8 = hex.toString();
+                    } catch (IllegalArgumentException ignored) {
+                        // 非 base64 原文按无效处理，decodedLen 保持 0
+                    }
+                    boolean valid = isValidBadgerPayload(payloadB64);
+                    log.info("[BADGER][Engine#{}] collect callback len={} decodedLen={} head8={} valid={} signal={} elapsedMs={}",
+                        engineId, payloadB64.length(), decodedLen, head8, valid, callbackSignal, elapsedMs);
+                    if (!valid) {
+                        return new BadgerCollectResult(null, decodedLen, head8, false,
+                            "degraded payload: decodedLen=" + decodedLen + " expected~" + BADGER_REAL_PAYLOAD_BYTES,
+                            callbackSignal);
+                    }
+                    if (deviceId != null && !deviceId.isEmpty()) {
+                        badgerPayloadByDevice.put(deviceId, payloadB64);
+                        badgerReadyDevices.add(deviceId.trim());
+                        badgerSignalByDevice.put(deviceId.trim(), callbackSignal);
+                    }
+                    badgerPayloadDecodedLen = decodedLen;
+                    badgerPayloadHead8Hex = head8;
+                    markBadgerReportDataReady(deviceId);
+                    return new BadgerCollectResult(payloadB64, decodedLen, head8, true, null, callbackSignal);
+                } catch (Throwable t) {
+                    logEmulatorFailureContext("BadgerHandler.collect", -1L, 0L, t);
+                    return new BadgerCollectResult(null, 0, "", false, "collect failed: " + t.getMessage());
+                } finally {
+                    if (scratchBlock != null) {
+                        try { scratchBlock.free(); } catch (Throwable ignored) { }
+                    }
+                    if (descBlock != null) {
+                        try { descBlock.free(); } catch (Throwable ignored) { }
+                    }
+                    if (blkBlock != null) {
+                        try { blkBlock.free(); } catch (Throwable ignored) { }
+                    }
+                    popAutoreleasePool(emu, pool);
+                }
+            });
+        } catch (Throwable t) {
+            return new BadgerCollectResult(null, 0, "", false, "collect failed: " + t.getMessage());
+        }
+    }
+
+    /** Badger cert 前置（emulator 线程内）：构造 BDInstallDtraitConfig 并注入 GFManager 单例，
+     *  备好 SecKey 句柄，与 generateBdInstallDtraitPayload 的前置同序；pk 缺失时跳过 config 注入。 */
+    private void prepareBadgerCertConfig(Emulator<DarwinFileIO> emu, ObjC objc, String deviceId,
+                                         String dtraitPk1, String dtraitPk2, String pk1Version, String pk2Version,
+                                         int dtraitVersion, boolean bindDtrait) {
+        ObjcClass cfgCls = lookupCachedClass(objc, "BDInstallDtraitConfig");
+        if (cfgCls != null && dtraitPk1 != null && !dtraitPk1.isEmpty()
+                && dtraitPk2 != null && !dtraitPk2.isEmpty()) {
+            ObjcObject alloc = cfgCls.callObjc("alloc");
+            ObjcObject config = alloc != null ? alloc.callObjc("init") : null;
+            if (config != null) {
+                config.call("setNeedBindDtrait:", bindDtrait ? 1L : 0L);
+                ObjcClass numCls = lookupCachedClass(objc, "NSNumber");
+                if (numCls != null) {
+                    ObjcObject v = numCls.callObjc("numberWithInt:", (long) dtraitVersion);
+                    if (v != null) {
+                        config.call("setDtraitVersion:", v);
+                    }
+                }
+                String effPk1Ver = (pk1Version != null && !pk1Version.isEmpty()) ? pk1Version : "a0";
+                String effPk2Ver = (pk2Version != null && !pk2Version.isEmpty()) ? pk2Version : "b0";
+                config.call("setDtraitPublicKey1Version:", objc.newString(effPk1Ver));
+                config.call("setDtraitPublicKey2Version:", objc.newString(effPk2Ver));
+                ObjcObject k1 = cfgCls.callObjc("publicKeyWithBase64String:", objc.newString(dtraitPk1));
+                if (k1 != null) {
+                    config.call("setDtraitPublicKey1:", k1);
+                }
+                ObjcObject k2 = cfgCls.callObjc("publicKeyWithBase64String:", objc.newString(dtraitPk2));
+                if (k2 != null) {
+                    config.call("setDtraitPublicKey2:", k2);
+                }
+                ObjcClass gfCls = lookupCachedClass(objc, "BDInstallGFManager");
+                if (gfCls != null) {
+                    ObjcObject gf = gfCls.callObjc("sharedInstance");
+                    if (gf != null) {
+                        if (objc.respondsToSelector(gfCls, "setLocalDtraitConfig:")) {
+                            gf.call("setLocalDtraitConfig:", config);
+                        } else if (objc.respondsToSelector(gfCls, "setDtraitConfig:")) {
+                            gf.call("setDtraitConfig:", config);
+                        } else {
+                            gf.call("saveDtraitConfig:", config);
+                        }
+                        log.info("[BADGER][Engine#{}] dtrait config injected did={} collectEmpty={}",
+                            engineId, deviceId,
+                            objc.respondsToSelector(gfCls, "dtraitCollectConfigEmpty")
+                                ? gf.callObjcLong("dtraitCollectConfigEmpty") : -1L);
+                    }
+                }
+            }
+        }
+        byte[] pubKeyDer = decodePublicKeyDer(dtraitPk1);
+        if (pubKeyDer == null) {
+            pubKeyDer = decodePublicKeyDer(dtraitPk2);
+        }
+        // 两者皆 null 时不写 null 冲掉 BDInstall 链已备好的 securityPublicKeyDer（原无条件覆写会把 null 写回）。
+        if (pubKeyDer != null) {
+            securityPublicKeyDer = pubKeyDer;
+        } else {
+            log.warn("[BADGER][Engine#{}] pubkey der both null; keep existing securityPublicKeyDer len={}",
+                engineId, securityPublicKeyDer != null ? securityPublicKeyDer.length : -1);
+        }
+        // 句柄复用：securityKeyHandlePeer 已备好时不重建伪句柄（避免 newData({1,2,3,4}) 反复新建 + CFRetain×3 叠加引用）。
+        if (securityKeyHandlePeer != 0L) {
+            return;
+        }
+        try {
+            com.github.unidbg.ios.objc.NSData handleData = objc.newData(new byte[]{1, 2, 3, 4});
+            securityKeyHandlePeer = handleData != null
+                ? UnidbgPointer.nativeValue(handleData.getPointer()) : 0L;
+            Symbol cfRetain = emu.getMemory().findModule("CoreFoundation").findSymbolByName("_CFRetain", false);
+            if (cfRetain != null && securityKeyHandlePeer != 0L) {
+                for (int i = 0; i < 3; i++) {
+                    cfRetain.call(emu, securityKeyHandlePeer);
+                }
+            }
+        } catch (Throwable t) {
+            log.warn("[BADGER][Engine#{}] key handle prepare failed: {}", engineId, t.getMessage());
+        }
     }
 
     /**

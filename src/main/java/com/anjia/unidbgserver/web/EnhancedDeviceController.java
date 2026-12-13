@@ -209,8 +209,9 @@ public class EnhancedDeviceController {
      * POST /api/enhanced/dtrait/generate
      *
      * 拆链：BDInstallDtrait 链 type 仅 0/1（默认 0，bind-dtrait）；Badger 链 scene=23
-     * 须 BadgerHandler collect 回调产出 reportData，未就绪前返回 501 NOT_IMPLEMENTED，
-     * 不再用 encryptDtraitWithType(23) 撞 nil→500。调用方传 scene=23 同样走 501。
+     * 走原生 BadgerHandler collect 回调，校验解码长度达标（真机 ~1205B）才置位并返回
+     * badger_payload_data；降级残缺产物（~475–517B）仍返 501 并回实测 decodedLen，
+     * 不再用 encryptDtraitWithType(23) 撞 nil→500，也绝不合成假信封。
      *
      * @param deviceId   可选覆盖 did_dtrait，默认用当前档案 device_id
      * @param timeoutMs  超时 ms，默认 15000
@@ -239,19 +240,80 @@ public class EnhancedDeviceController {
                 return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(err);
             }
             // Badger 链(scene=23)与 BDInstallDtrait(type=0/1)拆开：23 不是 BDInstall type。
+            // scene=23 真调用原生 BadgerHandler collect；已登记有效 payload 时直接复用，
+            // 校验未通过（降级残缺）才返 501 并回实测 decodedLen。
             boolean wantsBadger = "23".equals(scene) || !GraceIpaEngine.isSupportedBdInstallDtraitType(type);
-            if (wantsBadger && !graceIpaEngine.isBadgerReportDataReady()) {
+            if (wantsBadger) {
+                String cachedDeviceId = deviceId != null && !deviceId.trim().isEmpty() ? deviceId.trim() : null;
+                String cached = graceIpaEngine.getBadgerPayload(cachedDeviceId);
+                if (cached != null && GraceIpaEngine.isValidBadgerPayload(cached)) {
+                    Map<String, Object> ok = new LinkedHashMap<>();
+                    ok.put("status", "success");
+                    ok.put("badger_payload_data", cached);
+                    ok.put("badger_scene", "23");
+                    ok.put("chain", "badger");
+                    // signal 取生成时登记的回调 arg1 真实值；未登记则如实省略，不用当前时间伪造。
+                    Long cachedSignal = graceIpaEngine.getBadgerPayloadSignal(cachedDeviceId);
+                    if (cachedSignal != null) {
+                        ok.put("signal", String.valueOf(cachedSignal.longValue()));
+                    }
+                    ok.put("payload_length", graceIpaEngine.getBadgerPayloadDecodedLen(cachedDeviceId));
+                    ok.put("did_dtrait", deviceId);
+                    return ResponseEntity.ok(ok);
+                }
+                DeviceFingerprint fpBadger = fingerprintService.generateFullFingerprint();
+                String badgerDeviceId = (deviceId != null && !deviceId.trim().isEmpty()) ? deviceId.trim()
+                    : (fpBadger.getDeviceId() != null ? String.valueOf(fpBadger.getDeviceId()) : null);
+                String bPk1 = (pk1Override != null && !pk1Override.trim().isEmpty()) ? pk1Override : fpBadger.getDtraitPk1();
+                String bPk2 = (pk2Override != null && !pk2Override.trim().isEmpty()) ? pk2Override : fpBadger.getDtraitPk2();
+                String bPk1Ver = (pk1Version != null && !pk1Version.trim().isEmpty()) ? pk1Version.trim() : fpBadger.getDtraitPk1Version();
+                String bPk2Ver = (pk2Version != null && !pk2Version.trim().isEmpty()) ? pk2Version.trim() : fpBadger.getDtraitPk2Version();
+                if (pk1Override != null && !pk1Override.trim().isEmpty()) {
+                    fingerprintService.applyDtraitConfig(pk1Override, pk2Override, bPk1Ver, bPk2Ver, null, null, bindDtrait);
+                }
+                if (bPk1 == null || bPk1.isEmpty() || bPk2 == null || bPk2.isEmpty()) {
+                    Map<String, Object> err = new HashMap<>();
+                    err.put("status", "error");
+                    err.put("message", "缺少 dtrait_pk1/pk2，请先 POST /api/enhanced/register?fresh=true 完成注册");
+                    return ResponseEntity.status(HttpStatus.BAD_REQUEST).body(err);
+                }
+                if (gfConfig != null && !gfConfig.trim().isEmpty()) {
+                    graceIpaEngine.setGfCollectConfig(gfConfig.trim());
+                }
+                int bVersion = fpBadger.getDtraitVersion() != null ? fpBadger.getDtraitVersion() : 0;
+                GraceIpaEngine.BadgerCollectResult coll = graceIpaEngine.generateBadgerPayload(
+                    badgerDeviceId, bPk1, bPk2, bPk1Ver, bPk2Ver, bVersion, bindDtrait, timeoutMs);
+                if (coll.valid && coll.payloadB64 != null) {
+                    Map<String, Object> ok = new LinkedHashMap<>();
+                    ok.put("status", "success");
+                    ok.put("badger_payload_data", coll.payloadB64);
+                    ok.put("badger_scene", "23");
+                    ok.put("chain", "badger");
+                    // signal 为原生回调 arg1 真实值（coll.signal，读不到时为 0），禁止用当前时间伪造。
+                    ok.put("signal", String.valueOf(coll.signal));
+                    ok.put("payload_length", coll.decodedLen);
+                    ok.put("head8_hex", coll.head8Hex);
+                    ok.put("did_dtrait", badgerDeviceId);
+                    ok.put("bind_dtrait", bindDtrait);
+                    log.info("dtrait badger_payload_data 生成成功 did={} decodedLen={} head8={}",
+                        badgerDeviceId, coll.decodedLen, coll.head8Hex);
+                    return ResponseEntity.ok(ok);
+                }
                 Map<String, Object> err = new LinkedHashMap<>();
                 err.put("status", "error");
                 err.put("code", "NOT_IMPLEMENTED");
                 err.put("badger_scene", "23");
                 err.put("bdinstall_type", type);
-                err.put("badger_report_ready", graceIpaEngine.isBadgerReportDataReady());
+                err.put("badger_report_ready", graceIpaEngine.isBadgerReportDataReady(badgerDeviceId));
                 err.put("gf_config_present", graceIpaEngine.hasGfCollectConfig());
-                err.put("message", "Badger(scene=23) 链未产出有效 reportData（须 BadgerHandler collect 回调），"
-                    + "BDInstallDtrait 链仅支持 type=0/1；不再透传 encryptDtraitWithType(23)");
+                err.put("decoded_len", coll.decodedLen);
+                err.put("head8_hex", coll.head8Hex);
+                err.put("error", coll.error);
+                err.put("message", "Badger(scene=23) 原生 collect 未产出真机形态 reportData"
+                    + "（decodedLen=" + coll.decodedLen + "，真机~1205B，降级残缺~475-517B），不冒充有效信封；"
+                    + "BDInstallDtrait 链仅支持 type=0/1");
                 err.put("missing", Arrays.asList(
-                    "BadgerHandler collect:completion: reportData (scene=23 payload)",
+                    "BadgerHandler collect:completion: reportData with decodedLen>=1000 (scene=23 cert-mode payload)",
                     "BDInstallDtraitBizUtil.encryptDtraitWithType only accepts type=0/1"));
                 return ResponseEntity.status(HttpStatus.NOT_IMPLEMENTED).body(err);
             }

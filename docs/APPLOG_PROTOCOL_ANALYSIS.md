@@ -420,19 +420,26 @@ GF 配置同时保存在 `flow._stats_collect_gf_config` 供后续复用。
   - `d_r2`（6618B）：`{"errorMsg":"","data":"<6532 字符 PKCS#7 DER Base64>","duration":11}` —— 实测为 iOS `StoreKit` App Store Receipt（证书链：`Apple Root CA` → `Apple Worldwide Developer Relations Certification Authority (G5)` → `Mac App Store and iTunes Store Receipt Signing`）。
 - **关键实证修正**：
   1. iOS 真机 `sdk_version` 本身即为指针样十进制字符串（`10792488032` / `10792882832`），非 unidbg 异常；
-  2. 真机 `d_o0`/`d_m1`/`d_c0` 与 unidbg 产出均为 55B 时间戳 JSON，HAR `#43` 11.4KB 与沙盒 441B 的体积差全部来自真机独有的 `d_r2` StoreKit Receipt。
+  2. 真机 HAR `#43` 中 `d_o0`/`d_m1`/`d_c0` 均为 55B、且 `duration` 恒为 0 的时间戳 JSON；unidbg 探针出口截获的三信封（经 `swordData:` 入口拦截）结构同构（`duration`/`data`/`errorMsg`），但 `duration` 实测为 8/2/0、`data` 为占位/时间戳样值（非真机采集值），字段值不可当真机 data。HAR `#43` 11.4KB 与沙盒 441B 的体积差全部来自真机独有的 `d_r2` StoreKit Receipt。
 
 ### 8.4 服务端 BDInstall Sword / `stats_collect` HTTP 接口清单
 
-所有接口均已同步至 `/openapi.json`（交互调试台：`http://127.0.0.1:9999/docs`）：
+下表所列 Sword / `stats_collect` 接口均已同步至 `/openapi.json`（交互调试台：`http://127.0.0.1:9999/docs`）；`bd-ticket-guard` 端点见表下契约小节（已收录至 openapi.json 为缺口契约）：
 
 | 方法与路径 | 实现方式 | 用途与关键参数 | 返回核心字段 |
 |---|---|---|---|
 | `POST /api/enhanced/sword-pack` | 原生 `-[BDInstallGFManager swordData:]` | 将明文 JSON/字节封装为单行标准 Base64 Sword 帧（`AC 00 14 00`） | `sword_b64`, `b64_length`, `bin_length`, `head_hex` |
-| `POST /api/enhanced/sword-unpack` | **纯 Java 离线 `SwordCodec`**（无需 IPA） | 解密 Sword 帧（原始二进制 / Base64 文本 / `{"sword_b64":...}` / `{"data":...}`）；`?direction=auto\|request\|response` | `direction`, `frame_length`, `plaintext_length`, `seed_hex`, `plaintext_utf8`, `plaintext_b64`, `plaintext_json` |
+| `POST /api/enhanced/sword-unpack` | **纯 Java 离线 `SwordCodec`**（无需 IPA） | 解密 Sword 帧（原始二进制 / Base64 文本 / `{"sword_b64":...}` / `{"data":...}`）；`?direction=auto\|request\|response`（别名 `req`/`salt0` 等价 `request`，`resp`/`salt1` 等价 `response`；500 为解密异常） | `status`, `direction`, `frame_length`, `plaintext_length`, `seed_hex`, `plaintext_utf8`, `plaintext_b64`, `plaintext_json`（仅明文为 JSON 时） |
 | `POST /api/enhanced/gf-config` | 原生 `BDInstallGFManager` | `?config=<stats_collect 响应 data>` 注入加密 GF 配置 | `status`, `config_len`, `engine_ready` |
 | `POST /api/enhanced/dtrait/generate` | 原生 `encryptDtraitWithType:` | `?type=0\|1&gfConfig=...` 生成 `a0_...` 加密 `encrypted_dtrait` | `encrypted_dtrait`, `dtrait_length`, `dtrait_timestamp`, `gf_config_installed` |
-| `POST /api/enhanced/stats-collect/second` | 原生 `generateGFCollectHeader:` + `generateGFCollectBody` + 双层 `swordData:` + GZIP + `tcEncrypt` | 参数：`gfConfig`, `encryptedDtrait`（或 `headerJson`）, `clientTime`, 可选 `dataJson`/`versionJson`/`queryString`；默认按真机 HAR `#43` 拼装 `fetch_config:false` 外层 | `sword_b64`, `packed_header_b64`, `header_source`, `data_source`, `version_source`, `fetch_config`, `body_b64`(tc 帧), `url`, `headers`, `gaps` |
+| `POST /api/enhanced/stats-collect/second` | 原生 `generateGFCollectHeader:` + `generateGFCollectBody` + 双层 `swordData:` + GZIP + `tcEncrypt` | 参数：`gfConfig`, `encryptedDtrait`（或 `headerJson`）, `clientTime`, 可选 `dataJson`/`versionJson`/`queryString`；默认按真机 HAR `#43` 拼装 `fetch_config:false` 外层 | `status`, `segment`, `sword_b64`, `sword_b64_length`, `packed_header_b64`, `header_source`, `data_source`, `version_source`, `fetch_config`, `client_time`, `outer_json_length`, `body_b64`(tc 帧), `body_length`, `gzip_length`, `url`, `method`, `headers`, `send_note`, `gaps` |
+| `POST /api/bd-ticket-guard/material` | 缺口契约（不生成材料） | 硬件证明不可达时恒 501，见下小节 | `success`, `available`, `status`, `device_id`, `headers`, `material`, `material_fields`, `missing`, `note` |
+
+#### bd-ticket-guard 端点契约（缺口，非生成器）
+
+`POST /api/bd-ticket-guard/material`（`BdTicketGuardController`）恒返回 **501**，body：`success=false`、`available=false`、`status=unavailable_no_native_app_attest`、`device_id`（请求回显，缺省空串）、`headers={}`、`material={}`、`material_fields=[client_cert, server_cert_sn, req_sign_ree, ree_public_key]`、`missing`（四项缺失清单）、`note`。
+
+四项材料须由真机 **Apple App Attest 硬件证明**产出（`DCAppAttestService` 经 `/passport/ticket_guard/get_attestkey|get_client_cert|verify_pub_key` 换取 `client-cert`/`server-cert-sn`），纯协议/unidbg 路线不可达：unidbg-ios 0.9.9 自带 DeviceCheck.framework（iOS 7.1）无 attest 符号，`SecKeyCreate*` 当前为返回 0 的空桩。契约禁止用 Java 重写算法或空桩返回值冒充真材料；待具备真实 App Attest 运行时后再在此接入原生调用并返回 `available=true` 及真实 `material{...}`。
 
 调用示例：
 ```bash
