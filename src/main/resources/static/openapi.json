@@ -682,7 +682,7 @@
       "post": {
         "tags": ["BdTicketGuard"],
         "summary": "bd-ticket-guard App Attest / TEE 材料（缺口契约，恒 501）",
-        "description": "缺口契约端点，非生成器：四项材料 client_cert / server_cert_sn / req_sign_ree / ree_public_key 须由真机 Apple App Attest 硬件证明（DCAppAttestService 经 /passport/ticket_guard/get_attestkey|get_client_cert|verify_pub_key 换取）产出；unidbg-ios 0.9.9 无 App Attest 原生实现，SecKey 当前为空桩。本端点恒返回 501 + status=unavailable_no_native_app_attest，headers/material 恒为空对象，绝不伪造任何 cert/sn/签名值（不得用 Java 重写算法或空桩返回值冒充）。",
+        "description": "缺口契约端点，非生成器：SDK 内分为两条独立链路——(1) CSR 证书签发层（BDTGCertLoader/BDTGKeyPair 向 security.snssdk.com/passport/ticket_guard/get_client_cert/ 提交 ECDSA P-256 PKCS#10 CSR 换取 client_cert/server_cert/server_sn）；(2) 硬件密钥证明层（BDTGKeyAttestationManager/TTAccountTicketGuard(Attest) 经 DCAppAttestService 向 /passport/ticket_guard/verify_pub_key|get_attestkey|attest_compensation_check/ 提交 Apple App Attest 硬件证明）。当前 unidbg-ios 0.9.9 无 App Attest 原生实现且 SecKeyCreate* 槽位为空桩，本端点恒返回 501 + status=unavailable_no_native_app_attest，headers/material 恒为空对象，绝不伪造任何 cert/sn/签名值（不得用 Java 重写算法、伪造 CSR 或空桩返回值冒充）。",
         "requestBody": {
           "required": false,
           "content": {
