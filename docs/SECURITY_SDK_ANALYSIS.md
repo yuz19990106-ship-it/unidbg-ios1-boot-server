@@ -30,17 +30,24 @@
 - 埋点：`bd_ticket_guard_request_track` / `response_track` / `ticket_guard_client_data` / `ticket_guard_iteration_version` / `ticket_guard_result` / `ticket_guard_use_ticket_fail(_no_sign)`。
 - 依赖 mssdk：`getVersionByMSSDK`（取 mssdk 版本）。
 
-### iOS（`Grace` 二进制 strings）
-- 类：`BDTicketGuardPublicDefine` + `TTAccountTicketGuard` + `TTAccountTicketGuardSettings`。
-- `BDTicketGuardPublicDefine` 头字段常量：`BDTGTicketGuardAttachedTicketNameKey/ValueKey`、`BDTGTicketGuardAttachedTimestampValueKey`、`BDTGTicketGuardRequestAttachSignKeyID/Pub/Report`。
-- 网络注入：`TTAccountTicketGuardRequestFilter` / `TTAccountTicketGuardResponseFilter`。
-- **iOS 的 key-sign 走苹果硬件 App Attest**（`TTAccountTicketGuard(Attest)` category 调 `DCAppAttestService`），端点：
-  - `/passport/ticket_guard/get_attestkey/`
-  - `/passport/ticket_guard/get_client_cert/`
-  - `/passport/ticket_guard/verify_pub_key/`
-  - `/passport/ticket_guard/attest_compensation_check/`
+### iOS（`Grace` 二进制反汇编实证）
+- 核心类分层：
+  - **证书签发与存储层**：`BDTGCertLoader`（`0x112cdf9c8`）、`BDTGCertManager`（`0x10033cd0c` / `0x112ce0f64`）、`BDTGKeyPair`（`0x112ce8800` / `0x112ce8e24`）、`BDTGREEPrivateKeyManager` / `BDTGTEEPrivateKeyManager`、`BDTGStorageKit`（`0x112cf0b40`）、`BDTGDomainConfig`（`0x112ce1e5c` → `security.snssdk.com`）、`BDTGNetworkPath`（`0x112cecd08` / `0x112cecd14`）。
+  - **硬件证明层（App Attest）**：`BDTGKeyAttestationManager`（`0x112ce345c` / `0x112ce3994` / `0x112ce4170`）、`TTAccountTicketGuard(Attest)`、`TTAccountTicketGuardAttestConfig`。
+  - **网络注入层**：`BDTicketGuardPublicDefine`、`TTAccountTicketGuardRequestFilter` / `TTAccountTicketGuardResponseFilter`、`TTAccountTicketGuardSettings`。
+- **两条分离的协议链路（勘误：2026-12-13 双端 IPA + Android `classes49.dex` 交叉验证）**：
+  1. **CSR 客户端证书签发（不依赖 App Attest）**：
+     - 端点：`POST https://security.snssdk.com/passport/ticket_guard/get_client_cert/`（默认域见 `+[BDTGDomainConfig defaultDomain]` 与 Android `TicketGuardNetworkHelper.HOST`）。
+     - 请求体：`application/x-www-form-urlencoded`，字段 `csr=<Base64(PEM CSR)>` 与 `server_data=1`；其中 CSR 由 `+[BDTGKeyPair buildCSRInfoWithPublicKeyBits:]`（`0x112ce8e24`）与 Android `TeeApi.genCsr`（`classes49.dex`）生成标准 ECDSA P-256（`prime256v1` / `ecdsa-with-SHA256`）PKCS#10，Subject 为 `CN=bd-ticket-guard`。
+     - 响应解析：`data.cert`（Base64 编码的 ByteDance CA `ticket_guard_ca_ecdsa_256` 签发 PEM `client_cert`）、`data.server_cert`（原始 PEM）、`data.server_sn`（`server_cert_sn`）。
+  2. **硬件密钥证明（App Attest / Android KeyStore Attestation）**：
+     - 端点：`/passport/ticket_guard/verify_pub_key/`（`+[BDTGNetworkPath verifyPubKeyPathString]` / Android `PATH_ATTEST`）、`/passport/ticket_guard/get_attestkey/`、`/passport/ticket_guard/attest_compensation_check/`。
+     - iOS 侧经 `DCAppAttestService` 走 Apple Secure Enclave 硬件证明；Android 侧经 `TeeApi.getAttestationCertChain` 提交 KeyStore 硬件证明链（`challenge = SHA-256(teePub + "#" + reePub)`）。
 - Attest 方法：`requestAttestKeyTsSign:`、`handleAttestCompensationResponse:response:retryCount:`、`loadAttestTsSign`、`safeUpdateAttestTsSign:`、`handleResponseAttestInvalidate:`。
-- 本地持久化：`kTTAccountTicketGuardSecUserIdTsSignDic`、`ticketGuardPlainToken`、`ticketGuardPlainTokenTsSign`；配置类 `TTAccountTicketGuardAttestConfig` / `SecUidConfig` / `TokenConfig`。
+- 本地持久化（MMKV + `NSUserDefaults` + Keychain `kBDTGKeychainService`）：
+  - 证书：`kBDTGClientCertStorageKey`、`kBDTGServerCertStorageKey`、`kBDTGServerCertSNStorageKey`、`kBDTGHasLoadCertKey`、`kBDTGTicketGuardServerDataKey`；
+  - 密钥：`kBDTGCachedReePrivateKey` / `kBDTGCachedPublicKey`（REE 软件密钥，见 `cachedReePrivateKeyInSandboxWithError:` `0x10034b684`）；TEE 密钥托管于 Secure Enclave（`BDSecTeeMeta`）；
+  - 票据签名：`kTTAccountTicketGuardSecUserIdTsSignDic`、`ticketGuardPlainToken`、`ticketGuardPlainTokenTsSign`；配置类 `TTAccountTicketGuardAttestConfig` / `SecUidConfig` / `TokenConfig`。
 
 ### 实测产物（`doubao-mssdk-20260825.har`）
 - `bd-ticket-guard-key-sign` = **128 hex = 64 字节 = 512-bit**（ECDSA P-256 r‖s），同一会话内 6 个 mssdk 请求值相同（设备级签名，非请求级）。
@@ -250,3 +257,76 @@ mssdk 共 3 个 API 端点 + 1 个 HTTPDNS，均在 `mssdk.doubao.com`：
 1. **`x-perseus` 是 Android 专属第 8 签名头**（916 字符 base64），Android signer 已覆盖（`DoubaoMetaSecSigner.java` L100/L330-334 的 `OPTIONAL_PERSEUS_HEADER` 提取）；**iOS 16.0.0 真机不产它**（见第 4 节定论），故 `GraceIpaEngine.java` 无需实现。唯一遗留缺口：Android 侧 perseus 值目前与 HAR 真机值长度/前缀不一致（652B vs 685B），根因=签名时间取值错（应取 khronos 而非 HAR startedDateTime）+ HAR body 缺失 + 设备画像缺失，与 iOS 无关。
 2. `bd-ticket-guard-key-sign` 不属 metasec 签名体系：Android 软件私钥 ECDSA、iOS App Attest 硬件，是 ticket-guard 模块单独计算。复现完整 mssdk 请求时须单独接 ticket-guard，不能指望 metasec signer 吐出。
 3. iOS 与 Android 的 mssdk 域名不同（`mssdk.bytedance.com` vs `mssdk.doubao.com`），复现时按目标平台选域名。
+
+---
+
+## 7. iOS 16.0.0 安全与风控链路调用的苹果系统接口清单（`Grace` 实证）
+
+> 依据：`GraceIpaEngine.java` 中 `__DATA_CONST` chained-fixup bind 槽解码（L635–L642、L852–L899）、`BdTicketGuardController.java` 缺口契约、HAR `#43` `d_r2` PKCS#7 实解（见 `docs/APPLOG_PROTOCOL_ANALYSIS.md` 第 8 节）及 `docs/GORGON_NATIVE_ANALYSIS.md` Keychain 观测。
+
+### 7.1 `DeviceCheck.framework` — Apple App Attest（`bd-ticket-guard` 硬件证明）
+
+- **App 侧调用方**：`TTAccountTicketGuard(Attest)`、`TTAccountTicketGuardAttestConfig`（含 `enableKeyAttestation`、`enableAttestSign`、`enableTeeStaticSign`、`attestTsSign` 等开关/流程）。
+- **苹果本地系统 API**：
+  - `+[DCAppAttestService sharedService]` / `-isSupported`
+  - `-generateKeyWithCompletionHandler:`（在真机 **Secure Enclave** 内生成不可导出的 EC P-256 硬件私钥，返回 `keyId`）
+  - `-attestKey:clientDataHash:completionHandler:`（请求苹果签发硬件证明）
+  - `-generateAssertion:clientDataHash:completionHandler:`（用该硬件私钥对请求摘要生成断言签名）
+- **苹果系统与云端交互**：
+  - 由 iOS 系统守护进程 `devicecheckd` 协同 Secure Enclave 与苹果 App Attest 服务交互，签发 **Apple App Attest Root CA** 体系 X.509 证明证书链（返回 CBOR 格式 attestation 对象）。
+  - App 再经 `/passport/ticket_guard/verify_pub_key/`、`/passport/ticket_guard/get_attestkey/`、`/passport/ticket_guard/attest_compensation_check/` 提交硬件证明与刷新 `attestTsSign`；而 `/passport/ticket_guard/get_client_cert/`（默认域 `security.snssdk.com`）属于独立的 CSR 客户端证书签发层（表单提交 `csr` + `server_data=1` 换取 `data.cert` / `server_cert` / `server_sn`，见第 1 节）。
+- **unidbg 边界**：unidbg-ios 0.9.9 自带旧版 `DeviceCheck.framework` 无任何 `DCAppAttestService` 符号，且纯软件模拟器无法访问真机 Secure Enclave 或获苹果签发证书链；服务端 `POST /api/bd-ticket-guard/material` 恒返回 `501 unavailable_no_native_app_attest`。
+
+### 7.2 `Security.framework` — Secure Enclave / Keychain / 非对称加解密
+
+以下符号均已从 `Grace` 主二进制 `__DATA_CONST` bind 槽确认（地址见 `GraceIpaEngine.java`）：
+
+| 类别 | 对应业务模块 | 绑定 C 函数 / 常量符号 | Bind 槽地址（`Grace` VA） |
+|---|---|---|---|
+| **Secure Enclave / TEE 密钥与签名** | `bd-ticket-guard` / `BDSecTeeMeta` | `SecKeyCreateRandomKey`、`SecKeyCopyPublicKey`、`SecKeyCopyExternalRepresentation`、`SecKeyCreateSignature`、`SecKeyVerifySignature`、`SecKeyCopyKeyExchangeResult`、`SecAccessControlCreateWithFlags` | `0x11dd274f0` / `0x11dd274d8` / `0x11dd274c8` / `0x11dd274f8` / `0x11dd27540` / `0x11dd274d0` / `0x11dd27450` |
+| **密钥与安全区属性常量** | `bd-ticket-guard` / Keychain | `kSecAttrTokenID`、`kSecAttrTokenIDSecureEnclave`、`kSecAttrKeyType`、`kSecAttrKeyTypeEC`、`kSecAttrKeyTypeECSECPrimeRandom`、`kSecAttrKeyTypeRSA`、`kSecAttrKeySizeInBits`、`kSecAttrKeyClass` / `Private` / `Public`、`kSecAttrApplicationTag`、`kSecAttrIsPermanent`、`kSecPrivateKeyAttrs` | `0x11dd27808`、`0x11dd27810`、`0x11dd27628`–`0x11dd276d0`、`0x11dd278e0` |
+| **RSA 加密与密码学随机数** | `BDInstallDtrait` / `Badger` | `SecKeyCreateWithData`、`SecKeyEncrypt`、`SecKeyDecrypt`、`SecKeyGetBlockSize`、`SecRandomCopyBytes` | `0x11dd27500` / `0x11dd27510` / `0x11dd27508` / `0x11dd27518` / `0x11dd27568` |
+| **Keychain 项读写删除** | `MSSDK`（`MSSmileSweet`）/ `Badger` / `TicketGuard` | `SecItemCopyMatching`、`SecItemAdd`、`SecItemDelete`；配合 `kSecClass`、`kSecClassKey`、`kSecClassGenericPassword`、`kSecClassIdentity`、`kSecClassInternetPassword` | `SecItemDelete` @ `0x11dd274b8`；常量 `0x11dd27818`–`0x11dd27838` |
+
+### 7.3 `StoreKit` / `Foundation` / `UIKit` — App Store Receipt（`stats_collect` `d_r2`）
+
+- **App 侧调用方**：`BDInstallGFManager`（`collectDR2` / `generateGFCollectBody`）。
+- **苹果本地系统 API**：
+  - `[[NSBundle mainBundle] appStoreReceiptURL]`：读取应用沙盒内的 `StoreKit/receipt`（Apple PKCS#7 DER 票据）；
+  - `[[UIDevice currentDevice] identifierForVendor]`（`IDFV`）：票据 ASN.1 属性 `type=5` 为 `SHA-1(IDFV_16B || OpaqueValue || BundleID_DER)`，与单机 `IDFV` 强绑定；
+  - 票据缺失时的标准刷新接口为 `StoreKit.framework` 的 `SKReceiptRefreshRequest`（与 Apple App Store / iTunes Store 交互）。
+- **苹果签发证书链**（HAR `#43` `d_r2` 实解）：`Apple Root CA` → `Apple Worldwide Developer Relations Certification Authority (G5)` → `Mac App Store and iTunes Store Receipt Signing`（证书有效期至 `2028-05-24 GMT`，业务票据无 `type=21` 过期字段，但绑定单机 `IDFV` 与下载单号，不可跨设备复用）。
+
+### 7.4 其他基础 iOS 系统接口（环境采集与生命周期）
+
+- **`UIKit` 生命周期通知**（bind 槽 `0x11dd21578` / `0x11dd21598` / `0x11dd21658`）：`UIApplicationDidFinishLaunchingNotification`、`UIApplicationDidBecomeActiveNotification`、`UIApplicationWillEnterForegroundNotification`。
+- **`Foundation` / POSIX / Darwin**：`NSUserDefaults`（如账户安装时间与配置项）、`stat`/`lstat`（`BDInstallGFManager` 采集 `/var/mobile/Library/Carrier Bundles` 等路径 `mtime`）、`sysctl` / Mach / dyld 与设备硬件及传感器运行时信息查询。
+
+---
+
+## 8. `device_token` 与 `odin_tt` / `odin_tt_v2` 双端（IPA + APK）静态核查结论
+
+> 依据：iOS 16.0.0 `Grace` 二进制反汇编 + Android 14.3.0 `base.apk` 全 52 dex 与原生 `.so` 扫描 + 双端真机 HAR 实测对照（2026-12-13）。
+
+### 8.1 `device_token` 生命周期与“设备激活”边界
+
+1. **唯一签发与写入入口**：双端 `BDInstall` 的 `device_token` 均仅来自 `/service/2/device_register/` 服务端响应，客户端无任何独立激活或本地改写逻辑：
+   - **iOS**：`device_register` 回调（`0x1006d3160`）解析 `device_token` → `-[BDInstall setDToken:]`（`0x1006a37a8`）持久化至 `kDeviceTokenStorageKey`；
+   - **Android**：`classes16.dex` `ki4/m.java:507` 与 `classes38.dex` `pna/e.java:300` 解析 `device_token` → `com.bytedance.bdinstall.s.updateToken()` 写入 SP `"device_token"`。
+2. **外带方式（双端对称）**：
+   - **请求头 `x-tt-dt`**：iOS `+[BDInstall addDTokenForRequest:]`（`0x112cd5d50`）与 Android `com.bytedance.bdinstall.a.getRequestHeader()` / `nna/r.java:258` 均将其填入 `x-tt-dt`（注：iOS 16.0.0 HAR 147 条抓包中 `x-tt-dt` 出现 0 次，默认未全局挂载）；
+   - **参数/Body**：iOS `+[BDInstallNetworkUtility onTheFlyParameter]`（`0x100389868`）写入 `header.device_token`，`commonURLParameters`（`0x1006b5334`）将其带入 `/service/2/app_alert_check/` Query 参数。
+3. **客户端「设备激活」接口**：为 `/service/2/app_alert_check/`（iOS `-[BDInstall activateDeviceWithRetryTimes:completionHandler:]` `0x10071cff4`；Android `com.bytedance.bdinstall.c.java`），仅将 `is_activated` 置为 `1`（iOS 写 `kTTInstallServiceIsActivated` 并广播 `BDInstallDeviceDidActivatedNotification` `0x1006eb4f8`），**不更新 `device_token`**。
+4. **同名但无关模块**：iOS `BDUGDeviceTokenManager` / Android `luckydog.tokenunion`（`/luckycat/activity/apply_token/`，拉新归因）与 APNs / HMS Push（`/service/1/update_token/`，推送 token）均非 `BDInstall.device_token`。
+5. **125 字符 vs 151 字符实证规律**：Base32 解码（前缀均为 `00 01`）双端完全一致——`new_user=1` 均为 **125 字符（78B）**，`new_user=0` 老设备均为 **151 字符（94B，多 1 个 16B 密文块）**，系服务端注册时直接签发的不透明结构。
+
+### 8.2 `odin_tt` 与 `odin_tt_v2` 客户端零生成与换发链路
+
+1. **客户端完全不生成、不解析**：
+   - `odin_tt_v2` 在 iOS `Grace` 与 Android 全 52 dex + `.so`（含 `libsscronet.so`）中均出现 **0 次**；
+   - `odin_tt` 仅在少数业务适配处被**只读**提取作为标识（iOS：`+[BDPClientAIDetectionNetworkUtils requestWordListFromRequestString:wordKey:completion:]` `0x11205b0dc`；Android：`classes11.dex` `InternalHostUserWrapper.hostUserIdentifier()`、`classes24.dex` `com.bytedance.locallife...c.hostUserIdentifier()`），全由服务端 `Set-Cookie` 下发并由网络栈 CookieJar（iOS `NSHTTPCookieStorage`/TTNet、Android `CookieManager`/`libsscronet.so`）按域自动托管与映射至 `x-ss-cookie`。
+2. **格式与下发节点**：
+   - `odin_tt_v2`（iOS 224 hex / 112B；Android 192 hex / 96B）：由 `/service/2/device_register/` 随 `install_id`、`ttreq` 一同下发；
+   - `odin_tt`（双端均为 160 hex / 80B，按 `doubao.com` / `snssdk.com` 域独立颁发）：既可由业务网关下发（如 iOS HAR `#100` `www.doubao.com/model/api/arithmetics`、`#140` `effect.snssdk.com/effect/api/checkUpdate`），也可由 Passport 链路刷新。
+3. **双端 Passport / TicketGuard 刷新链（镜像对称）**：
+   - `POST https://security.snssdk.com/passport/ticket_guard/get_client_cert/`（证书/CSRF 节点）→ 客户端读取 `passport_csrf_token` / `passport_csrf_token_default` 并注入 CSRF 头（iOS：`+[TTAccountCookie csrfTokenInCookie]` `0x1005366e4` + `+[TTAccountNetworkManager addPassportNetRequestFilter]` `0x100682b98`；Android：`il7/k.getCsrfTokenFromCookie()` + `com.bytedance.sdk.account.impl.y.java:761` 注入 `x-tt-passport-csrf-token`）→ `GET /passport/account/info/v2/`（iOS `TTAccountTicketGuard` `0x10034ec24` / `TTAccountSessionXTTToken` `0x101223900`；Android `TokenFactory.java:1036`）触发服务端刷新会话级 `odin_tt` 与 `x-tt-token`。

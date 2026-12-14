@@ -439,7 +439,7 @@ GF 配置同时保存在 `flow._stats_collect_gf_config` 供后续复用。
 
 `POST /api/bd-ticket-guard/material`（`BdTicketGuardController`）恒返回 **501**，body：`success=false`、`available=false`、`status=unavailable_no_native_app_attest`、`device_id`（请求回显，缺省空串）、`headers={}`、`material={}`、`material_fields=[client_cert, server_cert_sn, req_sign_ree, ree_public_key]`、`missing`（四项缺失清单）、`note`。
 
-四项材料须由真机 **Apple App Attest 硬件证明**产出（`DCAppAttestService` 经 `/passport/ticket_guard/get_attestkey|get_client_cert|verify_pub_key` 换取 `client-cert`/`server-cert-sn`），纯协议/unidbg 路线不可达：unidbg-ios 0.9.9 自带 DeviceCheck.framework（iOS 7.1）无 attest 符号，`SecKeyCreate*` 当前为返回 0 的空桩。契约禁止用 Java 重写算法或空桩返回值冒充真材料；待具备真实 App Attest 运行时后再在此接入原生调用并返回 `available=true` 及真实 `material{...}`。
+根据 2026-12-13 双端交叉静态核查（详见 [SECURITY_SDK_ANALYSIS.md](SECURITY_SDK_ANALYSIS.md) 第 1、7、8.2 节），TicketGuard 在 SDK 内分为两条独立链路：(1) **CSR 客户端证书签发层（REE）**——`BDTGCertLoader` / `BDTGKeyPair` 向 `security.snssdk.com/passport/ticket_guard/get_client_cert/` 提交 ECDSA P-256 PKCS#10 CSR（`csr` + `server_data=1`）换取 `cert` / `server_cert` / `server_sn`；(2) **硬件密钥证明层（TEE / App Attest）**——`BDTGKeyAttestationManager` / `TTAccountTicketGuard(Attest)` 经 `DCAppAttestService` 向 `/passport/ticket_guard/verify_pub_key|get_attestkey|attest_compensation_check/` 提交硬件证明。当前 unidbg-ios 0.9.9 自带 DeviceCheck.framework（iOS 7.1）无 attest 符号，且 `GraceIpaEngine` 中 `SecKeyCreate*` 槽位均为返回 0 的空桩；契约禁止用 Java 重写算法、伪造 CSR 或空桩返回值冒充真材料，保持显式 501 缺口契约。
 
 调用示例：
 ```bash

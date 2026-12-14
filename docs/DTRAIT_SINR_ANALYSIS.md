@@ -162,11 +162,13 @@ BDInstallDtraitBizUtil.encryptDtraitWithType:23 timtout:<ms> path:"/passport/dtr
 
 ### 4.2 cert 模式（真机路径）
 
-1. `generateSM4KeyDataWithError:` 生成 16 字节随机 SM4 会话钥（`SecRandomCopyBytes`）。
-2. 会话钥用 `dtrait_pk1` / `dtrait_pk2` 的 RSA-2048 公钥加密 → 256 字节 RSA 块。
-3. 明文 JSON（设备状态）用 SM4(session key) 加密 → PKCS#7 分块密文（约 941B）。
-4. 组装信封 = `[8B 头][RSA 块 256B][SM4 密文]` → 约 1205 字节，与线上样本吻合（1205 = 8 + 256 + 941 量级）。
-5. `badger_payload_data` = base64(信封)。
+> **证据分级（2026-12-13 代码核查修正）**：下述 `[8B 头][RSA 块 256B][SM4 密文≈941B]` 分段为**文档级假设（grade C）**，非逐字节验证结论。依据仅两点：总量 1205 = 8+256+941 算术自洽（任何三段划分都自洽，无区分力）、与 `docs/SECURITY_SDK_ANALYSIS.md` 的引擎行为转述。单样本熵与长度统计无法证实边界：`941 % 16 = 13`，与纯 SM4-CBC/PKCS#7 密文须 `%16==0` 不符——除非第三段含非 CBC 字节（IV/tag/len 前缀），或模式为流/CTR，或真实切分偏移与此不同；同理 unidbg 476B 按同一切分余段 212B 亦 `%16 != 0`。故“cert 模式信封分段已解析”**不成立**；已解析并接线的是 `dtrait_pk1/pk2` 的 RSA 公钥 DER（270B，见下），不是信封内部分段。
+
+1. `generateSM4KeyDataWithError:` 生成 16 字节随机 SM4 会话钥（`SecRandomCopyBytes`）。 *(转述，grade C)*
+2. 会话钥用 `dtrait_pk1` / `dtrait_pk2` 的 RSA-2048 公钥加密 → 256 字节 RSA 块。 *(公钥已解析：register 下发 `base64(PEM "BEGIN RSA PUBLIC KEY")` → DER 270B / RSA-2048 / e=65537，版本 `pk1=a0`、`pk2=b0`、`dtrait_version=0`，见 `SECURITY_SDK_ANALYSIS.md`；生产代码 `GraceIpaEngine.decodePublicKeyDer`（`src/main/java/com/anjia/unidbgserver/service/GraceIpaEngine.java:1415`）已接线并注入 `BDInstallDtraitConfig`，SecKey 空桩以其做 RSA——此步为**已证接线**，非假设)*
+3. 明文 JSON（设备状态）用 SM4(session key) 加密 → PKCS#7 分块密文（约 941B）。 *(转述，grade C)*
+4. 组装信封 = `[8B 头][RSA 块 256B][SM4 密文]` → 约 1205 字节，与线上样本吻合（1205 = 8 + 256 + 941 量级）。 *(分段假设，grade C，见开头分级注；unidbg 476B 既非该形态亦非 nil-cert 的 `<u32 BE 总长><TLV>` 形态，无长度头、无 TLV 链）*
+5. `badger_payload_data` = base64(信封)。 *(已证：HAR entry15 表单字段)*
 
 ### 4.3 信封 8 字节头
 
@@ -210,16 +212,20 @@ BDInstallDtraitBizUtil.encryptDtraitWithType:23 timtout:<ms> path:"/passport/dtr
 
 该试验草案曾假设可直接调用加密入口并得到约 1205B 结果，但现有 unidbg 探针没有复现这一结果，故不保留可直接执行的载荷生成示例。已确认的类名/selector 与外层表单字段，仅用于定位本地调用行为；不能据此推断其可产出有效请求。
 
-### 6.3 本地诊断状态
+### 6.3 本地诊断状态与已证伪假设清单（2026-12-14 止损收口）
 
-- 已观察到不同运行结果：回调产物约 475–507B；另一次测试在同步 collect 调用处超时，测试输出文件随后可能被迟到回调覆盖。
+- 已观察到不同运行结果：回调产物约 475–507B（稳定复现为 475–476B）；另一次测试在同步 collect 调用处超时，测试输出文件随后可能被迟到回调覆盖。
 - 回调数据的对象类型读取曾导致未映射内存访问。`si: invalid path` 和 Security 相关空读也出现过，但尚未证明它们是载荷长度差异的根因。
+- **已通过反编译与真机/探针对照明确证伪的候选根因（后续不得重复排查）**：
+  1. **`sub_101075444` 内的 `V36_CALL`（`sub_112C168C8`）记录循环**：位于主 VM 入口 `sub_1010610B8()` **之后**且受 `TTAccountSettingManager` `sampleRate` 随机抽样门控；真机实测 `asm` 返回 1 且回调产出 ~1188B 成功时，`sub_112C168C8` **0 次命中**；在探针中强绕 `isFinishFullCollect`/`sampleRate` 分支亦不改变 476B 输出。该循环为事后抽样诊断/埋点路径，非主载荷必经路。
+  2. **`BDInstallGFManager` 预热与缓存全家桶（跨模块误连）**：包括 `prewarmGfDtraitForBadger`（`getDtraitWithType:` / `generateGFCollectBody` / `preGenerateDtrait:`）、`dtraitCollectConfigEmpty`、`isEmptyConfig`、`publicKeyWithBase64String:` PEM 格式、`generateGFCollectBody` 3 键字典（`d_o0`/`d_m1`/`d_c0`，与真机同形）、`generateOriginDtrait` 写入全局 `unk_1219BF838`/`unk_1219BF840`（20B inline data，与真机同形）、`startStatusCollect*`；甚至在补齐 `pk1Version`/`pk2Version` 并传真实 `BDInstallDtraitConfig` 跑通 `getHighRiskSecDtrait:callback:`（`sub_1004D2894`）使 `highRiskSecDtrait` 非空后，Badger `scene=23` 回调载荷仍恒为 **476B**。`sub_1004D2894` 属于 `BDInstallDtraitGenerator.m`（`a0_...`/`b0_...`），不是 `TTAccountBadgerHandler+Collect.m` 的载荷源。
+  3. **`needBindDtrait` 布尔位翻转与 `device_id` 形态**：均仅产生 `476±1B` 输出，非 729B 差值来源。
 - 要判断本地 emulator 的控制流，应使用独立、带时间戳的只读标记区分 native collect 进入/返回与 callback 进入/退出；不要以可被迟到回调改写的单一文件作为超时判据。
 - 所有验证应限于离线 IPA/fixture 与本地协议格式测试；不向第三方业务端点提交模拟风控/设备信任数据，也不构造 TicketGuard 信任凭据。
 
-### 6.4 未解决事项
+### 6.4 止损判定与未解决事项
 
-有效 cert 模式载荷的本地生成条件仍未知；当前证据不能证明单纯调用 `BDInstallDtraitBizUtil`、注入 HAR 配置或补齐 unidbg 系统桩即可生成抓包形态的数据。后续如继续，限于不生成或投递可用信任载荷的 emulator 控制流诊断，以及请求外壳的离线确定性测试。
+有效 cert 模式载荷的本地生成条件仍未知；上述证伪已表明 476B 与真机 ~1188–1205B 的差值封闭在 `sub_1010610B8` 内部 VMP 与真机运行时上下文之间，当前证据不能证明单纯调用 `BDInstallDtraitBizUtil`、预热 `BDInstallGFManager`、注入 HAR 配置或补齐 unidbg 系统桩即可生成抓包形态的数据。**工程判定：停止针对 `sub_1004D2894` / `V36_CALL` / `BDInstallGFManager` 预热的补丁尝试**，生产代码保持 Badger `scene=23` 未达标恒返 501 的显式缺口契约；后续如继续，限于不生成或投递可用信任载荷的 emulator 控制流诊断，以及请求外壳的离线确定性测试。
 
 ---
 

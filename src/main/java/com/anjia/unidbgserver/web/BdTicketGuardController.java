@@ -20,9 +20,13 @@ import java.util.Map;
  * <p>结论（静态证据）：本项目 unidbg 引擎无法产出 {@code client-cert / server-cert-sn /
  * req_sign_ree / ree-public-key} 四项材料，也不伪造：</p>
  * <ul>
- *   <li>iOS 侧 key-sign 走苹果硬件 App Attest：{@code TTAccountTicketGuard(Attest)} 调
- *       {@code DCAppAttestService}，经 {@code /passport/ticket_guard/get_attestkey|get_client_cert|
- *       verify_pub_key|attest_compensation_check/} 换取（见 docs/SECURITY_SDK_ANALYSIS.md）。</li>
+ *   <li>iOS 侧在 SDK 中分为两条独立链路（详见 docs/SECURITY_SDK_ANALYSIS.md 第 1、7 节）：
+ *       (1) CSR 证书签发层：{@code BDTGCertLoader} / {@code BDTGKeyPair} 向
+ *       {@code security.snssdk.com/passport/ticket_guard/get_client_cert/} 提交表单
+ *       {@code csr} + {@code server_data=1} 换取 {@code cert} / {@code server_cert} / {@code server_sn}；
+ *       (2) 硬件密钥证明层：{@code BDTGKeyAttestationManager} / {@code TTAccountTicketGuard(Attest)}
+ *       调 {@code DCAppAttestService}，经 {@code /passport/ticket_guard/verify_pub_key|
+ *       get_attestkey|attest_compensation_check/} 提交 Apple App Attest 硬件证明。</li>
  *   <li>unidbg-ios 0.9.9 自带 DeviceCheck.framework（iOS 7.1）无任何 attest 符号，
  *       无 DCAppAttestService 实现可供原生调用。</li>
  *   <li>GraceIpaEngine#installTicketGuardSecurityShims 把 SecKeyCreateRandomKey /
@@ -55,7 +59,7 @@ public class BdTicketGuardController {
         add("DCAppAttestService 原生实现 (unidbg-ios 0.9.9 DeviceCheck.framework 无 attest 符号)");
         add("Security.framework 真实 SecKey 密钥创建/签名/导出 (当前为 GraceIpaEngine 返回 0 的空桩)");
         add("BDSecTeeMeta 生成密钥对/导出公钥的原生方法接入 (仅有 deleteKeypair: 崩溃修复验证)");
-        add("get_attestkey/get_client_cert/verify_pub_key 服务端换取 client-cert 与 server-cert-sn 的运行时 (需真机 App Attest 证明)");
+        add("get_client_cert(CSR 证书签发) 与 verify_pub_key/get_attestkey(App Attest 硬件证明) 的原生 SecKey/App Attest 运行时未接入");
     }};
 
     @PostMapping("/material")
