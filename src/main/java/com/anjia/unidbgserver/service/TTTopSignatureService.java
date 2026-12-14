@@ -1,12 +1,13 @@
 package com.anjia.unidbgserver.service;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
-import java.util.Collections;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.stream.Collectors;
@@ -17,12 +18,29 @@ import java.util.stream.Collectors;
 @Service
 public class TTTopSignatureService {
 
+    private static final Logger log = LoggerFactory.getLogger(TTTopSignatureService.class);
     private static final String ALGORITHM = "AWS4-HMAC-SHA256";
 
-    private volatile String serviceName = "execute-api";
-    private volatile String regionName = "cn-north-1";
-    private volatile String accessKey = "AKIAIOSFODNN7EXAMPLE";
-    private volatile String secretKey = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
+    private static final class Config {
+        final String serviceName;
+        final String regionName;
+        final String accessKey;
+        final String secretKey;
+
+        Config(String serviceName, String regionName, String accessKey, String secretKey) {
+            this.serviceName = serviceName;
+            this.regionName = regionName;
+            this.accessKey = accessKey;
+            this.secretKey = secretKey;
+        }
+    }
+
+    private volatile Config config = new Config(
+        "execute-api",
+        "cn-north-1",
+        "AKIAIOSFODNN7EXAMPLE",
+        "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+    );
 
     public String generateSignature(String method, String uri,
                                     Map<String, String> queryParams,
@@ -32,21 +50,9 @@ public class TTTopSignatureService {
         if (dateTime == null || dateTime.length() < 8) {
             throw new IllegalArgumentException("dateTime must be in ISO8601 basic format (e.g. 20260809T025959Z)");
         }
-        try {
-            String safeMethod = (method == null || method.trim().isEmpty()) ? "POST" : method.trim().toUpperCase();
-            String safeUri = (uri == null || uri.isEmpty()) ? "/" : uri;
-            TreeMap<String, String> normalizedHeaders = normalizeHeaders(headers);
-            String safePayload = payload != null ? payload : "";
-
-            String canonicalRequest = prepareCanonicalRequest(
-                safeMethod, safeUri, queryParams, normalizedHeaders, safePayload
-            );
-            String dateStamp = dateTime.substring(0, 8);
-            String stringToSign = prepareStringToSign(canonicalRequest, dateTime, dateStamp);
-            return calculateSignature(stringToSign, dateStamp);
-        } catch (Exception e) {
-            throw new RuntimeException("生成签名失败", e);
-        }
+        Config cfg = this.config;
+        TreeMap<String, String> normalizedHeaders = normalizeHeaders(headers);
+        return generateSignatureInternal(cfg, method, uri, queryParams, normalizedHeaders, payload, dateTime);
     }
 
     public String generateAuthorizationHeader(String method, String uri,
@@ -54,15 +60,42 @@ public class TTTopSignatureService {
                                               Map<String, String> headers,
                                               String payload,
                                               String dateTime) {
+        if (dateTime == null || dateTime.length() < 8) {
+            throw new IllegalArgumentException("dateTime must be in ISO8601 basic format (e.g. 20260809T025959Z)");
+        }
+        Config cfg = this.config;
         TreeMap<String, String> normalizedHeaders = normalizeHeaders(headers);
         String dateStamp = dateTime.substring(0, 8);
-        String signature = generateSignature(method, uri, queryParams, normalizedHeaders, payload, dateTime);
+        String signature = generateSignatureInternal(cfg, method, uri, queryParams, normalizedHeaders, payload, dateTime);
 
-        String credentialScope = dateStamp + "/" + regionName + "/" + serviceName + "/aws4_request";
+        String credentialScope = dateStamp + "/" + cfg.regionName + "/" + cfg.serviceName + "/aws4_request";
         String signedHeaders = getSignedHeadersString(normalizedHeaders);
+        log.debug("[AWS-V4] signed method={} uri={} scope={} signedHeaders={} payloadLen={}",
+            method, uri, credentialScope, signedHeaders, payload != null ? payload.length() : 0);
 
         return String.format("%s Credential=%s/%s, SignedHeaders=%s, Signature=%s",
-            ALGORITHM, accessKey, credentialScope, signedHeaders, signature);
+            ALGORITHM, cfg.accessKey, credentialScope, signedHeaders, signature);
+    }
+
+    private String generateSignatureInternal(Config cfg, String method, String uri,
+                                             Map<String, String> queryParams,
+                                             TreeMap<String, String> normalizedHeaders,
+                                             String payload,
+                                             String dateTime) {
+        try {
+            String safeMethod = (method == null || method.trim().isEmpty()) ? "POST" : method.trim().toUpperCase();
+            String safeUri = (uri == null || uri.isEmpty()) ? "/" : uri;
+            String safePayload = payload != null ? payload : "";
+
+            String canonicalRequest = prepareCanonicalRequest(
+                safeMethod, safeUri, queryParams, normalizedHeaders, safePayload
+            );
+            String dateStamp = dateTime.substring(0, 8);
+            String stringToSign = prepareStringToSign(cfg, canonicalRequest, dateTime, dateStamp);
+            return calculateSignature(cfg, stringToSign, dateStamp);
+        } catch (Exception e) {
+            throw new RuntimeException("生成签名失败", e);
+        }
     }
 
     /**
@@ -101,19 +134,19 @@ public class TTTopSignatureService {
             canonicalHeaders, signedHeaders, hashedPayload);
     }
 
-    private String prepareStringToSign(String canonicalRequest, String dateTime, String dateStamp)
+    private String prepareStringToSign(Config cfg, String canonicalRequest, String dateTime, String dateStamp)
             throws Exception {
-        String credentialScope = dateStamp + "/" + regionName + "/" + serviceName + "/aws4_request";
+        String credentialScope = dateStamp + "/" + cfg.regionName + "/" + cfg.serviceName + "/aws4_request";
         String hashedCanonicalRequest = sha256Hex(canonicalRequest);
 
         return String.format("%s\n%s\n%s\n%s",
             ALGORITHM, dateTime, credentialScope, hashedCanonicalRequest);
     }
 
-    private String calculateSignature(String stringToSign, String dateStamp) throws Exception {
-        byte[] kDate = hmacSHA256(("AWS4" + secretKey).getBytes(StandardCharsets.UTF_8), dateStamp);
-        byte[] kRegion = hmacSHA256(kDate, regionName);
-        byte[] kService = hmacSHA256(kRegion, serviceName);
+    private String calculateSignature(Config cfg, String stringToSign, String dateStamp) throws Exception {
+        byte[] kDate = hmacSHA256(("AWS4" + cfg.secretKey).getBytes(StandardCharsets.UTF_8), dateStamp);
+        byte[] kRegion = hmacSHA256(kDate, cfg.regionName);
+        byte[] kService = hmacSHA256(kRegion, cfg.serviceName);
         byte[] kSigning = hmacSHA256(kService, "aws4_request");
         byte[] signature = hmacSHA256(kSigning, stringToSign);
         return bytesToHex(signature);
@@ -184,27 +217,44 @@ public class TTTopSignatureService {
         }
     }
 
-    public void setAccessKey(String accessKey) {
+    public synchronized void updateConfig(String accessKey, String secretKey, String regionName, String serviceName) {
+        Config cur = this.config;
+        String nextAccessKey = (accessKey != null && !accessKey.isEmpty()) ? accessKey : cur.accessKey;
+        String nextSecretKey = (secretKey != null && !secretKey.isEmpty()) ? secretKey : cur.secretKey;
+        String nextRegionName = (regionName != null && !regionName.isEmpty()) ? regionName : cur.regionName;
+        String nextServiceName = (serviceName != null && !serviceName.isEmpty()) ? serviceName : cur.serviceName;
+        this.config = new Config(nextServiceName, nextRegionName, nextAccessKey, nextSecretKey);
+        log.info("[AWS-V4] config updated region={} service={} accessKeyUpdated={} secretKeyUpdated={}",
+            nextRegionName, nextServiceName,
+            accessKey != null && !accessKey.isEmpty(),
+            secretKey != null && !secretKey.isEmpty());
+    }
+
+    public synchronized void setAccessKey(String accessKey) {
         if (accessKey != null && !accessKey.isEmpty()) {
-            this.accessKey = accessKey;
+            Config cur = this.config;
+            this.config = new Config(cur.serviceName, cur.regionName, accessKey, cur.secretKey);
         }
     }
 
-    public void setSecretKey(String secretKey) {
+    public synchronized void setSecretKey(String secretKey) {
         if (secretKey != null && !secretKey.isEmpty()) {
-            this.secretKey = secretKey;
+            Config cur = this.config;
+            this.config = new Config(cur.serviceName, cur.regionName, cur.accessKey, secretKey);
         }
     }
 
-    public void setRegionName(String regionName) {
+    public synchronized void setRegionName(String regionName) {
         if (regionName != null && !regionName.isEmpty()) {
-            this.regionName = regionName;
+            Config cur = this.config;
+            this.config = new Config(cur.serviceName, regionName, cur.accessKey, cur.secretKey);
         }
     }
 
-    public void setServiceName(String serviceName) {
+    public synchronized void setServiceName(String serviceName) {
         if (serviceName != null && !serviceName.isEmpty()) {
-            this.serviceName = serviceName;
+            Config cur = this.config;
+            this.config = new Config(serviceName, cur.regionName, cur.accessKey, cur.secretKey);
         }
     }
 }

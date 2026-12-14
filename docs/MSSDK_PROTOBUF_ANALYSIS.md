@@ -1,0 +1,286 @@
+# MSSDK 请求与响应协议解析（iOS 16.0.0，未脱敏原样记录）
+
+> 分析对象：本地冷启动抓包 `data/captured/api-normal.doubao.com_2026_12_09_13_09_33.har`（共 147 条）中发往 `https://mssdk.bytedance.com` 的两条安全上报请求与响应：
+> - `POST /ri/report`（HAR 1-based `#70` / 0-based `#69`，`mode=3`）
+> - `POST /sdi/get_token`（HAR 1-based `#67` / 0-based `#66`，`mode=2`）
+>
+> **范围说明**：本文按原样完整记录抓包中的 URL、请求头、响应头及外层 **Protobuf Wire Format** 逐字节拆解与 ZigZag 时间戳解码；内层高熵密文（请求 `f4`、响应 `f6`）由 MetaSec ML 原生 VMP 保护模块在运行时结合会话上下文加解密，本文不含私有密钥提取或离线解密实现。
+
+---
+
+## 1. 结论速览
+
+| 维度 | `POST /ri/report`（HAR `#70`） | `POST /sdi/get_token`（HAR `#67`） | 本地 Unidbg `getReportRaw` 对照 |
+|---|---|---|---|
+| **请求体编码** | 原始 Protobuf（`application/octet-stream`） | 原始 Protobuf（`application/octet-stream`） | `X-Khan` Base64 → 原始 Protobuf |
+| **请求体长度** | `5,602 B` | `1,092 B` | `67 B`（不完整） |
+| **请求体 MD5（`x-ss-stub`）** | `9FE0EABCB4C4A746CB8B0960C7C2B32F` | `849A05458547FF971CA0E976ABFC5E1C` | — |
+| **请求外层魔数 `f1`** | `0x40400844`（`1077938244`） | `0x40400844`（`1077938244`） | `0x40400844`（同源） |
+| **请求内层密文 `f4`** | `5,584 B`（熵 `7.97`） | `1,072 B`（熵 `7.79`） | `48 B`（缺传感器采集密文，服务端拒收） |
+| **响应体编码** | 原始 Protobuf（头标 `text/plain; charset=utf-8`） | 原始 Protobuf（头标 `text/plain; charset=utf-8`） | — |
+| **响应体长度** | `56 B` | `76 B` | — |
+| **响应外层魔数 `f1`** | `0x40240624`（`1076102692`） | `0x40240624`（`1076102692`） | — |
+| **响应内层块 `f6`** | `32 B`（熵 `4.75`，16B 对齐） | `64 B`（熵 `5.71`，16B 对齐） | — |
+
+---
+
+## 2. 请求体解析（Protobuf 外层 + 内层密文）
+
+```protobuf
+message MssdkRequestEnvelope {
+  uint32 magic_version = 1; // 0x40400844 (1077938244)
+  uint32 envelope_ver  = 2; // 2
+  uint32 mode          = 3; // /ri/report 省略；/sdi/get_token 为 2
+  bytes  cipher_body   = 4; // 内层高熵密文（ri=5,584 B / sdi=1,072 B）
+  sint64 client_ts_ms  = 5; // ZigZag 编码客户端毫秒时间戳
+}
+```
+
+两条请求的 `x-ss-stub` 均严格等于原始 Protobuf 请求体字节的大写 MD5（已逐字节核验一致）。
+
+### 2.1 `POST /ri/report`（HAR `#70`，5,602 字节）
+
+- **完整 URL**：
+  ```text
+  https://mssdk.bytedance.com/ri/report?lc_id=183875662&platform=iOS&device_platform=ios&sdk_ver=v04.10.05-ml-iOS&sdk_ver_code=67765505&app_ver=16.0.0&version_code=16000047&aid=482431&sdkid=&subaid=&iid=3902583381432480&did=3541997363421228&device_id=3541997363421228&bd_did=&client_type=inhouse&region_type=ml&mode=3&full_update_version_code=16000047
+  ```
+
+- **完整请求头**：
+  ```http
+  content-length: 5602
+  content-type: application/octet-stream
+  user-agent: ByteDance-MSSDK
+  accept: */*
+  accept-encoding: gzip, deflate
+  sdk-version: 2
+  sdk_aid: 3019
+  cookie: sessionid=
+  passport-sdk-version: 5.19.0
+  passport-sdk-settings: device_transfer_s_0,device_transfer_ab_0
+  x-vc-bdturing-sdk-version: 4.0.2
+  x-tt-request-tag: t=1;n=1;s=-1
+  tt-request-time: 1796792925513
+  x-tt-trace-id: 00-59343ef00dc956d86a4602c8b3975c7f-59343ef00dc956d8-01
+  x-ss-stub: 9FE0EABCB4C4A746CB8B0960C7C2B32F
+  x-argus: XeIYaw==
+  x-gorgon: 8404e0a900006624a263ccfc527a3d39a420265860afd803259f
+  x-helios: vXRlbrRzzqdOt2oWCOdytjcz1QdPjByTq3Ei8kLiJZxbHBWF
+  x-khronos: 1796792925
+  x-ladon: AAAAAA==
+  x-medusa: WOIYa3CpV6EUlxUoYle2R3+P1D35KgECmkPP43F0ZAG1HRmsxSCCOuyIpOJdZSVUM9+OUz7yvqTEYpws7QPuyAS7y6UkCiOmjQ/gMFhile+sNDLfVpClkT+TE5ayTmORQs7mhEdHiz8eRlYqZwVTdrOgHBJOLAdpicFf7ILJ7M6FhM9d0LZhjACnK7SqSQVtkovj9LzK+0xkZdNsYRdgKwphlcS6bzIc9jTs80Sw7IWH9+7OvHwDiFgBqsxNjauLao08iSsB7VbpxGg7yQoG9xUQ7dmgGcPihAjpOo96FUrLEfQoM5u49kkTN+z9LKyWqb/cz7BW3fJCLH7pAxAmqkdYty00ugGhyBwkgHXTxC7Iut0NDRL0zpb9ueVDfB7gMbxjpAF11j9rAEZf2iQIyjb96svIdXQIL8Ky34zoU8nWY5mHwCMCoKZpTvnXVuBPbVXHr5dmv3xilVymIC9hY8QqJO4RnwoOvnMCAZx8UYOmNqvCkM4qAPapA/Fq0P/gHoE005c7pCeypYp9TjDfSMxdRKKbfuRcEU7eXGedU4yL7xTz3HnSwLqdlOwx5+i4dE1u46X7DZFGDdGYhj1EE9jZft7UI91zFzffx6nfDxtdatIwNaXPhHeT0Tv/YWYY2oA7fu0n+grVUsi6/gYD23H4mL24qK9q1SvEC/J+WBVElYRTZxbpFhEO/yc+amdWX1g7dqnaXH3Gj/kvTmiMO4Mwss9k1Vyq/shILYw5Zv9/kf1DaPVdObh/HYs1Zswc8Pf2vQlIPB28rH5X2hAOEY/N/jLyKUsDJXnQmWrHzGGqwpy3aTdYe9qryKTUsAe3lC2yiJU7x75gIdLz3lSNiTBFkXsZRtLrZQCpKAZ7lmMvz+zrYpM3N9qAfsMraywfzJl5QIGyXq+2hkhlsdYfSTNjYP/8N9v//DfbeV4=
+  ```
+
+- **请求体逐字节结构**（总长 `6 + 2 + 3 + 5584 + 7 = 5,602 B`）：
+  ```text
+  08 c4 90 80 82 04          -> Tag 0x08 (f1, varint) = 0x40400844 (1077938244)
+  10 02                      -> Tag 0x10 (f2, varint) = 2
+  22 d0 2b                   -> Tag 0x22 (f4, bytes), varint len = 0x2b<<7 | 0x50 = 5584
+  <5584 bytes cipher_body>   -> head16: d62034037af6c173259c7b06f7001801
+                                tail16: ea5307831b01fead9763c6c8d104d651
+  28 ac f4 a1 93 cb 68       -> Tag 0x28 (f5, sint64 ZigZag) = 3593585850924 >> 1 = 1796792925462 ms
+  ```
+
+  - 头 64B hex：`08c490808204100222d02bd62034037af6c173259c7b06f700180152d9aa4fbf78be542c1f3b5598971059257216d1e24be47a9ea33320bb25e12f7b990aef25`
+  - 尾 32B hex：`63336d30b3348153ea5307831b01fead9763c6c8d104d6513128acf4a193cb68`（末 7 字节为 `f5`）
+  - 核对：`tt-request-time=1796792925513` 比包内 `f5=1796792925462` 晚 **51 ms**（组包到发包耗时）。
+
+---
+
+### 2.2 `POST /sdi/get_token`（HAR `#67`，1,092 字节）
+
+- **完整 URL**：
+  ```text
+  https://mssdk.bytedance.com/sdi/get_token?lc_id=183875662&platform=iOS&device_platform=ios&sdk_ver=v04.10.05-ml-iOS&sdk_ver_code=67765505&app_ver=16.0.0&version_code=16000047&aid=482431&sdkid=&subaid=&iid=3902583381432480&did=3541997363421228&device_id=3541997363421228&bd_did=&client_type=inhouse&region_type=ml&mode=2&full_update_version_code=16000047
+  ```
+
+- **完整请求头**：
+  ```http
+  content-length: 1092
+  content-type: application/octet-stream
+  user-agent: ByteDance-MSSDK
+  accept: */*
+  accept-encoding: gzip, deflate
+  sdk-version: 2
+  sdk_aid: 3019
+  cookie: sessionid=
+  passport-sdk-version: 5.19.0
+  passport-sdk-settings: device_transfer_s_0,device_transfer_ab_0
+  x-vc-bdturing-sdk-version: 4.0.2
+  x-tt-request-tag: t=1;n=1;s=-1
+  tt-request-time: 1796792926357
+  x-tt-trace-id: 00-5934423f0dc956d86a4602c378a75c7f-5934423f0dc956d8-01
+  x-ss-stub: 849A05458547FF971CA0E976ABFC5E1C
+  x-argus: XuIYaw==
+  x-gorgon: 8404e088000045621b99baabab1a06fc8953b5cc7f74bb6bb9d0
+  x-helios: 43H0ZAsXcf2vvEGxzADqxopg4bOIN871wTwbYgF3a05Px7nP
+  x-khronos: 1796792926
+  x-ladon: AAAAAA==
+  x-medusa: W+IYa3OpV6EXlxUoYVe2R3yP1D0aKgECXjbOpGBGJxESHBj1dbyrp9xk6txkv3uk+W96WztOVjtpv8UylUgDHo2i7/+5AGuIuc3/bpRKx1ixDp+WdmWkWgjb8Fik2ek+3YQLFbe2cuLq6OSgo/EN0bqWj6gwuPWWcjeC8QtCZFls38kW6VR0MPS+IFRCBfDK+6DuFDPnZkPX8sGcMFzrK6D6k4nSZEI5nPQ7XjMY1kgKRyjHuOOb/zNU/lEjbrKFwCfhLqrecKyYH7XqqELZ7x51G+FS7L/L/PDYu23KUa3OtNnQs3NFZjLS/zj791jPBycR71ru4FbJeGN0KRkptq5RGdCJlACTGfntkO89nK71Y+1LL/IdcrQqrwIb/+jUb4SddvSsFjsJ8B5MrYPvsbxE2RErSDrGdsPlp2HBRoZeKZ9XpuCWdHwdFJa9XdjL4L7AojTYUUcdTc/r/aH9TnxytyBANNPKIghKkgT3vaIr348NS6itwZz2vA/iOYPJo6gizAHbfqwE+s1vrvLL44YVPntRKaJ7azIZEypX58Mmpj4XKqkB/HD4jnimUBQjmQYzF+OV1T65iF5bzHOYTnYDsqTYFHyEdOUwy/lTwf/H83JsxpimXq76mL+F9zQ3Vgg/jZHVhTK9bvLR/zGhftgyZyZt0miocl/lVXrMizH4XgNtUIFC/84/UD7RhPrCE3IydwgCt/grY+ROgM9nUA79nqsEUKiw0TRnHrtxnAhyr3+G/b8maY8DO2OCe+/WBI7AaKjn3jO00WBEVDt45KJF/c3HWMwiRQ23bd6D3v2Hq2NPpxt/cuj+HcCrWWoQ/iWMtkEQRb0Qd467bv1FyH4tprj/pUWqct74dLjQqr5i1JcQ6KF0d7Rc6S/5CzcjiNzqQLJbLWVqjlMIvaIJ4b8JOP/4T1L/+E9S9lw=
+  ```
+
+- **请求体逐字节结构**（总长 `6 + 2 + 2 + 3 + 1072 + 7 = 1,092 B`）：
+  ```text
+  08 c4 90 80 82 04          -> Tag 0x08 (f1, varint) = 0x40400844 (1077938244)
+  10 02                      -> Tag 0x10 (f2, varint) = 2
+  18 02                      -> Tag 0x18 (f3, varint) = 2 (mode=2)
+  22 b0 08                   -> Tag 0x22 (f4, bytes), varint len = 0x08<<7 | 0x30 = 1072
+  <1072 bytes cipher_body>   -> head16: 6616c0247178e72d8556ca3ed81b02c9
+                                tail16: e2765c79cb5295bdb4366e16c2fac78d
+  28 96 82 a2 93 cb 68       -> Tag 0x28 (f5, sint64 ZigZag) = 3593585852694 >> 1 = 1796792926347 ms
+  ```
+
+  - 头 64B hex：`08c4908082041002180222b0086616c0247178e72d8556ca3ed81b02c94269544f3c04b937e86bc990e01a864058f291e277a2d292f2c1f679a2afcadbb7bd12`
+  - 尾 32B hex：`5ad3c632b9e3ea9ae2765c79cb5295bdb4366e16c2fac78d5c289682a293cb68`（末 7 字节为 `f5`）
+  - 核对：`tt-request-time=1796792926357` 比包内 `f5=1796792926347` 晚 **10 ms**。
+
+---
+
+## 3. 响应体解析（Protobuf 外层 + 内层令牌块）
+
+两条响应 HTTP 状态均为 `200`，响应头声明 `content-type: text/plain; charset=utf-8`，实际载荷为**原始 Protobuf 二进制**。
+
+```protobuf
+message MssdkResponseEnvelope {
+  uint32 magic_version = 1; // 0x40240624 (1076102692)
+  uint32 envelope_ver  = 2; // 2
+  uint32 mode          = 5; // 仅 /sdi/get_token 出现，值=2
+  bytes  token_blob    = 6; // 服务端返回密文/安全令牌块（ri=32B, sdi=64B）
+  sint64 server_ts_ms  = 7; // 仅 /ri/report 出现，ZigZag 编码毫秒时间戳
+  uint64 resp_ts_ms    = 8; // 仅 /ri/report 出现，原始 varint 毫秒时间戳
+}
+```
+
+### 3.1 `POST /ri/report` 响应（HAR `#70`，56 字节）
+
+- **完整响应头**：
+  ```http
+  :status: 200
+  server: Tengine
+  content-type: text/plain; charset=utf-8
+  content-length: 56
+  date: Wed, 09 Dec 2026 05:08:46 GMT
+  x-tt-logid: 2026120913084668B69F2E9E73203E7B6F
+  server-timing: inner; dur=27
+  x-tt-trace-tag: id=03;cdn-cache=miss;type=dyn
+  x-tt-trace-id: 00-59343ef00dc956d86a4602c8b3975c7f-59343ef00dc956d8-01
+  x-tt-timestamp: 1796792926.323
+  via: ens-dynamic2.cn9424[86,0]
+  timing-allow-origin: *
+  eagleid: 3cddc23217967929262501848e
+  ```
+
+- **原始 Base64（HAR 原文）**：
+  ```text
+  CKSMkIEEEAIyIBMbIONWSASNUDhwVt7VrdX/+mqdTCBzsYbwqHDleIybOOCBopPLaEC8h9HJpTQ=
+  ```
+
+- **原始 Hex（56 字节）**：
+  ```text
+  08a48c90810410023220131b20e35648048d50387056ded5add5fffa6a9d4c2073b186f0a870e5788c9b38e081a293cb6840bc87d1c9a534
+  ```
+
+- **逐字节拆分**（总长 `6 + 2 + 2 + 32 + 7 + 7 = 56 B`）：
+  ```text
+  08 a4 8c 90 81 04          -> f1 (varint)  = 0x40240624 (1076102692)
+  10 02                      -> f2 (varint)  = 2
+  32 20                      -> f6 (bytes)   len = 32 (0x20), entropy = 4.75
+    131b20e35648048d50387056ded5add5fffa6a9d4c2073b186f0a870e5788c9b
+  38 e0 81 a2 93 cb 68       -> f7 (sint64)  = 3593585852640 >> 1 = 1796792926320 ms
+  40 bc 87 d1 c9 a5 34       -> f8 (varint)  = 1796792927164 ms
+  ```
+
+| Field | Wire Type | 原始值 | 含义与核验 |
+|---|---|---|---|
+| `f1` | `varint` (0) | `0x40240624`（`1076102692`） | 响应魔数（与请求 `0x40400844` 配对） |
+| `f2` | `varint` (0) | `2` | 信封版本 |
+| `f6` | `bytes` (2, 32B) | `131b20e35648048d50387056ded5add5fffa6a9d4c2073b186f0a870e5788c9b` | 服务端返回 32B 密文/令牌块（16B 对齐） |
+| `f7` | `sint64` (0, ZigZag) | `3593585852640` → **`1796792926320` ms** | 与响应头 `x-tt-timestamp: 1796792926.323` 仅差 **3 ms** |
+| `f8` | `varint` (0) | **`1796792927164` ms** | 毫秒时间戳（比 `f7` 晚 `844 ms`） |
+
+---
+
+### 3.2 `POST /sdi/get_token` 响应（HAR `#67`，76 字节）
+
+- **完整响应头**：
+  ```http
+  :status: 200
+  server: Tengine
+  content-type: text/plain; charset=utf-8
+  content-length: 76
+  date: Wed, 09 Dec 2026 05:08:46 GMT
+  x-tt-logid: 20261209130846FD9EDCF9B4962533C9B0
+  server-timing: inner; dur=49
+  x-tt-trace-tag: id=03;cdn-cache=miss;type=dyn
+  x-tt-trace-id: 00-5934423f0dc956d86a4602c378a75c7f-5934423f0dc956d8-01
+  x-tt-timestamp: 1796792926.675
+  via: ens-dynamic2.cn9424[119,0]
+  timing-allow-origin: *
+  eagleid: 3cddc23217967929265703845e
+  ```
+
+- **原始 Base64（HAR 原文）**：
+  ```text
+  CKSMkIEEEAIoAjJAFp4qD+AgcEe/tq50ERJJ525tzW9nuJMefXkcnBcRD8FhdIs/botUfs5DXEjqArSEblSrVdwcVYFrRsBou8knsg==
+  ```
+
+- **原始 Hex（76 字节）**：
+  ```text
+  08a48c908104100228023240169e2a0fe0207047bfb6ae74111249e76e6dcd6f67b8931e7d791c9c17110fc161748b3f6e8b547ece435c48ea02b4846e54ab55dc1c55816b46c068bbc927b2
+  ```
+
+- **逐字节拆分**（总长 `6 + 2 + 2 + 2 + 64 = 76 B`）：
+  ```text
+  08 a4 8c 90 81 04          -> f1 (varint)  = 0x40240624 (1076102692)
+  10 02                      -> f2 (varint)  = 2
+  28 02                      -> f5 (varint)  = 2 (mode=2)
+  32 40                      -> f6 (bytes)   len = 64 (0x40), entropy = 5.71
+    169e2a0fe0207047bfb6ae74111249e76e6dcd6f67b8931e7d791c9c17110fc1
+    61748b3f6e8b547ece435c48ea02b4846e54ab55dc1c55816b46c068bbc927b2
+  ```
+
+| Field | Wire Type | 原始值 | 含义 |
+|---|---|---|---|
+| `f1` | `varint` (0) | `0x40240624`（`1076102692`） | 响应魔数 |
+| `f2` | `varint` (0) | `2` | 信封版本 |
+| `f5` | `varint` (0) | `2` | 回显请求模式 `mode=2` |
+| `f6` | `bytes` (2, 64B) | `169e2a0fe0207047bfb6ae74111249e76e6dcd6f67b8931e7d791c9c17110fc161748b3f6e8b547ece435c48ea02b4846e54ab55dc1c55816b46c068bbc927b2` | 服务端返回 64B 安全 token 密文块（16B 对齐） |
+
+---
+
+## 4. ZigZag（`sint64`）时间戳全链路核验
+
+Protobuf `sint64` 对非负时间戳 `ts` 的编码为 `ts << 1`，解码公式为 `(val >> 1) ^ -(val & 1)`：
+
+| 阶段 | 来源 | 原始值 | 解码毫秒时间戳 | 相对间隔 |
+|---|---|---|---|---|
+| 1 | `#70 /ri/report` 请求 `f5` (`sint64`) | `3593585850924` | `1796792925462` | `T+0 ms` |
+| 2 | `#70 /ri/report` 请求头 `tt-request-time` | `1796792925513` | `1796792925513` | `+51 ms` |
+| 3 | `#70 /ri/report` 响应 `f7` (`sint64`) | `3593585852640` | `1796792926320` | `+858 ms` |
+| 4 | `#70 /ri/report` 响应头 `x-tt-timestamp` | `1796792926.323` | `1796792926323` | `+861 ms` |
+| 5 | `#67 /sdi/get_token` 请求 `f5` (`sint64`) | `3593585852694` | `1796792926347` | `+885 ms`（距 `#70` 响应 `+24 ms`） |
+| 6 | `#67 /sdi/get_token` 请求头 `tt-request-time` | `1796792926357` | `1796792926357` | `+895 ms` |
+| 7 | `#67 /sdi/get_token` 响应头 `x-tt-timestamp` | `1796792926.675` | `1796792926675` | `+1213 ms` |
+
+---
+
+## 5. 内层密文（`f4` / `f6`）边界说明
+
+1. **请求内层 `f4`（`5,584 B` / `1,072 B`）**：熵值 `7.97` / `7.79`，由 MetaSec ML 汇总 `risk_sensor_cache`（传感器、UI/键盘、网络、AVDML/VMP 调用栈完整性与 Keychain 状态）加密生成；Unidbg 离线直调 `getReportRaw:customInfo:mode:` 仅得 `67 B`（`f4=48 B`），不含完整传感器密文。
+2. **响应内层 `f6`（`32 B` / `64 B`）**：严格 16 字节块对齐，由客户端 MetaSec VMP 保护代码结合请求会话上下文消费并更新本地持久化状态（`Library/.iphonems/mssdk/ml/` 与 Keychain）。当前仓库仅解析外层 Protobuf 结构，不实现 `f4`/`f6` 的离线密钥提取与解密。
+
+---
+
+## 6. 本地复现解析命令
+
+```bash
+# 查看结构化解析结果
+python3 scripts/mssdk_and_dtrait_requests.py --raw
+
+# 输出 JSON
+python3 scripts/mssdk_and_dtrait_requests.py --json
+```
+
+相关文件：
+- `docs/SECURITY_SDK_ANALYSIS.md`
+- `scripts/mssdk_and_dtrait_requests.py`
+- `src/main/java/com/anjia/unidbgserver/service/MssdkService.java`

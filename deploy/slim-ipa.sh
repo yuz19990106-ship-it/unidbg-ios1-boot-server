@@ -143,7 +143,7 @@ if [ ! -f "$TMP_DIR/$EXEC_REL" ]; then
 fi
 
 # 5. Extract required frameworks only
-for fw in boringssl isecgm LogTransport; do
+for fw in boringssl isecgm LogTransport FlowBasicDynamic; do
     fw_pattern="$APP_REL/Frameworks/${fw}.framework/*"
     if ! unzip -q -o "$INPUT_ABS" "$fw_pattern" -d "$TMP_DIR" 2>/dev/null; then
         echo "Warning: framework not found in IPA: $fw_pattern" >&2

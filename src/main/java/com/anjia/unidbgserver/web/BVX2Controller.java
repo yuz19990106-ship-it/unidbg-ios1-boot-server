@@ -57,7 +57,10 @@ public class BVX2Controller {
 
         try {
             String dataStr = request.get("data");
-            String encoding = request.getOrDefault("encoding", "base64");
+            String encoding = request.get("encoding");
+            if (encoding == null || encoding.trim().isEmpty()) {
+                encoding = "base64";
+            }
 
             if (dataStr == null || dataStr.isEmpty()) {
                 response.put("success", false);
@@ -83,6 +86,8 @@ public class BVX2Controller {
             try {
                 decompressed = bvx2DecompressionService.decompress(bvx2Data);
                 log.info("✓ 使用纯 Java 解压成功！原始大小: {}, 解压后: {}", bvx2Data.length, decompressed.length);
+            } catch (IllegalStateException e1) {
+                throw e1;
             } catch (Exception e1) {
                 log.warn("纯 Java 解压失败: {}, 尝试 unidbg...", e1.getMessage());
 
@@ -202,6 +207,8 @@ public class BVX2Controller {
             try {
                 decompressed = bvx2DecompressionService.decompress(bvx2Data);
                 log.info("✓ 使用纯 Java 解压成功！BVX2 大小: {}, 解压后: {}", bvx2Data.length, decompressed.length);
+            } catch (IllegalStateException e1) {
+                throw e1;
             } catch (Exception e1) {
                 log.warn("纯 Java 解压失败: {}, 尝试 unidbg...", e1.getMessage());
 

@@ -13,7 +13,7 @@ public class SignedHeaders extends LinkedHashMap<String, String> {
     public enum Mode {
         /** 原生 MSManagerML，device-bound 头完整 */
         NATIVE,
-        /** 原生 MSManagerML，但 x-argus / x-ladon 是 8 字节 stub（离线无设备身份） */
+        /** 原生 MSManagerML，但设备身份为离线/未注册（v16: x-argus flag 0x10 位置位、x-medusa 缺 64 字节设备令牌） */
         NATIVE_DEGRADED,
         /** Java 重写算法，x-argus / x-medusa 并非真实算法产物，服务端大概率不认 */
         JAVA_FALLBACK

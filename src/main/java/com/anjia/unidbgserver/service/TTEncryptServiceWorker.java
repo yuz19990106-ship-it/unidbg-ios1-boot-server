@@ -111,6 +111,20 @@ public class TTEncryptServiceWorker implements Worker, DisposableBean {
 
     @Async
     @SneakyThrows
+    public CompletableFuture<byte[]> tcEncrypt(byte[] plaintext) {
+        byte[] result = executeWithWorker(service -> service.tcEncrypt(plaintext));
+        return CompletableFuture.completedFuture(result);
+    }
+
+    @Async
+    @SneakyThrows
+    public CompletableFuture<byte[]> tcEncrypt(byte[] plaintext, byte[] seed) {
+        byte[] result = executeWithWorker(service -> service.tcEncrypt(plaintext, seed));
+        return CompletableFuture.completedFuture(result);
+    }
+
+    @Async
+    @SneakyThrows
     public CompletableFuture<byte[]> tcDecrypt(byte[] encrypted) {
         byte[] result = executeWithWorker(service -> service.tcDecrypt(encrypted));
         return CompletableFuture.completedFuture(result);

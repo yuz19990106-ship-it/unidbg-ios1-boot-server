@@ -93,6 +93,8 @@ class Native16HttpPipelineTest {
         Map<String, Object> loc = new LinkedHashMap<>();
         loc.put("timestamp", 1786215133L);
         unifiedPayload.put("locationData", loc);
+        // 只校验原生签名生成，不真实外发（targetUrl 为占位域名，外发会因 TLS 握手失败返回 500）
+        unifiedPayload.put("send", false);
 
         ResponseEntity<Map> unifiedResp = restTemplate.postForEntity(
             "/api/unified/request", unifiedPayload, Map.class

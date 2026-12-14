@@ -46,8 +46,7 @@ __pycache__/
 *.bak
 .DS_Store
 
-# Captures, extracted application bundles, device registrations, and run output can
-# be large and may contain device identifiers or session credentials. Keep them local.
+# Local artifacts and data
 /artifacts/*
 !/artifacts/README.md
 /data/*
@@ -56,8 +55,7 @@ __pycache__/
 stdout.txt
 stderr.txt
 
-# These directories contain an unreviewed local reverse-engineering workspace.
-# Promote only sanitized, reproducible material into docs/ or src/test/resources/.
+# Local workspace directories
 /analysis/
 /frida_scripts/
 /reports/

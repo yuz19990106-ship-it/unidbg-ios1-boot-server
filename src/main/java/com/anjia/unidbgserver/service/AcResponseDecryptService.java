@@ -55,13 +55,17 @@ public class AcResponseDecryptService {
      * @return 解密后的 Protobuf 二进制数据
      */
     public byte[] decrypt(byte[] encrypted) throws Exception {
+        long t0 = System.currentTimeMillis();
         if (encrypted == null || encrypted.length < 12) {
+            log.warn("[AC-DECRYPT] invalid input: too short (len={})", encrypted == null ? -1 : encrypted.length);
             throw new IllegalArgumentException("Invalid encrypted data: too short");
         }
 
         // 验证 magic bytes
         int magic = ((encrypted[0] & 0xFF) << 8) | (encrypted[1] & 0xFF);
         if (magic != 0xac00) {
+            log.warn("[AC-DECRYPT] invalid magic: 0x{} (expected 0xac00, len={})",
+                String.format("%04x", magic), encrypted.length);
             throw new IllegalArgumentException(
                     String.format("Invalid magic bytes: 0x%04x (expected 0xac00)", magic));
         }
@@ -70,10 +74,10 @@ public class AcResponseDecryptService {
         int headerLen = (encrypted[2] & 0xFF) | ((encrypted[3] & 0xFF) << 8);
         int payloadOffset = 4 + headerLen;
         if (headerLen < 8 || encrypted.length < payloadOffset) {
+            log.warn("[AC-DECRYPT] invalid headerLen={} totalLen={}", headerLen, encrypted.length);
             throw new IllegalArgumentException(
                     String.format("Invalid AC header length: %d (total=%d)", headerLen, encrypted.length));
         }
-        log.debug("AC response header length: {}, payloadOffset: {}", headerLen, payloadOffset);
 
         // 提取 nonce (8 bytes from offset 4)
         byte[] nonce = Arrays.copyOfRange(encrypted, 4, 12);
@@ -81,12 +85,14 @@ public class AcResponseDecryptService {
         // 提取加密负载 (跳过 4 + headerLen 字节头部)
         byte[] payload = Arrays.copyOfRange(encrypted, payloadOffset, encrypted.length);
 
-        log.debug("Decrypting AC response: payload size = {}", payload.length);
+        log.debug("[AC-DECRYPT] start totalLen={} headerLen={} payloadLen={} nonce={}",
+            encrypted.length, headerLen, payload.length, bytesToHex(nonce));
 
         // AES-CTR 解密
         byte[] decrypted = aesCtDecrypt(payload, AES_KEY, nonce, 1);
 
-        log.info("AC response decrypted successfully: {} bytes", decrypted.length);
+        log.info("[AC-DECRYPT] done inBytes={} outBytes={} elapsedMs={}",
+            encrypted.length, decrypted.length, System.currentTimeMillis() - t0);
 
         return decrypted;
     }

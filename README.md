@@ -1,245 +1,119 @@
-# 豆包 iOS 逆向工程 + unidbg-ios 高并发服务器
+# 豆包 iOS 16.0.0 原生签名与加解密服务（unidbg-ios）
 
-## 🎯 豆包逆向完整实现（新增）⭐
-
-**完成时间**: 2026-08-08  
-**完成度**: 85% (核心功能 100%)
-
-### ✅ 已完成功能
-
-1. **签名算法（100%）** - 所有 6 个参数真实实现
-   - x-gorgon, x-khronos, x-ladon, x-argus, x-medusa, x-ss-stub
-   - 通过 76 个真实样本逆向分析
-   - 固定字节匹配率 12/12 (100%)
-   - 真实 API 验证通过 ✅
-
-2. **响应解密（已破解）** - 捕获 2 个密钥
-   - AES-128-ECB: `yuNttCSojTyxZods`
-   - AES-256-CBC: UUID 格式密钥
-
-3. **API 接口测试** - 11 个接口全部验证
-   - 签名验证通过率: 11/11 (100%)
-   - 3 个接口完全可用（无需登录）
-
-### 🚀 快速开始
-
-```bash
-# 启动签名服务
-./mvnw spring-boot:run
-
-# 生成豆包签名
-curl -X POST "http://127.0.0.1:9999/api/gorgon/sign?url=https://api.doubao.com/test" \
-  -H "Content-Type: application/json" \
-  -d '{"test":"data"}'
-
-# 测试所有接口
-python3 test_all_apis.py
-```
-
-### 📚 完整文档
-
-- [完整使用指南](COMPLETE_USAGE_GUIDE.md) - 详细使用说明
-- [项目总结](PROJECT_SUMMARY.md) - 技术细节和成果
-- [最终报告](FINAL_PROJECT_REPORT.md) - 完整项目报告
-- [加密分析](ENCRYPTION_ANALYSIS_REPORT.md) - 加密机制破解
-
-### 📦 交付物
-
-- **Java 代码**: RealGorgonAlgorithm.java (真实签名算法)
-- **Python 工具**: test_all_apis.py, test_chat_*.py
-- **Frida 脚本**: hook_encryption.js (已捕获密钥)
-- **文档**: 7 个完整文档 (~5000 行)
-- **数据**: 76 个真实签名样本
+基于 **Spring Boot 2.6.3 + Java 8 + `unidbg-ios 0.9.9`（Unicorn2）** 的豆包 iOS **16.0.0**（默认使用 `./research/豆包-16.0.0.ipa`）原生签名、加解密与设备注册 HTTP 服务，内置 `/docs` 本地交互式接口调试台与 Docker Compose + Nginx 多副本部署方案。
 
 ---
 
-## 重要说明
+## 核心能力（豆包 iOS 16.0.0）
 
-**iOS版本特性：**
-本项目已切换到 `unidbg-ios` 支持 iOS IPA 模拟，可用于豆包等 iOS 应用的加密算法模拟。
+1. **MetaSec 原生签名头**（`Grace 16.0.0` `-[MSManagerML getFeatureHash:Body:]`）
+   - 输出 `x-gorgon`、`x-khronos`、`x-argus`、`x-ladon`、`x-medusa`、`x-helios`、`x-ss-stub`
+   - 入口：`POST /api/gorgon/sign`、`POST /api/unified/gorgon`、`POST /api/turing/argus`
+2. **协议加解密与解压**
+   - `0xBD01` AES-256-GCM 加解密：`POST /api/tt-encrypt/encrypt` / `decrypt`
+   - v16 `tc` 帧加解密（`FlowBasicDynamic`，AES-128-CBC + SHA-512 + 可选 GZIP）：`POST /api/tt-encrypt/tc-encrypt` / `tc-decrypt`
+   - `0xAC00` 响应解密（AES-CTR）：`POST /api/tt-encrypt/ac-response-decrypt`
+   - BDInstall `Sword`（`AC 00 14 00`，AES-256-CBC + SHA-512 KDF，`salt0` 上行 / `salt1` 下行 `GFConfig`）封装与纯 Java 离线解密：`POST /api/enhanced/sword-pack`、`POST /api/enhanced/sword-unpack`
+   - 定位字典加密（`BDLEncryptUtil` / XOR `0x9d`）：`POST /api/location/encrypt` / `base64` / `decrypt`
+   - BVX2 / LZFSE / GZIP / ZLIB / TLV 解压：`POST /api/bvx2/decompress` / `decompress-tlv`、`POST /api/tt-encrypt/bvx2-decompress`
+   - AWS Signature V4（`TTTopSignature`）：`POST /api/signature/generate` / `authorization`
+3. **设备注册与安全通道**
+   - 匿名设备指纹、16.0.0 `device_register`、`dtrait` 与 `stats_collect` 全链路：`GET /api/enhanced/fingerprint`、`POST /api/enhanced/register`、`POST /api/enhanced/gf-config`、`POST /api/enhanced/dtrait/generate`、`POST /api/enhanced/stats-collect/second`、`POST /api/enhanced/reset`
+   - `mssdk` 原生通道（`-[MSManagerML getReportRaw:customInfo:mode:]`）：`POST /api/mssdk/report`、`POST /api/mssdk/get-token`
+   - `bd-ticket-guard` App Attest / TEE 材料（缺口契约，恒 501 `unavailable_no_native_app_attest`，不伪造材料）：`POST /api/bd-ticket-guard/material`
+4. **一站式门面与监控**
+   - `POST /api/unified/request`、`POST /api/unified/share`、`GET /api/unified/health`、`GET /api/unified/ready`、`GET /api/unified/stats`
+   - 本地接口文档与 16.0.0 HAR 分析台：`http://127.0.0.1:9999/docs`（OpenAPI 3.0 规范：`/openapi.json`）
 
-- 使用 `unidbg-ios 0.9.9-bootstrap-fix` 版本（修复了 bootstrap_objc 初始化问题）
-- ✅ **已完成豆包完整签名算法逆向实现**
-- ✅ **已捕获响应解密密钥**
-- 需要在配置文件中指定 IPA 文件路径
+---
 
-**注意：**
-本项目仅是unidbg项目的springweb的简单封装，如果遇到问题，请先看看[常见问题](QA.md)，如果还是不能解决，请尝试更换写法，包括但不限于：多线程改单线程，在请求方法new unidbg对象等。
-我已将近两年不用unidbg（以及Android逆向等方面了），所以也不太会维护，如果有问题，欢迎提交pr。
+## 环境要求与 IPA 配置
 
-- [关于是否开源基于Jnitrace日志补环境代码说明](https://github.com/anjia0532/unidbg-boot-server/issues/1)
-- [常见问题 -- 遇到问题先看看这里有没有，再提问，心累](QA.md) 
-- [unidbg-boot-server零基础入门](https://juejin.cn/post/7025794546655035422)
-- [指定版本自动编译葫芦娃frida strongR-frida-android](https://github.com/anjia0532/strongR-frida-android)
-- [Worker多线程运行内存报错问题](QA.md#Worker多线程运行内存报错问题)
-- [UnidbgServer运行一段时间后拒绝服务或无响应](QA.md#UnidbgServer运行一段时间后拒绝服务或无响应)
+1. **JDK 8**（`pom.xml` 指定 `java.version=1.8`，`unidbg-ios` 版本为 `0.9.9`）
+2. **Maven 3.5+**（或直接使用仓库自带 `./mvnw`）
+3. **准备最新的 16.0.0 解密 IPA**：默认读取 `./research/豆包-16.0.0.ipa`，也可通过环境变量 `UNIDBG_IPA_PATH` 覆盖。
 
-
-## 使用
-
-### 环境准备
-
-1. 必须使用Java8(jdk11或其他版本引发的问题，请自行解决)
-2. Maven3.5以上 ，如果电脑没有安装Maven，最简单办法是将下面的 `mvn` 命令替换成 `mvnw`(如果是linux/mac一类的，要替换成`./mvnw`,并且先执行`chmod +x ./mvnw`) ，会自动下载maven 
-3. Idea 2021+
-4. 需要安装[Lombok插件](https://plugins.jetbrains.com/plugin/6317-lombok)
-5. 注意，很多人不会用多线程以及 unidbg 对多线程支持的不好，所以默认禁用多线程，如果需要启用，修改 application.yml 里的 async 为 true
-6. **iOS版本需要准备 IPA 文件**，并在 `application-dev.yml` 中配置 `ipa-path` 路径（支持相对路径和绝对路径）
-
-### 配置 IPA 路径
-
-编辑 `src/main/resources/application-dev.yml`：
+`src/main/resources/application.yml` / `application-dev.yml` 默认配置：
 
 ```yaml
 application:
   unidbg:
-    dynarmic: false
-    verbose: true
+    dynarmic: ${UNIDBG_DYNARMIC:false}
+    verbose: ${UNIDBG_VERBOSE:false}
     async: false
-    ipa-path: ../apps/豆包-11.8.0.ipa  # 相对路径或绝对路径
+    preload: ${UNIDBG_PRELOAD:true}
+    ipa-path: ${UNIDBG_IPA_PATH:./research/豆包-16.0.0.ipa}
+    max-requests: ${UNIDBG_MAX_REQUESTS:0}
 ```
 
-## 快速体验
+> 生产容器部署建议使用 `deploy/slim-ipa.sh` 将 16.0.0 IPA 精简后再挂载，详见 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)。
+
+---
+
+## 快速开始
+
+### 本地运行
 
 ```bash
-git clone https://github.com/anjia0532/unidbg-boot-server.git
+# 直接启动（默认监听 9999，自动预热 ./research/豆包-16.0.0.ipa）
+./mvnw spring-boot:run
 
-# 体验jar版本,打成jar包
-mvn package -T10 -DskipTests
-# 没有maven就用 mvnw package -T10 -DskipTests (linux等需要用 chmod +x ./mvnw && ./mvnw package -T10 -DskipTests)
-
-java -jar target\unidbg-boot-server-0.0.1-SNAPSHOT.jar
-
-# 体验docker版本
-docker run --restart=always -d -p9999:9999 anjia0532/unidbg-boot-server 
+# 或打包后运行（可覆盖 IPA 路径）
+./mvnw package -Dmaven.test.skip=true
+UNIDBG_IPA_PATH=./research/豆包-16.0.0.ipa java -jar target/unidbg-boot-server-0.0.1-SNAPSHOT.jar
 ```
 
-## 调用
+启动后访问：
+- 交互式接口文档与调试台：`http://127.0.0.1:9999/docs`
+- 就绪探针：`curl http://127.0.0.1:9999/api/unified/ready`
 
-启动成功后会打印类似内容
+### 常用调用示例
 
 ```bash
-----------------------------------------------------------
-	应用: 		unidbg-boot-server 已启动!
-	地址: 		http://127.0.0.1:9999/
-	演示访问: 	curl http://127.0.0.1:9999/api/tt-encrypt/encrypt (linux)
-	演示访问: 	http://127.0.0.1:9999/api/tt-encrypt/encrypt (windows: 浏览器直接打开)
-	常见问题: 	https://github.com/anjia0532/unidbg-boot-server/blob/main/QA.md
-	配置文件: 	[application, application-dev]
-----------------------------------------------------------
+# 生成 16.0.0 MetaSec 签名头
+curl -X POST "http://127.0.0.1:9999/api/gorgon/sign?url=https%3A%2F%2Fapi-normal.doubao.com%2Fv1%2Ftest%3Faid%3D482431%26version_name%3D16.0.0" \
+  -H "Content-Type: application/json" \
+  -d '{"test":"data"}'
+
+# 新设备注册（16.0.0 tc 加密 + 签名并真实发送）
+curl -X POST "http://127.0.0.1:9999/api/enhanced/register?fresh=true"
 ```
+
+### 运行测试
+
+Maven 默认配置 `maven.test.skip=true`，需要运行单元测试与 16.0.0 原生集成测试时显式执行：
 
 ```bash
-# GET 方式访问
-curl -XGET  http://127.0.0.1:9999/api/tt-encrypt/encrypt
-
-# POST 方式访问
-curl -XPOST  http://127.0.0.1:9999/api/tt-encrypt/encrypt
+sh ./mvnw test -Dmaven.test.skip=false
 ```
 
-## 压测
-
-在我个人开发电脑上(`Intel(R) Core(TM) i7-9750H CPU @ 2.60GHz   2.60 GHz`,`32.0 GB (31.9 GB 可用)`,`win 11 64位`)，压测结果是每秒4003.10次(QPS 4003.10) ，wrk相关教程，可以参考 [HTTP压测工具之wrk](https://www.jianshu.com/p/ac185e01cc30)
-
-```
-[root@wrk]# docker run --rm  williamyeh/wrk -t12 -c400 -d30s http://127.0.0.1:9999/api/tt-encrypt/encrypt
-Running 30s test @ http://127.0.0.1:9999/api/tt-encrypt/encrypt
-  12 threads and 400 connections
-  Thread Stats   Avg      Stdev     Max   +/- Stdev
-    Latency   105.55ms   68.17ms 982.93ms   94.97%
-    Req/Sec   341.43     55.05   460.00     80.70%
-  120432 requests in 30.08s, 14.72MB read
-  Socket errors: connect 0, read 0, write 81, timeout 0
-Requests/sec:   4003.10
-Transfer/sec:    501.09KB
-```
-
-瓶颈在cpu上,demo内存基本在400-600M左右，不会随着并发高而暴涨(注意，仅是此demo情况下，具体还是看实际业务复杂度)
-
-![](docs/1.png)
-
-### 使用定制化/快照版unidbg
-
-**iOS版本说明：**
-本项目使用的是修复版 `unidbg-ios 0.9.9-bootstrap-fix`，已包含关键修复：
-- 修复了 `MachOLoader.java line 368`: `loadInternal(url, false→true, false)`
-- 让 bootstrap_objc 的 `__mod_init_func` 正常执行
-- 初始化 ObjC 全局 hash table，修复 GetClassHook null deref 问题
-
-如需使用其他版本：
+### Docker Compose 多副本部署
 
 ```bash
-git clone https://github.com/zhkl0228/unidbg.git
-# 自己魔改
-cd unidbg
-# linux mac windows cmd
-mvn clean install -Dgpg.skip=true -Dmaven.javadoc.skip=true -T10
-# windows powershell
-mvn clean install `-Dgpg.skip=true `-Dmaven.javadoc.skip=true `-T10
+# 精简 16.0.0 IPA（保留 Grace 主程序与 FlowBasicDynamic 等运行期依赖）
+sh deploy/slim-ipa.sh ./research/豆包-16.0.0.ipa ./research/doubao-16.0.0-slim.ipa
+
+# 启动 4 副本 + Nginx 反向代理
+LOCAL_IPA_FILE=./research/doubao-16.0.0-slim.ipa docker compose up -d --build
 ```
 
-修改 `unidbg-boot-server/pom.xml` 里的版本号：
+完整环境变量、内存调优与优雅轮换（`UNIDBG_MAX_REQUESTS`）说明请参见 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)。
 
-```xml
-<unidbg-ios.version>0.9.9-bootstrap-fix</unidbg-ios.version>
-```
+---
 
-后续java打包或者docker不变
+## 文档导航
 
-### java 打包
+- [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) — 16.0.0 IPA 精简、Docker Compose + Nginx 多副本部署与运维说明
+- [docs/ROOT_LAYOUT.md](docs/ROOT_LAYOUT.md) — 仓库目录职责与本地研究工作区边界
+- [docs/APPLOG_PROTOCOL_ANALYSIS.md](docs/APPLOG_PROTOCOL_ANALYSIS.md) — 16.0.0 AppLog、`tc-v16`、`stats_collect` 与 BDInstall `Sword`（`salt0`/`salt1`）完整协议、HAR 明文与接口文档
+- [docs/GORGON_NATIVE_ANALYSIS.md](docs/GORGON_NATIVE_ANALYSIS.md) — 16.0.0 MetaSec 签名头（`x-gorgon`/`x-argus`/`x-medusa`/`x-helios`）逆向与实测结论
+- [docs/SECURITY_SDK_ANALYSIS.md](docs/SECURITY_SDK_ANALYSIS.md) — 安全 SDK（`bd-ticket-guard`、`dtrait/sinr`、`mssdk`、`x-perseus`）分析
+- [docs/DTRAIT_SINR_ANALYSIS.md](docs/DTRAIT_SINR_ANALYSIS.md) — `/passport/dtrait/sinr/` `badger_payload_data` 结构与 unidbg 直调方案
+- [QA.md](QA.md) — 常见问题与排查参考
 
-```
-# 打包
-mvn package -T10 -DskipTests
-# 运行
-java -jar target\unidbg-boot-server-0.0.1-SNAPSHOT.jar
-```
+---
 
-### docker打包
-
-用docker打包是为了避免个人电脑和生产服务器环境不一致导致的启动失败或者各种问题，保证了开发和生产环境的一致性，以及快速安装等需求
-
-如何安装docker 参考docker官方文档 https://docs.docker.com/engine/install/
-
-**注意**
-
-- 如果是windows的powershell, - 需要改成 `- ,建议windows用cmd
-- 将 your_docker_hub_username 换成真实的用户名 ,将 your_docker_hub_password 换成真实的密码
-
-```bash
-
-# 方案1 打包并发布到docker hub
-mvn clean package -Djib.to.auth.username=your_docker_hub_username  -Djib.to.auth.password=your_docker_hub_password -Djib.to.image=your_docker_hub_username/unidbg-boot-server  jib:build -Dmaven.test.skip=true --batch-mode -T4
-
-# 方案2 直接打到docker 守护进程里
-mvn clean package  -Djib.to.image=your_docker_hub_username/unidbg-boot-server  jib:dockerBuild -Dmaven.test.skip=true --batch-mode -T4
-
-# 方案3 打成docker.tar二进制包
-mvn clean package  -Djib.to.image=your_docker_hub_username/unidbg-boot-server  jib:buildTar -Dmaven.test.skip=true --batch-mode -T4
-docker load --input target/jib-image.tar
-
-# 在装有docker的机器上运行
-sudo docker run  -d -p9999:9999 your_docker_hub_username/unidbg-boot-server 
-
-```
-
-## 感谢
+## 致谢
 
 - [zhkl0228/unidbg](https://github.com/zhkl0228/unidbg)
-
-## [常见问题](QA.md)
-
-参见  [QA.md](QA.md)
-
-## 请我喝杯咖啡
-
-如果觉得本项目对你有所帮助，可以请我喝杯咖啡吗？
-
-<table>
-    <tr>
-        <td ><center><img src="./docs/wechat.png" >微&nbsp;&nbsp;信</center></td>
-        <td ><center><img src="./docs/alipay.jpg" >支付宝</center></td>
-    </tr>
-</table>
-
-![知识星球](./docs/zsxq.jpg)
+- [anjia0532/unidbg-boot-server](https://github.com/anjia0532/unidbg-boot-server)

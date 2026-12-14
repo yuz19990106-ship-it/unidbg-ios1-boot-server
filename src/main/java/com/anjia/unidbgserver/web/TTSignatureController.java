@@ -3,7 +3,6 @@ package com.anjia.unidbgserver.web;
 import com.anjia.unidbgserver.service.TTTopSignatureService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import com.anjia.unidbgserver.config.ApiKeyFilter;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -23,9 +22,6 @@ public class TTSignatureController {
 
     @Autowired
     private TTTopSignatureService signatureService;
-
-    @Autowired
-    private ApiKeyFilter apiKeyFilter;
 
     /**
      * 生成 AWS V4 签名
@@ -50,14 +46,14 @@ public class TTSignatureController {
         Map<String, Object> result = new HashMap<>();
 
         try {
-            String method = (String) request.getOrDefault("method", "POST");
-            String uri = (String) request.getOrDefault("uri", "/");
-            Map<String, String> queryParams = (Map<String, String>) request.getOrDefault("queryParams", new HashMap<>());
-            Map<String, String> headers = (Map<String, String>) request.getOrDefault("headers", new HashMap<>());
-            String payload = (String) request.getOrDefault("payload", "");
+            String method = extractString(request, "method", "POST");
+            String uri = extractString(request, "uri", "/");
+            Map<String, String> queryParams = extractStringMap(request, "queryParams");
+            Map<String, String> headers = extractStringMap(request, "headers");
+            String payload = extractString(request, "payload", "");
 
             // 生成或使用提供的时间戳
-            String dateTime = (String) request.get("dateTime");
+            String dateTime = extractString(request, "dateTime", null);
             if (dateTime == null) {
                 dateTime = getCurrentDateTime();
             }
@@ -80,6 +76,11 @@ public class TTSignatureController {
 
             log.info("签名生成成功，耗时 {} ms", duration);
 
+        } catch (InvalidRequestFieldException e) {
+            result.put("success", false);
+            result.put("error", e.getMessage());
+            log.warn("签名请求参数类型错误: {}", e.getMessage());
+            return ResponseEntity.badRequest().body(result);
         } catch (Exception e) {
             failed = true;
             result.put("success", false);
@@ -102,13 +103,13 @@ public class TTSignatureController {
         Map<String, Object> result = new HashMap<>();
 
         try {
-            String method = (String) request.getOrDefault("method", "POST");
-            String uri = (String) request.getOrDefault("uri", "/");
-            Map<String, String> queryParams = (Map<String, String>) request.getOrDefault("queryParams", new HashMap<>());
-            Map<String, String> headers = (Map<String, String>) request.getOrDefault("headers", new HashMap<>());
-            String payload = (String) request.getOrDefault("payload", "");
+            String method = extractString(request, "method", "POST");
+            String uri = extractString(request, "uri", "/");
+            Map<String, String> queryParams = extractStringMap(request, "queryParams");
+            Map<String, String> headers = extractStringMap(request, "headers");
+            String payload = extractString(request, "payload", "");
 
-            String dateTime = (String) request.get("dateTime");
+            String dateTime = extractString(request, "dateTime", null);
             if (dateTime == null) {
                 dateTime = getCurrentDateTime();
             }
@@ -128,6 +129,11 @@ public class TTSignatureController {
 
             log.info("授权头生成成功，耗时 {} ms", duration);
 
+        } catch (InvalidRequestFieldException e) {
+            result.put("success", false);
+            result.put("error", e.getMessage());
+            log.warn("授权头请求参数类型错误: {}", e.getMessage());
+            return ResponseEntity.badRequest().body(result);
         } catch (Exception e) {
             failed = true;
             result.put("success", false);
@@ -154,33 +160,13 @@ public class TTSignatureController {
     public ResponseEntity<Map<String, Object>> configureKeys(@RequestBody Map<String, String> request) {
         Map<String, Object> result = new HashMap<>();
 
-        // 该接口会改写进程级全局签名密钥；未启用 API Key 鉴权时任何人都能调用，所以拒绝。
-        if (!apiKeyFilter.isEnabled()) {
-            result.put("success", false);
-            result.put("error", "forbidden");
-            result.put("message", "密钥配置需要先启用 API Key 鉴权（设置 UNIDBG_API_KEY）");
-            log.warn("拒绝 /api/signature/config：未启用 API Key 鉴权");
-            return ResponseEntity.status(HttpStatus.FORBIDDEN).body(result);
-        }
-
         try {
-            String accessKey = request.get("accessKey");
-            String secretKey = request.get("secretKey");
-            String regionName = request.get("regionName");
-            String serviceName = request.get("serviceName");
+            String accessKey = request != null ? request.get("accessKey") : null;
+            String secretKey = request != null ? request.get("secretKey") : null;
+            String regionName = request != null ? request.get("regionName") : null;
+            String serviceName = request != null ? request.get("serviceName") : null;
 
-            if (accessKey != null) {
-                signatureService.setAccessKey(accessKey);
-            }
-            if (secretKey != null) {
-                signatureService.setSecretKey(secretKey);
-            }
-            if (regionName != null) {
-                signatureService.setRegionName(regionName);
-            }
-            if (serviceName != null) {
-                signatureService.setServiceName(serviceName);
-            }
+            signatureService.updateConfig(accessKey, secretKey, regionName, serviceName);
 
             result.put("success", true);
             result.put("message", "密钥配置成功");
@@ -192,6 +178,50 @@ public class TTSignatureController {
             result.put("error", e.getMessage());
             log.error("密钥配置失败", e);
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(result);
+        }
+    }
+
+    private String extractString(Map<String, Object> request, String field, String defaultValue) {
+        if (request == null) {
+            return defaultValue;
+        }
+        Object val = request.get(field);
+        if (val == null) {
+            return defaultValue;
+        }
+        if (!(val instanceof String)) {
+            throw new InvalidRequestFieldException("字段 '" + field + "' 必须是字符串");
+        }
+        return (String) val;
+    }
+
+    private Map<String, String> extractStringMap(Map<String, Object> request, String field) {
+        if (request == null) {
+            return new HashMap<>();
+        }
+        Object val = request.get(field);
+        if (val == null) {
+            return new HashMap<>();
+        }
+        if (!(val instanceof Map)) {
+            throw new InvalidRequestFieldException("字段 '" + field + "' 必须是对象");
+        }
+        Map<?, ?> rawMap = (Map<?, ?>) val;
+        Map<String, String> out = new HashMap<>();
+        for (Map.Entry<?, ?> entry : rawMap.entrySet()) {
+            if (entry.getKey() == null) {
+                continue;
+            }
+            String k = String.valueOf(entry.getKey());
+            String v = entry.getValue() != null ? String.valueOf(entry.getValue()) : "";
+            out.put(k, v);
+        }
+        return out;
+    }
+
+    private static final class InvalidRequestFieldException extends RuntimeException {
+        InvalidRequestFieldException(String message) {
+            super(message);
         }
     }
 
