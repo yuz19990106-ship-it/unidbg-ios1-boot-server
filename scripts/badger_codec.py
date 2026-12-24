@@ -8,7 +8,8 @@ Wire format (Base64-encoded):
 Key derivation (sub_100fc2678 -> sub_100fc5ab4):
     IKM  = 32-byte static secret from sub_100ff8844
     salt = nonce (12 bytes, tail of wire)
-    info = hw_machine.encode("ascii") + struct.pack("<I", sid)   # e.g. b"iPhone13,2" + u32_le(23)
+    info = device_id.encode("ascii") + hw_machine.encode("ascii") + struct.pack("<I", sid)
+           # e.g. b"3541997363421228" + b"iPhone13,2" + u32_le(23)
     key  = HKDF-SHA256(ikm=IKM, salt=nonce, info=info, length=32)
 
 Cipher (sub_101027910 -> sub_100fddb88 / sub_10108fb7c / sub_101090340):
@@ -114,46 +115,76 @@ def chacha20_xor(key: bytes, nonce: bytes, data: bytes, counter: int = BADGER_CH
     return bytes(out)
 
 
-def derive_session_key(nonce: bytes, hw_machine: str = "iPhone13,2", sid: int = 23) -> bytes:
+def derive_session_key(
+    nonce: bytes,
+    device_id: str = "",
+    hw_machine: str = "iPhone13,2",
+    sid: int = 23,
+) -> bytes:
     if len(nonce) != 12:
         raise ValueError(f"Expected 12-byte nonce, got {len(nonce)}")
-    info = hw_machine.encode("ascii") + struct.pack("<I", sid)
+    info = device_id.encode("ascii") + hw_machine.encode("ascii") + struct.pack("<I", sid)
     return hkdf_sha256(BADGER_HKDF_IKM, nonce, info, 32)
 
 
-def encrypt_wire(plaintext: bytes, hw_machine: str = "iPhone13,2", sid: int = 23, nonce: bytes | None = None) -> bytes:
+def encrypt_wire(
+    plaintext: bytes,
+    device_id: str = "",
+    hw_machine: str = "iPhone13,2",
+    sid: int = 23,
+    nonce: bytes | None = None,
+) -> bytes:
     if nonce is None:
         nonce = os.urandom(12)
     h = murmur3_x86_32(plaintext, BADGER_MURMUR3_SEED)
-    key = derive_session_key(nonce, hw_machine=hw_machine, sid=sid)
+    key = derive_session_key(nonce, device_id=device_id, hw_machine=hw_machine, sid=sid)
     ct = chacha20_xor(key, nonce, plaintext + struct.pack("<I", h), counter=BADGER_CHACHA20_COUNTER)
     return ct + nonce
 
 
-def decrypt_wire(wire: bytes, hw_machine: str = "iPhone13,2", sid: int = 23) -> tuple[bytes, bool, int, int]:
+def decrypt_wire(
+    wire: bytes,
+    device_id: str = "",
+    hw_machine: str = "iPhone13,2",
+    sid: int = 23,
+) -> tuple[bytes, bool, int, int]:
     if len(wire) < 16:
         raise ValueError(f"Wire payload too short: {len(wire)}B")
     ct, nonce = wire[:-12], wire[-12:]
-    key = derive_session_key(nonce, hw_machine=hw_machine, sid=sid)
+    key = derive_session_key(nonce, device_id=device_id, hw_machine=hw_machine, sid=sid)
     dec = chacha20_xor(key, nonce, ct, counter=BADGER_CHACHA20_COUNTER)
     plaintext, stored_hash = dec[:-4], struct.unpack("<I", dec[-4:])[0]
     calc_hash = murmur3_x86_32(plaintext, BADGER_MURMUR3_SEED)
     return plaintext, (stored_hash == calc_hash), stored_hash, calc_hash
 
 
-def encrypt_b64(plaintext: bytes, hw_machine: str = "iPhone13,2", sid: int = 23, nonce: bytes | None = None) -> str:
-    return base64.b64encode(encrypt_wire(plaintext, hw_machine=hw_machine, sid=sid, nonce=nonce)).decode("ascii")
+def encrypt_b64(
+    plaintext: bytes,
+    device_id: str = "",
+    hw_machine: str = "iPhone13,2",
+    sid: int = 23,
+    nonce: bytes | None = None,
+) -> str:
+    return base64.b64encode(
+        encrypt_wire(plaintext, device_id=device_id, hw_machine=hw_machine, sid=sid, nonce=nonce)
+    ).decode("ascii")
 
 
-def decrypt_b64(b64_text: str, hw_machine: str = "iPhone13,2", sid: int = 23) -> tuple[bytes, bool, int, int]:
+def decrypt_b64(
+    b64_text: str,
+    device_id: str = "",
+    hw_machine: str = "iPhone13,2",
+    sid: int = 23,
+) -> tuple[bytes, bool, int, int]:
     wire = base64.b64decode(b64_text.strip())
-    return decrypt_wire(wire, hw_machine=hw_machine, sid=sid)
+    return decrypt_wire(wire, device_id=device_id, hw_machine=hw_machine, sid=sid)
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Badger v3.0 payload decrypt/encrypt tool")
     ap.add_argument("mode", choices=["decrypt", "encrypt", "self-test"])
     ap.add_argument("input", nargs="?", help="Base64 string or file path (for decrypt/encrypt)")
+    ap.add_argument("--device-id", default="", help="Device ID (did) included in HKDF info (e.g. 3541997363421228)")
     ap.add_argument("--hw-machine", default="iPhone13,2", help="Hardware machine string (default: iPhone13,2)")
     ap.add_argument("--sid", type=int, default=23, help="Badger scene ID (default: 23)")
     ap.add_argument("--pretty", action="store_true", help="Pretty-print decrypted JSON")
@@ -163,8 +194,12 @@ def main() -> int:
         for idx in (1, 2):
             wire = open(f"/tmp/badger_vec_wire_{idx}.bin", "rb").read()
             plain = open(f"/tmp/badger_vec_plain_{idx}.bin", "rb").read()
-            dec, ok, sh, ch = decrypt_wire(wire, hw_machine=args.hw_machine, sid=args.sid)
-            re_wire = encrypt_wire(plain, hw_machine=args.hw_machine, sid=args.sid, nonce=wire[-12:])
+            dec, ok, sh, ch = decrypt_wire(
+                wire, device_id=args.device_id, hw_machine=args.hw_machine, sid=args.sid
+            )
+            re_wire = encrypt_wire(
+                plain, device_id=args.device_id, hw_machine=args.hw_machine, sid=args.sid, nonce=wire[-12:]
+            )
             assert dec == plain and ok and re_wire == wire, f"Vec#{idx} failed!"
             print(f"[OK] Vec#{idx}: wire={len(wire)}B plain={len(plain)}B hash=0x{sh:08x} exact_roundtrip=True")
         return 0
@@ -177,25 +212,29 @@ def main() -> int:
             try:
                 data = raw.decode("ascii").strip()
             except UnicodeDecodeError:
-                dec, ok, sh, ch = decrypt_wire(raw, hw_machine=args.hw_machine, sid=args.sid)
+                dec, ok, sh, ch = decrypt_wire(
+                    raw, device_id=args.device_id, hw_machine=args.hw_machine, sid=args.sid
+                )
                 print(f"# hash_ok={ok} stored=0x{sh:08x} calc=0x{ch:08x}", file=sys.stderr)
                 out_str = dec.decode("utf-8", "replace")
                 print(json.dumps(json.loads(out_str), ensure_ascii=False, indent=2) if args.pretty else out_str)
                 return 0 if ok else 2
         else:
-            print(encrypt_b64(raw, hw_machine=args.hw_machine, sid=args.sid))
+            print(encrypt_b64(raw, device_id=args.device_id, hw_machine=args.hw_machine, sid=args.sid))
             return 0
     else:
         data = args.input
 
     if args.mode == "decrypt":
-        dec, ok, sh, ch = decrypt_b64(data, hw_machine=args.hw_machine, sid=args.sid)
+        dec, ok, sh, ch = decrypt_b64(
+            data, device_id=args.device_id, hw_machine=args.hw_machine, sid=args.sid
+        )
         print(f"# hash_ok={ok} stored=0x{sh:08x} calc=0x{ch:08x}", file=sys.stderr)
         out_str = dec.decode("utf-8", "replace")
         print(json.dumps(json.loads(out_str), ensure_ascii=False, indent=2) if args.pretty else out_str)
         return 0 if ok else 2
     else:
-        print(encrypt_b64(data.encode("utf-8"), hw_machine=args.hw_machine, sid=args.sid))
+        print(encrypt_b64(data.encode("utf-8"), device_id=args.device_id, hw_machine=args.hw_machine, sid=args.sid))
         return 0
 
 

@@ -236,6 +236,12 @@ class BadgerCryptoPipelineProbeTest {
                     "2301699802836459", null, null, null, null, 1, false, 10000L);
                 System.out.printf("[PIPE-RES#%d] valid=%s decodedLen=%d head8=%s signal=%d err=%s%n",
                     r, res.valid, res.decodedLen, res.head8Hex, res.signal, res.error);
+                org.junit.jupiter.api.Assertions.assertTrue(res.valid, "Expected valid Badger payload");
+                org.junit.jupiter.api.Assertions.assertTrue(res.decodedLen >= 1100, "Expected full Badger payload");
+                if (res.payloadB64 != null) {
+                    Files.write(Paths.get("/tmp/badger_prod_b64_" + r + ".txt"),
+                        res.payloadB64.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                }
             }
         }
     }

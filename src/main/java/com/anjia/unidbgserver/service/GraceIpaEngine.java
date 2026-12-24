@@ -3291,34 +3291,33 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                 }
             }
 
-            // 3. fid=32 motion sensor collector (0x101040150): populate handheld iPhone accel & gyro samples (13 samples ~200ms @60Hz)
+            // 3. fid=32 motion sensor collector (0x101040150): populate handheld iPhone13,2 accel & gyro samples
+            // Verified against real iPhone13,2 /passport/dtrait/sinr/ captures: 10 samples, integer scaled by 1e8 (no decimal point).
             // Pre-allocate C strings & pointer arrays outside hook (never re-enter malloc inside ReplaceCallback)
-            final int sampleCount = 13;
+            final int sampleCount = 10;
             final com.github.unidbg.memory.MemoryBlock accelArrBlk = emu.getMemory().malloc(sampleCount * 8, true);
             final com.github.unidbg.memory.MemoryBlock gyroArrBlk = emu.getMemory().malloc(sampleCount * 8, true);
             constantEnumerators.put(UnidbgPointer.nativeValue(accelArrBlk.getPointer()), accelArrBlk);
             constantEnumerators.put(UnidbgPointer.nativeValue(gyroArrBlk.getPointer()), gyroArrBlk);
             final String[] accelSamples = new String[]{
-                "0.0142,-0.6421,-0.7664", "0.0158,-0.6409,-0.7671", "0.0135,-0.6430,-0.7658",
-                "0.0149,-0.6417,-0.7668", "0.0161,-0.6412,-0.7670", "0.0138,-0.6425,-0.7662",
-                "0.0145,-0.6419,-0.7666", "0.0152,-0.6414,-0.7669", "0.0140,-0.6422,-0.7663",
-                "0.0147,-0.6418,-0.7667", "0.0155,-0.6411,-0.7672", "0.0139,-0.6427,-0.7660",
-                "0.0144,-0.6420,-0.7665"
+                "18974304,-96960449,-17326354", "17213439,-95816040,-17572021", "18400573,-95823669,-14968872",
+                "19027709,-96965026,-15473937", "21363830,-97914123,-18496704", "19322204,-97552490,-18023681",
+                "18060302,-96569824,-15350341", "18901062,-96620178,-15136718", "19131469,-97062683,-15910339",
+                "19209289,-97309875,-14765930"
             };
             final String[] gyroSamples = new String[]{
-                "0.0012,-0.0021,0.0008", "0.0015,-0.0018,0.0005", "0.0009,-0.0024,0.0011",
-                "0.0011,-0.0019,0.0007", "0.0014,-0.0022,0.0006", "0.0008,-0.0020,0.0009",
-                "0.0013,-0.0017,0.0004", "0.0010,-0.0023,0.0010", "0.0012,-0.0021,0.0008",
-                "0.0011,-0.0019,0.0006", "0.0014,-0.0016,0.0005", "0.0009,-0.0022,0.0009",
-                "0.0012,-0.0020,0.0007"
+                "-131400,342722,-786964", "-236941,175076,-1038233", "-223412,115021,-993438",
+                "-191614,333880,-867657", "-452391,320884,-944516", "-402962,104608,-1077088",
+                "-460540,192892,-738654", "-380246,59148,-970881", "-538331,115980,-1058446",
+                "-248100,52224,-943344"
             };
             for (int i = 0; i < sampleCount; i++) {
-                com.github.unidbg.memory.MemoryBlock ab = emu.getMemory().malloc(32, true);
+                com.github.unidbg.memory.MemoryBlock ab = emu.getMemory().malloc(48, true);
                 ab.getPointer().setString(0, accelSamples[i]);
                 constantEnumerators.put(UnidbgPointer.nativeValue(ab.getPointer()), ab);
                 accelArrBlk.getPointer().setLong(i * 8L, ab.getPointer().peer);
 
-                com.github.unidbg.memory.MemoryBlock gb = emu.getMemory().malloc(32, true);
+                com.github.unidbg.memory.MemoryBlock gb = emu.getMemory().malloc(48, true);
                 gb.getPointer().setString(0, gyroSamples[i]);
                 constantEnumerators.put(UnidbgPointer.nativeValue(gb.getPointer()), gb);
                 gyroArrBlk.getPointer().setLong(i * 8L, gb.getPointer().peer);
@@ -3346,6 +3345,14 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                 @Override
                 public HookStatus onCall(Emulator<?> e, long originFunction) {
                     return HookStatus.LR(e, 0L);
+                }
+            });
+            // 4. fid=1005 inline-hook detector (0x100fa2158): unidbg HookZz trampolines trip bits 1/10/11 -> 3075;
+            // real non-hooked iPhone13,2 captures return 1 consistently.
+            hz.replace(0x100fa2158L, new ReplaceCallback() {
+                @Override
+                public HookStatus onCall(Emulator<?> e, long originFunction) {
+                    return HookStatus.LR(e, 1L);
                 }
             });
             log.info("[UNIDBG-TRACE][Engine#{}][BADGER-PROFILE] fid=32 motion sensor collector hooked ({} accel + {} gyro samples)",
@@ -4249,6 +4256,17 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                     if (deviceId != null && !deviceId.isEmpty()) {
                         ctx.callObjc("setDeviceId:", objc.newString(deviceId));
                         ctx.callObjc("setChallengeOriginKey:", objc.newString(deviceId));
+                        // Sync device_id into Badger C++ global state (0x1219bccd0 = base+0x80 via sub_100fcb1e8)
+                        // so HKDF-SHA256 info = device_id + hw_machine + u32_le(sid) matches server-side decryption.
+                        com.github.unidbg.memory.MemoryBlock didBlk = emu.getMemory().malloc(deviceId.length() + 16, true);
+                        try {
+                            didBlk.getPointer().setString(0, deviceId);
+                            emu.eFunc(0x100fcb1e8L, didBlk.getPointer().peer, 1L);
+                        } finally {
+                            try { didBlk.free(); } catch (Throwable ignored) {}
+                        }
+                    } else {
+                        emu.eFunc(0x100fcb1e8L, 0L, 1L);
                     }
                     long startedAt = System.nanoTime();
                     try {
