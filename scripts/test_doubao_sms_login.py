@@ -13,6 +13,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from doubao_chat_complete import (  # noqa: E402
+    DouBaoChat,
+    parse_sse_stream,
+    resolve_chat_mode,
+)
 from doubao_device_manager import DouBaoDevice  # noqa: E402
 from doubao_sms_login import (  # noqa: E402
     ACCOUNT_INFO_PATH,
@@ -249,6 +254,129 @@ class DouBaoSmsLoginTest(unittest.TestCase):
         self.assertIn(ACCOUNT_INFO_PATH, seen["url"])
         self.assertEqual(seen["headers"]["x-tt-token"], "TOK_1")
         self.assertNotIn("x-ss-stub", {k.lower() for k in seen["headers"]})
+
+    def test_parse_sse_stream_preserves_first_token_thinking_and_downgrade_meta(self):
+        # 复现真机 16.0.0 SSE 顺序：STREAM_MSG_NOTIFY 含首字 "#" 与 content.ext，
+        # 随后 STREAM_CHUNK 首次带出 message_id，再跟 CHUNK_DELTA 与 thinking_block。
+        sse_lines = [
+            "event: SSE_ACK",
+            'data: {"ack_client_meta":{"conversation_id":"38449092354241538"}}',
+            "event: STREAM_MSG_NOTIFY",
+            "data: " + json.dumps({
+                "content": {
+                    "content_block": [
+                        {
+                            "block_type": 10040,
+                            "block_id": "think-blk-1",
+                            "content": {"thinking_block": {"text": "先"}},
+                        }
+                    ],
+                    "ext": {
+                        "model_id": "38",
+                        "is_pro": "0",
+                        "mode_downgrade_scene": "pro_mode",
+                        "mode_downgrade_reason": "success",
+                    },
+                }
+            }, ensure_ascii=False),
+            "event: STREAM_CHUNK",
+            "data: " + json.dumps({
+                "message_id": "64991539518243586",
+                "patch_op": [{
+                    "patch_value": {
+                        "content_block": [{
+                            "block_type": 10040,
+                            "block_id": "think-blk-1",
+                            "content": {"thinking_block": {"text": "想一下"}},
+                        }]
+                    }
+                }],
+            }, ensure_ascii=False),
+            "event: CHUNK_DELTA",
+            'data: {"block_id":"think-blk-1","text":"再作答"}',
+            "event: STREAM_CHUNK",
+            "data: " + json.dumps({
+                "message_id": "64991539518243586",
+                "patch_op": [{
+                    "patch_value": {
+                        "content_block": [{
+                            "block_type": 10000,
+                            "block_id": "text-blk-1",
+                            "content": {"text_block": {"text": "#"}},
+                        }]
+                    }
+                }],
+            }, ensure_ascii=False),
+            "event: CHUNK_DELTA",
+            'data: {"block_id":"text-blk-1","text":" 结论：乙说真话"}',
+            "event: SSE_REPLY_END",
+            'data: {"end_type":1,"msg_finish_attr":{"msgid":"64991539518243586"}}',
+        ]
+        # 同时测试纯正文首包（STREAM_MSG_NOTIFY 含 "#"，随后 STREAM_CHUNK 才带 message_id）
+        text_only_lines = [
+            "event: STREAM_MSG_NOTIFY",
+            'data: {"content":{"content_block":[{"block_type":10000,"block_id":"b1","content":{"text_block":{"text":"1"}}}],"ext":{"model_id":"38","is_pro":"0"}}}',
+            "event: STREAM_CHUNK",
+            'data: {"message_id":"m100","patch_op":[{"patch_value":{"content_block":[{"block_type":10000,"block_id":"b1","content":{"text_block":{"text":"+1"}}}]}}]}',
+            "event: CHUNK_DELTA",
+            'data: {"text":"=2"}',
+            "event: SSE_REPLY_END",
+            'data: {"end_type":1,"msg_finish_attr":{"msgid":"m100"}}',
+        ]
+
+        res = parse_sse_stream(sse_lines)
+        self.assertTrue(res.finished)
+        self.assertEqual(res.reply_message_id, "64991539518243586")
+        self.assertEqual(res.thinking, "先想一下再作答")
+        self.assertEqual(res.text, "# 结论：乙说真话")
+        self.assertEqual(res.model_id, "38")
+        self.assertEqual(res.is_pro, "0")
+        self.assertEqual(res.mode_downgrade_scene, "pro_mode")
+        self.assertEqual(res.mode_downgrade_reason, "success")
+
+        res2 = parse_sse_stream(text_only_lines)
+        self.assertEqual(res2.text, "1+1=2")
+        self.assertEqual(res2.replies, {"m100": "1+1=2"})
+
+    def test_send_message_supports_fast_deep_and_expert_presets(self):
+        self.assertEqual(resolve_chat_mode("fast")["model_item_key"], "0")
+        self.assertEqual(resolve_chat_mode("fast")["need_deep_think"], 0)
+        self.assertEqual(resolve_chat_mode("deep")["need_deep_think"], 1)
+        self.assertEqual(resolve_chat_mode("deep")["reasoning_effort"], 4)
+        self.assertEqual(resolve_chat_mode("expert")["model_item_key"], "3")
+        self.assertEqual(resolve_chat_mode("expert")["need_deep_think"], 3)
+        self.assertEqual(resolve_chat_mode("expert", reasoning_effort=5)["reasoning_effort"], 5)
+        with self.assertRaises(ValueError):
+            resolve_chat_mode("unknown_mode")
+
+        dev = DouBaoDevice(device_info={"device_id": "1001", "install_id": "2002"})
+        captured = {}
+
+        class _StreamResp:
+            status_code = 200
+            text = ""
+
+            def iter_lines(self, decode_unicode=False):
+                yield b"event: SSE_REPLY_END"
+                yield b'data: {"end_type":1,"msg_finish_attr":{"msgid":"m1","brief":"ok"}}'
+
+        def fake_call_api(method, url, **kwargs):
+            captured["url"] = url
+            captured["body"] = kwargs.get("body")
+            return _StreamResp()
+
+        dev.call_api = fake_call_api
+        chat = DouBaoChat(dev)
+        chat.conversation_id = "38449092354241538"
+        chat.send_message("测试专家模式", mode="expert", reasoning_effort=5)
+
+        req_body = captured["body"]
+        self.assertEqual(req_body["ext"]["need_deep_think"], "3")
+        self.assertEqual(req_body["option"]["need_deep_think"], 3)
+        self.assertEqual(req_body["option"]["model_config"]["model_item_key"], "3")
+        self.assertEqual(req_body["option"]["model_config"]["reasoning_effort"], 5)
+        self.assertEqual(req_body["option"]["aggregate_params"]["model_item_key"], "3")
+        self.assertEqual(req_body["option"]["aggregate_params"]["reasoning_effort"], "5")
 
 
 if __name__ == "__main__":

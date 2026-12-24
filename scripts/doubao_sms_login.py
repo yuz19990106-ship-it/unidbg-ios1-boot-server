@@ -29,7 +29,7 @@ from typing import Any, Dict, Optional
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from doubao_chat_complete import DouBaoChat  # noqa: E402
+from doubao_chat_complete import CHAT_MODE_PRESETS, DouBaoChat  # noqa: E402
 from doubao_device_manager import DouBaoDevice  # noqa: E402
 
 SEND_CODE_PATH = "/passport/mobile/send_code/v1/"
@@ -238,17 +238,37 @@ def run_authenticated_chat(
     dev: DouBaoDevice,
     message: str,
     do_share: bool = True,
+    mode: str = "fast",
+    need_deep_think: Optional[int] = None,
+    reasoning_effort: Optional[int] = None,
+    model_item_key: Optional[str] = None,
+    skip_dtrait_sinr: bool = False,
+    close_after: bool = True,
 ) -> Dict[str, Any]:
-    """用已登录设备执行一次完整对话（并可选生成分享链接）。"""
+    """用已登录设备执行一次完整对话（支持快速/深度思考/专家模式，并可选生成分享链接）。"""
     chat = DouBaoChat(dev)
-    sse = chat.chat(message, close_after=True)
+    sse = chat.chat(
+        message,
+        close_after=close_after,
+        mode=mode,
+        need_deep_think=need_deep_think,
+        reasoning_effort=reasoning_effort,
+        model_item_key=model_item_key,
+        skip_dtrait_sinr=skip_dtrait_sinr,
+    )
     conv_id = sse.conversation_id or chat.conversation_id
     out: Dict[str, Any] = {
+        "mode": mode,
         "finished": sse.finished,
         "error": sse.error,
         "conversation_id": conv_id,
         "reply_message_id": sse.reply_message_id,
+        "model_id": sse.model_id,
+        "is_pro": sse.is_pro,
+        "mode_downgrade_scene": sse.mode_downgrade_scene,
+        "mode_downgrade_reason": sse.mode_downgrade_reason,
         "event_counts": sse.event_counts,
+        "thinking": sse.thinking,
         "text": sse.text,
     }
     if do_share and conv_id:
@@ -302,6 +322,12 @@ def main() -> int:
     ap.add_argument("--sec-uid", default="", help="1454 场景选定账号 sec_uid")
     ap.add_argument("--mobile-ticket", default="", help="1454 场景透传 mobile_ticket")
     ap.add_argument("--message", default="你好，请用一句话介绍一下你自己", help="action=chat 发送的消息")
+    ap.add_argument("--mode", choices=sorted(CHAT_MODE_PRESETS.keys()), default="fast", help="action=chat 对话模式：fast / deep / expert")
+    ap.add_argument("--need-deep-think", type=int, default=None, help="action=chat 可选覆盖 need_deep_think")
+    ap.add_argument("--reasoning-effort", type=int, default=None, help="action=chat 可选覆盖 reasoning_effort (3/4/5)")
+    ap.add_argument("--model-item-key", default=None, help="action=chat 可选覆盖 model_item_key (0=快速, 3=专家)")
+    ap.add_argument("--skip-sinr", action="store_true", help="action=chat 跳过 dtrait/sinr 上报")
+    ap.add_argument("--no-close", action="store_true", help="action=chat 跳过离场/已读/刷新会话收尾步骤")
     ap.add_argument("--no-share", action="store_true", help="action=chat 时跳过分享链接生成")
     ap.add_argument("--save-result", default="", help="可选：把完整响应 JSON 落盘到指定路径")
     args = ap.parse_args()
@@ -337,7 +363,17 @@ def main() -> int:
     elif args.action == "account_info":
         result = auth.account_info()
     else:
-        result = run_authenticated_chat(dev, message=args.message, do_share=not args.no_share)
+        result = run_authenticated_chat(
+            dev,
+            message=args.message,
+            do_share=not args.no_share,
+            mode=args.mode,
+            need_deep_think=args.need_deep_think,
+            reasoning_effort=args.reasoning_effort,
+            model_item_key=args.model_item_key,
+            skip_dtrait_sinr=args.skip_sinr,
+            close_after=not args.no_close,
+        )
 
     if args.save_result:
         out_dir = os.path.dirname(os.path.abspath(args.save_result))

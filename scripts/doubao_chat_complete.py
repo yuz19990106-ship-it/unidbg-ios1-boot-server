@@ -18,22 +18,78 @@
    - /im/chain/recent_conv (cmd=3200 刷新会话摘要)
 """
 
+import argparse
 import json
 import time
 import urllib.parse
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, List, Optional, Union
+from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 
 import requests
 
 from doubao_device_manager import DEFAULT_BOT_ID, DouBaoDevice
+
+# 对齐线上 /alice/bot/action_bar_v3/list (mode_id="1" 对话模式)：
+# - fast:   快速（item_id=0, model_item_key="0", reasoning_effort=3, need_deep_think=0）
+# - deep:   深度思考（model_item_key="0", reasoning_effort=4, need_deep_think=1）
+# - expert: 专家（item_id=3, model_item_key="3", need_login=True, reasoning_effort=4, need_deep_think=3）
+CHAT_MODE_PRESETS: Dict[str, Dict[str, Any]] = {
+    "fast": {
+        "need_deep_think": 0,
+        "reasoning_effort": 3,
+        "model_item_key": "0",
+        "mode_id": "1",
+        "agent_mode": 2,
+    },
+    "deep": {
+        "need_deep_think": 1,
+        "reasoning_effort": 4,
+        "model_item_key": "0",
+        "mode_id": "1",
+        "agent_mode": 2,
+    },
+    "expert": {
+        "need_deep_think": 3,
+        "reasoning_effort": 4,
+        "model_item_key": "3",
+        "mode_id": "1",
+        "agent_mode": 2,
+    },
+}
+
+
+def resolve_chat_mode(
+    mode: str = "fast",
+    need_deep_think: Optional[int] = None,
+    reasoning_effort: Optional[int] = None,
+    model_item_key: Optional[str] = None,
+    mode_id: Optional[str] = None,
+    agent_mode: Optional[int] = None,
+) -> Dict[str, Any]:
+    """合并模式预设（fast / deep / expert）与显式覆盖参数。"""
+    key = (mode or "fast").strip().lower()
+    if key not in CHAT_MODE_PRESETS:
+        raise ValueError(f"不支持的对话模式: {mode!r}（可选: {', '.join(CHAT_MODE_PRESETS)}）")
+    cfg = dict(CHAT_MODE_PRESETS[key])
+    if need_deep_think is not None:
+        cfg["need_deep_think"] = int(need_deep_think)
+    if reasoning_effort is not None:
+        cfg["reasoning_effort"] = int(reasoning_effort)
+    if model_item_key is not None and str(model_item_key) != "":
+        cfg["model_item_key"] = str(model_item_key)
+    if mode_id is not None and str(mode_id) != "":
+        cfg["mode_id"] = str(mode_id)
+    if agent_mode is not None:
+        cfg["agent_mode"] = int(agent_mode)
+    return cfg
 
 
 @dataclass
 class SSEResult:
     """SSE /chat/completion 流式解析结果。"""
     text: str = ""
+    thinking: str = ""
     brief: str = ""
     conversation_id: Optional[str] = None
     section_id: Optional[str] = None
@@ -41,47 +97,122 @@ class SSEResult:
     reply_message_id: Optional[str] = None
     badge_count: Optional[int] = None
     read_badge_count: Optional[int] = None
+    model_id: Optional[str] = None
+    is_pro: Optional[str] = None
+    mode_downgrade_scene: Optional[str] = None
+    mode_downgrade_reason: Optional[str] = None
+    content_ext: Dict[str, Any] = field(default_factory=dict)
     event_counts: Dict[str, int] = field(default_factory=dict)
     replies: Dict[str, str] = field(default_factory=dict)
     error: Optional[str] = None
     finished: bool = False
 
 
+def _extract_blocks(
+    blocks: Any,
+    block_types: Dict[str, str],
+    last_block_type: str,
+) -> Tuple[List[str], List[str], str]:
+    """从 content_block 列表提取 text_block / thinking_block 并维护 block_id 类型映射。"""
+    text_parts: List[str] = []
+    thinking_parts: List[str] = []
+    cur_type = last_block_type
+    if not isinstance(blocks, list):
+        return text_parts, thinking_parts, cur_type
+    for blk in blocks:
+        if not isinstance(blk, dict):
+            continue
+        bid = blk.get("block_id")
+        btype = blk.get("block_type")
+        if btype == 10040:
+            cur_type = "thinking"
+            if bid:
+                block_types[str(bid)] = "thinking"
+        elif btype == 10000:
+            cur_type = "text"
+            if bid:
+                block_types[str(bid)] = "text"
+        content = blk.get("content")
+        if not isinstance(content, dict):
+            continue
+        thinking_block = content.get("thinking_block")
+        if isinstance(thinking_block, dict):
+            cur_type = "thinking"
+            if bid:
+                block_types[str(bid)] = "thinking"
+            if thinking_block.get("text"):
+                thinking_parts.append(str(thinking_block["text"]))
+        text_block = content.get("text_block")
+        if isinstance(text_block, dict):
+            cur_type = "text"
+            if bid:
+                block_types[str(bid)] = "text"
+            if text_block.get("text"):
+                text_parts.append(str(text_block["text"]))
+    return text_parts, thinking_parts, cur_type
+
+
 def _extract_text_from_patch_op(patch_ops: List[Dict[str, Any]]) -> str:
     """从 STREAM_CHUNK 的 patch_op 中提取文本增量（兼容 text_block）。"""
     parts: List[str] = []
+    block_types: Dict[str, str] = {}
     for op in patch_ops:
         val = op.get("patch_value")
         if not isinstance(val, dict):
             continue
-        blocks = val.get("content_block")
-        if not isinstance(blocks, list):
-            continue
-        for blk in blocks:
-            if not isinstance(blk, dict):
-                continue
-            content = blk.get("content")
-            if not isinstance(content, dict):
-                continue
-            text_block = content.get("text_block")
-            if isinstance(text_block, dict) and text_block.get("text"):
-                parts.append(str(text_block["text"]))
+        t_parts, _, _ = _extract_blocks(val.get("content_block"), block_types, "text")
+        parts.extend(t_parts)
     return "".join(parts)
 
 
 def parse_sse_stream(lines: Iterable[Union[str, bytes]]) -> SSEResult:
-    """解析豆包 16.0.0 /chat/completion SSE 事件流（按 message_id 隔离并行候选回复）。"""
+    """解析豆包 16.0.0 /chat/completion SSE 事件流（含首包 STREAM_MSG_NOTIFY、thinking_block 与降级元数据）。"""
     result = SSEResult()
     chunks_by_mid: Dict[str, List[str]] = {}
+    thinking_by_mid: Dict[str, List[str]] = {}
     mid_order: List[str] = []
     last_stream_mid: str = "_default"
     current_event: Optional[str] = None
+    block_types: Dict[str, str] = {}
+    last_block_type: str = "text"
+
+    def _migrate_default_to(mid: str) -> None:
+        """首包 STREAM_MSG_NOTIFY 通常未携带 message_id，首条 STREAM_CHUNK 到达时将暂存的首字并入该 mid。"""
+        if mid == "_default":
+            return
+        if "_default" in chunks_by_mid:
+            pending = chunks_by_mid.pop("_default")
+            if "_default" in mid_order:
+                mid_order.remove("_default")
+            if mid not in chunks_by_mid:
+                chunks_by_mid[mid] = []
+                mid_order.append(mid)
+            chunks_by_mid[mid] = pending + chunks_by_mid[mid]
+        if "_default" in thinking_by_mid:
+            pending_th = thinking_by_mid.pop("_default")
+            thinking_by_mid[mid] = pending_th + thinking_by_mid.get(mid, [])
 
     def _append_chunk(mid: str, text: str) -> None:
         if mid not in chunks_by_mid:
             chunks_by_mid[mid] = []
             mid_order.append(mid)
         chunks_by_mid[mid].append(text)
+
+    def _append_thinking(mid: str, text: str) -> None:
+        thinking_by_mid.setdefault(mid, []).append(text)
+
+    def _merge_ext(ext: Any) -> None:
+        if not isinstance(ext, dict):
+            return
+        result.content_ext.update(ext)
+        if ext.get("model_id") is not None:
+            result.model_id = str(ext["model_id"])
+        if ext.get("is_pro") is not None:
+            result.is_pro = str(ext["is_pro"])
+        if ext.get("mode_downgrade_scene"):
+            result.mode_downgrade_scene = str(ext["mode_downgrade_scene"])
+        if ext.get("mode_downgrade_reason"):
+            result.mode_downgrade_reason = str(ext["mode_downgrade_reason"])
 
     for raw_line in lines:
         line = raw_line.decode("utf-8", errors="replace") if isinstance(raw_line, bytes) else raw_line
@@ -115,20 +246,62 @@ def parse_sse_stream(lines: Iterable[Union[str, bytes]]) -> SSEResult:
             if qlist and isinstance(qlist, list) and isinstance(qlist[0], dict):
                 if qlist[0].get("message_index") is not None:
                     result.last_message_index = int(qlist[0]["message_index"])
+        elif current_event == "STREAM_MSG_NOTIFY":
+            msg_obj = payload.get("message") if isinstance(payload.get("message"), dict) else {}
+            raw_mid = payload.get("message_id") or msg_obj.get("message_id") or msg_obj.get("id")
+            mid = str(raw_mid) if raw_mid else last_stream_mid
+            if raw_mid:
+                _migrate_default_to(mid)
+                last_stream_mid = mid
+                if not result.reply_message_id:
+                    result.reply_message_id = mid
+            content_obj = payload.get("content") if isinstance(payload.get("content"), dict) else {}
+            msg_content = msg_obj.get("content") if isinstance(msg_obj.get("content"), dict) else {}
+            _merge_ext(payload.get("ext"))
+            _merge_ext(content_obj.get("ext"))
+            _merge_ext(msg_obj.get("ext"))
+            for blocks in (msg_content.get("content_block"), content_obj.get("content_block")):
+                t_parts, th_parts, last_block_type = _extract_blocks(blocks, block_types, last_block_type)
+                for tp in t_parts:
+                    _append_chunk(mid, tp)
+                for thp in th_parts:
+                    _append_thinking(mid, thp)
         elif current_event == "CHUNK_DELTA":
+            th_delta = payload.get("thinking")
+            if th_delta:
+                _append_thinking(last_stream_mid, str(th_delta))
             delta = payload.get("text")
             if delta:
-                _append_chunk(last_stream_mid, str(delta))
+                bid = payload.get("block_id")
+                target = block_types.get(str(bid), last_block_type) if bid else last_block_type
+                if target == "thinking":
+                    _append_thinking(last_stream_mid, str(delta))
+                else:
+                    _append_chunk(last_stream_mid, str(delta))
         elif current_event == "STREAM_CHUNK":
-            mid = str(payload.get("message_id") or last_stream_mid)
+            raw_mid = payload.get("message_id")
+            mid = str(raw_mid) if raw_mid else last_stream_mid
+            if raw_mid:
+                _migrate_default_to(mid)
+                if not result.reply_message_id:
+                    result.reply_message_id = mid
             last_stream_mid = mid
-            if payload.get("message_id") and not result.reply_message_id:
-                result.reply_message_id = mid
             patch_ops = payload.get("patch_op")
             if isinstance(patch_ops, list):
-                extracted = _extract_text_from_patch_op(patch_ops)
-                if extracted:
-                    _append_chunk(mid, extracted)
+                for op in patch_ops:
+                    if not isinstance(op, dict):
+                        continue
+                    val = op.get("patch_value")
+                    if not isinstance(val, dict):
+                        continue
+                    _merge_ext(val.get("ext"))
+                    t_parts, th_parts, last_block_type = _extract_blocks(
+                        val.get("content_block"), block_types, last_block_type
+                    )
+                    for tp in t_parts:
+                        _append_chunk(mid, tp)
+                    for thp in th_parts:
+                        _append_thinking(mid, thp)
         elif current_event == "SSE_REPLY_END":
             result.finished = True
             attr = payload.get("msg_finish_attr") or {}
@@ -140,12 +313,18 @@ def parse_sse_stream(lines: Iterable[Union[str, bytes]]) -> SSEResult:
                 result.read_badge_count = int(attr["read_badge_count"])
             if attr.get("brief") and not result.brief:
                 result.brief = str(attr["brief"])
+            _merge_ext(payload.get("ext"))
         elif current_event == "STREAM_ERROR":
             result.error = json.dumps(payload, ensure_ascii=False)
 
     result.replies = {mid: "".join(parts) for mid, parts in chunks_by_mid.items()}
     primary_mid = result.reply_message_id if result.reply_message_id in result.replies else (mid_order[0] if mid_order else None)
     result.text = (result.replies.get(primary_mid, "") if primary_mid else "") or result.brief
+    if primary_mid and primary_mid in thinking_by_mid:
+        result.thinking = "".join(thinking_by_mid[primary_mid])
+    elif thinking_by_mid:
+        first_th_mid = next(iter(thinking_by_mid))
+        result.thinking = "".join(thinking_by_mid[first_th_mid])
     return result
 
 
@@ -488,28 +667,66 @@ class DouBaoChat:
         print(f"  {'✓' if ok else '⚠️'} dtrait/sinr: HTTP {response.status_code}{detail}")
         return ok
 
-    def report_thinkmode_memory(self) -> bool:
+    def report_thinkmode_memory(
+        self,
+        mode: str = "fast",
+        reasoning_effort: Optional[int] = None,
+        model_item_key: Optional[str] = None,
+        mode_id: Optional[str] = None,
+        agent_mode: Optional[int] = None,
+    ) -> bool:
         """步骤 4b: 伴随上报思考模式记忆 (/alice/slot/action_bar_v3/thinkmode_memory_report)。"""
+        cfg = resolve_chat_mode(
+            mode=mode,
+            reasoning_effort=reasoning_effort,
+            model_item_key=model_item_key,
+            mode_id=mode_id,
+            agent_mode=agent_mode,
+        )
         response = self.device.call_api(
             method="POST",
             url="/alice/slot/action_bar_v3/thinkmode_memory_report",
             body={
                 "conversation_source": 1,
                 "memory_item": {
-                    "model_reasoning_effort": 3,
-                    "agent_mode": 2,
+                    "model_reasoning_effort": cfg["reasoning_effort"],
+                    "agent_mode": cfg["agent_mode"],
                     "selection_mode": "model",
-                    "mode_id": "1",
-                    "model_item": {"item_id": "0", "model_item_key": "0"},
+                    "mode_id": cfg["mode_id"],
+                    "model_item": {
+                        "item_id": cfg["model_item_key"],
+                        "model_item_key": cfg["model_item_key"],
+                    },
                 },
                 "behavior_source": 2,
             },
         )
         return response.status_code == 200
 
-    def send_message(self, message_text: str, need_create_conversation: Optional[bool] = None) -> SSEResult:
-        """步骤 4: 发送消息并按 SSE 状态机流式解析响应 (/chat/completion)。"""
-        print(f"\n[步骤 4] 发送消息 (/chat/completion SSE): {message_text}")
+    def send_message(
+        self,
+        message_text: str,
+        need_create_conversation: Optional[bool] = None,
+        mode: str = "fast",
+        need_deep_think: Optional[int] = None,
+        reasoning_effort: Optional[int] = None,
+        model_item_key: Optional[str] = None,
+        mode_id: Optional[str] = None,
+        agent_mode: Optional[int] = None,
+    ) -> SSEResult:
+        """步骤 4: 发送消息并按 SSE 状态机流式解析响应 (/chat/completion)，支持 fast / deep / expert 模式。"""
+        cfg = resolve_chat_mode(
+            mode=mode,
+            need_deep_think=need_deep_think,
+            reasoning_effort=reasoning_effort,
+            model_item_key=model_item_key,
+            mode_id=mode_id,
+            agent_mode=agent_mode,
+        )
+        print(
+            f"\n[步骤 4] 发送消息 (/chat/completion SSE, mode={mode}, "
+            f"key={cfg['model_item_key']}, ndt={cfg['need_deep_think']}, effort={cfg['reasoning_effort']}): {message_text}"
+        )
 
         create_conv = (self.conversation_id is None) if need_create_conversation is None else need_create_conversation
         conv_id = self.conversation_id or str(int(time.time() * 1000000))[-18:]
@@ -526,12 +743,12 @@ class DouBaoChat:
                 "commerce_credit_config_enable": "0",
                 "send_message_scene": "keyboard",
                 "tts": "0",
-                "agent_mode": "2",
+                "agent_mode": str(cfg["agent_mode"]),
                 "is_app_background": "0",
                 "wiki": "2",
                 "create_time_ms": str(now_ms),
                 "media_player_business_scene": "",
-                "need_deep_think": "0",
+                "need_deep_think": str(cfg["need_deep_think"]),
                 "need_net_search": "0",
                 "media_search_type": "1",
                 "is_luna_installed": "0",
@@ -569,7 +786,7 @@ class DouBaoChat:
                 ],
             },
             "option": {
-                "agent_mode": 2,
+                "agent_mode": cfg["agent_mode"],
                 "is_replace": False,
                 "conversation_init_option": {
                     "need_ack_conversation": True,
@@ -587,18 +804,18 @@ class DouBaoChat:
                     "support_chunk_delta": True,
                 },
                 "aggregate_params": {
-                    "agent_mode": "2",
-                    "reasoning_effort": "3",
-                    "mode_id": "1",
-                    "model_item_key": "0",
+                    "agent_mode": str(cfg["agent_mode"]),
+                    "reasoning_effort": str(cfg["reasoning_effort"]),
+                    "mode_id": cfg["mode_id"],
+                    "model_item_key": cfg["model_item_key"],
                 },
                 "model_config": {
                     "additional_list": [],
                     "model_extra_params": {},
-                    "reasoning_effort": 3,
-                    "model_item_key": "0",
+                    "reasoning_effort": cfg["reasoning_effort"],
+                    "model_item_key": cfg["model_item_key"],
                 },
-                "need_deep_think": 0,
+                "need_deep_think": cfg["need_deep_think"],
                 "need_create_conversation": create_conv,
                 "message_from": 0,
                 "is_audio": False,
@@ -702,7 +919,14 @@ class DouBaoChat:
         if sse_result.error:
             print(f"  ✗ SSE 错误: {sse_result.error}")
         else:
-            print(f"  ✓ SSE 完成: events={sse_result.event_counts}")
+            extra_info = ""
+            if sse_result.mode_downgrade_scene:
+                extra_info += f", downgrade={sse_result.mode_downgrade_scene}"
+            if sse_result.model_id:
+                extra_info += f", model_id={sse_result.model_id}"
+            print(f"  ✓ SSE 完成: events={sse_result.event_counts}{extra_info}")
+            if sse_result.thinking:
+                print(f"  思考预览: {sse_result.thinking[:200]}")
             if sse_result.text:
                 print(f"  回复预览: {sse_result.text[:300]}")
 
@@ -793,10 +1017,21 @@ class DouBaoChat:
         print(f"  {'✓' if ok else '⚠️'} recent_conv: HTTP {response.status_code}")
         return ok
 
-    def chat(self, message: str, close_after: bool = True) -> SSEResult:
-        """执行完整的 16.0.0 对话闭环。"""
+    def chat(
+        self,
+        message: str,
+        close_after: bool = True,
+        mode: str = "fast",
+        need_deep_think: Optional[int] = None,
+        reasoning_effort: Optional[int] = None,
+        model_item_key: Optional[str] = None,
+        mode_id: Optional[str] = None,
+        agent_mode: Optional[int] = None,
+        skip_dtrait_sinr: bool = False,
+    ) -> SSEResult:
+        """执行完整的 16.0.0 对话闭环（支持 fast / deep / expert 模式）。"""
         print("=" * 80)
-        print("豆包 16.0.0 完整对话流程")
+        print(f"豆包 16.0.0 完整对话流程 (mode={mode})")
         print("=" * 80)
 
         self.get_bot_list()
@@ -808,10 +1043,25 @@ class DouBaoChat:
         # HAR 时序（entries 按 startedDateTime 升序）：#15 dtrait sinr 05:08:54.206
         # 在 #14 chat 05:08:55.247 之前约 1s，#13 thinkmode_memory_report 05:08:55.409 同期偏后。
         # 故顺序：sinr -> chat -> thinkmode。
-        self.report_dtrait_sinr()
+        if not skip_dtrait_sinr:
+            self.report_dtrait_sinr()
 
-        result = self.send_message(message)
-        self.report_thinkmode_memory()
+        result = self.send_message(
+            message,
+            mode=mode,
+            need_deep_think=need_deep_think,
+            reasoning_effort=reasoning_effort,
+            model_item_key=model_item_key,
+            mode_id=mode_id,
+            agent_mode=agent_mode,
+        )
+        self.report_thinkmode_memory(
+            mode=mode,
+            reasoning_effort=reasoning_effort,
+            model_item_key=model_item_key,
+            mode_id=mode_id,
+            agent_mode=agent_mode,
+        )
 
         if close_after:
             self.leave_conversation()
@@ -824,6 +1074,49 @@ class DouBaoChat:
         return result
 
 
+def main() -> int:
+    ap = argparse.ArgumentParser(description="豆包 16.0.0 完整对话 CLI（支持快速 / 深度思考 / 专家模式）")
+    ap.add_argument("--device-file", default="../data/devices/device_2187372535750112.json", help="设备 JSON 文件路径")
+    ap.add_argument("--sign-service", default="http://127.0.0.1:9999", help="unidbg 签名服务地址")
+    ap.add_argument("--proxy", default=None, help="出口代理（如 auto / socks5h://ip:port）")
+    ap.add_argument("--message", default="你好，请简单介绍一下你自己", help="发送的消息内容")
+    ap.add_argument("--mode", choices=sorted(CHAT_MODE_PRESETS.keys()), default="fast", help="对话模式：fast / deep / expert")
+    ap.add_argument("--need-deep-think", type=int, default=None, help="可选覆盖 need_deep_think")
+    ap.add_argument("--reasoning-effort", type=int, default=None, help="可选覆盖 reasoning_effort (3/4/5)")
+    ap.add_argument("--model-item-key", default=None, help="可选覆盖 model_item_key (0=快速, 3=专家)")
+    ap.add_argument("--mode-id", default=None, help="可选覆盖 mode_id")
+    ap.add_argument("--agent-mode", type=int, default=None, help="可选覆盖 agent_mode")
+    ap.add_argument("--skip-sinr", action="store_true", help="跳过 dtrait/sinr 上报")
+    ap.add_argument("--no-close", action="store_true", help="跳过离场/已读/刷新会话收尾步骤")
+    args = ap.parse_args()
+
+    dev = DouBaoDevice(device_file=args.device_file, sign_service=args.sign_service, proxy=args.proxy)
+    chat = DouBaoChat(dev)
+    res = chat.chat(
+        args.message,
+        close_after=not args.no_close,
+        mode=args.mode,
+        need_deep_think=args.need_deep_think,
+        reasoning_effort=args.reasoning_effort,
+        model_item_key=args.model_item_key,
+        mode_id=args.mode_id,
+        agent_mode=args.agent_mode,
+        skip_dtrait_sinr=args.skip_sinr,
+    )
+    print(json.dumps({
+        "finished": res.finished,
+        "error": res.error,
+        "conversation_id": res.conversation_id or chat.conversation_id,
+        "reply_message_id": res.reply_message_id,
+        "model_id": res.model_id,
+        "is_pro": res.is_pro,
+        "mode_downgrade_scene": res.mode_downgrade_scene,
+        "mode_downgrade_reason": res.mode_downgrade_reason,
+        "thinking": res.thinking,
+        "text": res.text,
+    }, ensure_ascii=False, indent=2))
+    return 0 if (res.finished and not res.error) else 1
+
+
 if __name__ == "__main__":
-    chat = DouBaoChat("../data/devices/device_2187372535750112.json")
-    chat.chat("你好，请简单介绍一下你自己")
+    raise SystemExit(main())
