@@ -227,6 +227,26 @@ BDInstallDtraitBizUtil.encryptDtraitWithType:23 timtout:<ms> path:"/passport/dtr
 
 有效 cert 模式载荷的本地生成条件仍未知；上述证伪已表明 476B 与真机 ~1188–1205B 的差值封闭在 `sub_1010610B8` 内部 VMP 与真机运行时上下文之间，当前证据不能证明单纯调用 `BDInstallDtraitBizUtil`、预热 `BDInstallGFManager`、注入 HAR 配置或补齐 unidbg 系统桩即可生成抓包形态的数据。**工程判定：停止针对 `sub_1004D2894` / `V36_CALL` / `BDInstallGFManager` 预热的补丁尝试**，生产代码保持 Badger `scene=23` 未达标恒返 501 的显式缺口契约；后续如继续，限于不生成或投递可用信任载荷的 emulator 控制流诊断，以及请求外壳的离线确定性测试。
 
+### 6.5 真机 Frida 17.16.4 与本地 unidbg 补充诊断（2026-12-22 实测）
+
+在 `iPhone12,1`（iOS 16.1.1，豆包 `16.3.0`，隐身版 Frida `17.16.4`）与本地 `16.0.0` unidbg 上进一步对照，定位出此前 `476B` 与 `5000ms` 超时的 5 处直接控制流缺口：
+
+1. **真机实际调用链与上下文形态**：`UcKmLDIQJOfnwibvJ7Gb0YFj0X74` / `HwDLUgiDdcaDRdJzDMmv52P4ddgd` 在 `16.3.0` 与 `16.0.0` 符号一致；真机自然触发 `scene=23` 时传入 `collectMode=3`（`triggerStage="periodic_first"`、`collectStage="collect_pre"`、`needAsync=true`），顺序执行 `+p_b_init` → `+heB1Baq2esRZogpPcQ37V7xkc`（4 个子采集器 `sjPhdAtFyxb5yL1I` / `LQANVFgxrN6yFczqNrZNq` / `GLYJSDBdjZPCg3lqWk` / `r6PC3ddfhc8enga35Q1H4weM7T`，均查询 `+disabledFeatures`）→ `+v8tuGDFTfqvixK1FzegDS:completion:` → `+p_genChallenge:value:challengeKey:`，回调产出 `1300B`（base64 1736B），全程 0 次调用 `BDInstallGFManager` / `CJPayISecEngimaImpl` / `SecKeyEncrypt`。
+2. **`Documents/bbox_acc/` 黑盒存储初始化**：`+p_b_init` 启动时读写 `Documents/bbox_acc/{bbox_store_rk.bin(48B), bbox_store_dindp.dat(16384B, CL\x01\x00), bbox_store_dbound.dat(16384B, CL\x01\x00)}`；unidbg 沙盒此前无 `Documents/` 导致 `si: invalid path → si: end(-1)`，补建目录后恢复为 `si: new rtk → si: end(0)` 并生成 48B `bbox_store_rk.bin`（但两个 `.dat` 仍为 `0B`）。
+3. **后台全量采集线程崩溃链路（`collectMode=3`）**：unidbg 切到 `collectMode=3` 后会拉起 `BsdThread (Grace+0x100529960)`，原代码依次在三处中断导致主线程白等 `timeout=5000ms`：① iOS 7.1 `Security` 内置 `_SecItemDelete+0xb4` 空指针；② `__DATA_CONST` 槽位 `0x11dd275d0`（`_kSecAttrAccessControl`）为空导致 `0x112cf7ea4` 崩溃；③ `_SecAccessControlCreateWithFlags` 返回 `NULL` 导致 `0x112cf7efc` 构造 `NSDictionary` 抛 `NSInvalidArgumentException` 后 `abort`。
+4. **补齐 P-256 ECDSA 桩后的实测上限**：在离线测试中补齐上述目录、空 `_kSec*` 槽、`SecItem*` 接管及 P-256 ECDSA（`SecKeyCreateRandomKey` / `CopyPublicKey` / `CopyExternalRepresentation(65B)` / `CreateSignature(70B DER)`）后，`collectMode=3` 耗时从 `5596ms` 降至 `743ms`（二次 `63ms`），0 崩溃、`isFinishFullCollect=1`、`errMsg=null`、`challengeKey=1793754175`，但解码载荷稳定在 **`509–510B`**（仍远小于真机 `1205–1300B`）。
+5. **剩余 ~700B 差值归因**：`bbox_store_dindp.dat` / `bbox_store_dbound.dat` 在 unidbg 中仍为 `0B`（未落盘 16KB 结构），且 4 个子采集器采集的系统硬件/网络接口/dyld/UIKit/运营商/传感器特征在 iOS 7.1 模拟环境下大面积为空，压缩后体积与真机仍存在显著结构差异。因此维持 6.4 止损契约不变。
+
+### 6.6 `fid=1005` / `1003` / `1016` 根因修复与完整 iPhone 画像落地（2026-12-24 实测）
+
+在 `GraceIpaEngine.java` 与 `BadgerCollectMode3DiagTest.java` 中通过 `InterruptHook` + `EventMemHook` 崩点定位与真机核对，完成 `collectMode=3` 全链路打通，解码载荷从 `579B`（degraded）提升至 **`1277–1279B`**（与真机 `1205–1300B` 对齐，`isFinish=1`、`valid=true`）：
+
+1. **`fid=1005` 崩溃根因与修复（`Grace+0x10052500c`）**：`0x100ff1aec` 在 VMP 内通过 `+0x102A330` 混淆完整性表检查系统函数；unidbg iOS 7.1 `Security` 缺失 `_SecKeyCreateRandomKey`（`0x11cd9b6b0`）与 `_SecKeyCopyPublicKey`（`0x11cd9b6b8`）导致槽位留 0，运行时减 `0x102A330` 解引用 `0xfffffffffefd5cd0` 崩溃。补齐 4 个混淆槽位（含 `+0x23453C` 表 `0x120b31050`/`0x120b31058`）指向 `Security.framework` 原生干净函数，并移除 `_sysctl` HookZz inline hook 后，`0x100ff1aec` 全部 8 项检查归 0，0 崩溃，`isFinishFullCollect=1`。
+2. **`fid=1003` 脱敏**：通过 `ARMSvcMemory.svcMap` 拦截 `_dyld_image_count`/`name`/`header`/`vmaddr_slide` 过滤非系统镜像（`CydiaSubstrate`/`HookZz` 等）使 `1003.11=""`；自定义 `ARM64SyscallHandler` 对容器外 `access(..., W_OK)` 返回 `EACCES` 使 `1003.8="-1"`。
+3. **`fid=1016`（`"f miss"`）真机确认**：两台真机全盘均无 `Grace.app/bd_config.bin`，`"err":{"1016":"f miss"}` 属于 App Store 原版真机真实行为，不伪造该文件。
+4. **原生 ARM64 `btd_jsonStringEncoded` 与完整 iPhone 12 画像**：用调用 Foundation `NSJSONSerialization` 的线程安全 ARM64 stub 替换原写死 `"{}"` 的 `btd_jsonStringEncoded`；补齐 `iPhone13,2`/`D53gAP`/6 核/4GB/128GB APFS `statfs64`、`TTNetworkManager` 外部绑定槽 `0x11f69b170`（`fid=21`）、`fid=32` 13 组 60Hz 加速度计/陀螺仪样本、`disabledFeatures=["3001"]`、`Documents/bbox_acc` 与 `Carrier Bundles/Overlay` 4 个运营商 plist，并在 `generateBadgerPayload` 切换 `collectMode=3` 预热链路。
+5. **实测结果**：`BadgerCollectMode3DiagTest` 实测首轮 `~1280ms` / 次轮 `~600ms`，生产入口 `generateBadgerPayload(...)` 返回 `valid=true`、`decodedLen=1277–1279B`、`err=null`。
+
 ---
 
 ## 7. 未知点与限制
