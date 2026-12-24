@@ -1,0 +1,987 @@
+#!/usr/bin/env python3
+"""
+豆包 16.0.0 设备管理器与通用签名请求客户端
+
+对齐真机抓包 api-normal.doubao.com_2026_12_09_13_09_33.har 与 Java 侧 DoubaoV16RequestSupport：
+- 统一使用 api-normal.doubao.com（可按需覆盖）
+- 规范化 Query 编码（App Store -> App%20Store，无重复 ?）
+- 签名与发送使用完全一致的原始字节（修复 JSON 空格差异及 ttEncrypt 密文未参与签名的缺陷）
+- 自动携带 Cookie（install_id / device_token / 可选登录态）并透传给 /api/gorgon/sign
+- 支持 SSE 流式响应（stream=True）
+"""
+
+import base64
+import hashlib
+import json
+import os
+import re
+import secrets
+import time
+import urllib.parse
+from typing import Any, Dict, Optional, Union
+
+import requests
+
+DEFAULT_BASE_URL = "https://api-normal.doubao.com"
+DEFAULT_BOT_ID = "7234781073513644036"
+
+# 巨量 IP 动态代理取 IP 接口（trade_no/sign 为账号凭据；接口证书域名为 bd.juliangip.com，
+# 与主机名不匹配，取 IP 时必须 verify=False）。pt=2 为 socks5，TTL 约 50 秒，须启动时现取。
+JULIANG_PROXY_API_URL = (
+    "https://v2.api.juliangip.com/company/dynamic/getips"
+    "?auto_white=1&filter=1&num=1&pt=2&result_type=text&split=1"
+    "&trade_no=2657264786002268&sign=f3d5194f928d65925f4af6905b1b721b"
+)
+_PROXY_SOCKS_RE = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}:\d{2,5}$")
+
+
+def fetch_socks5_proxy(api_url: str = JULIANG_PROXY_API_URL, timeout: int = 20) -> str:
+    """向巨量 IP 接口取一个新 SOCKS5 出口，返回 ``socks5h://ip:port``。
+
+    接口证书与主机名不匹配（CN=bd.juliangip.com），故 verify=False；
+    该 IP TTL 仅约 50 秒，返回值应立即用于建连。
+    """
+    resp = requests.get(api_url, timeout=timeout, verify=False)
+    resp.raise_for_status()
+    text = resp.text.strip()
+    m = _PROXY_SOCKS_RE.search(text)
+    if not m:
+        raise RuntimeError(f"取 IP 失败，巨量接口返回: {text[:200]!r}")
+    return f"socks5h://{m.group(0)}"
+
+
+def resolve_proxy(proxy: Optional[str]) -> Optional[str]:
+    """把 --proxy 参数归一化为 requests 可用的代理 URL。
+
+    - None/空 → None（直连）
+    - ``getips?...`` 巨量取 IP 链接（或 juliangip.com 域名）→ 现取一个新 IP
+    - ``ip:port`` → 补 ``socks5h://`` 前缀
+    - 已带 scheme 的完整代理 URL 原样返回
+    """
+    if not proxy:
+        return None
+    p = proxy.strip()
+    if p in ("auto", "juliang", "巨量"):
+        return fetch_socks5_proxy()
+    if "getips" in p or "juliangip.com" in p:
+        return fetch_socks5_proxy(p if "://" in p else f"https://{p}")
+    if _PROXY_SOCKS_RE.match(p):
+        return f"socks5h://{p}"
+    return p
+
+V16_BUILD_META = {
+    "aid": "482431",
+    "app_name": "nova_ai",
+    "app_version": "16.0.0",
+    "version_name": "16.0.0",
+    "version_code": "16.0.0",
+    "build_number": "16000047",
+    "update_version_code": "16000047",
+    "channel": "App Store",
+    "sdk_version": "2",
+    "passport_sdk_version": "5.19.0",
+    "passport_sdk_settings": "device_transfer_s_0,device_transfer_ab_0",
+    "bd_turing_sdk_version": "4.0.2",
+    "flow_git_commit_id": "0106aa389b24b896b9f0f8b3d1148682c03ae4e0",
+    "flow_build_job_id": "978353881",
+    "flow_build_branch": "release/261123",
+    "flow_process_id": "23848",
+    "flow_process_name": "Grace",
+    "flow_app_variant": "doubao",
+    "device_type": "iPhone13,2",
+    "os_version": "16.1.1",
+    "screen_width": "390.0",
+    "screen_height": "844.0",
+}
+
+
+def new_trace_id() -> str:
+    """生成 W3C traceparent 格式 x-tt-trace-id：00-{32hex}-{16hex}-01"""
+    return f"00-{secrets.token_hex(16)}-{secrets.token_hex(8)}-01"
+
+
+def build_url_with_params(base_url: str, params: Dict[str, Any]) -> str:
+    """安全合并 URL 已有 query 与附加参数，使用 %20 编码空格，避免重复 ?。"""
+    split = urllib.parse.urlsplit(base_url)
+    merged = dict(urllib.parse.parse_qsl(split.query, keep_blank_values=True))
+    for k, v in params.items():
+        merged[str(k)] = "" if v is None else str(v)
+    encoded_query = urllib.parse.urlencode(merged, quote_via=urllib.parse.quote)
+    return urllib.parse.urlunsplit((split.scheme, split.netloc, split.path, encoded_query, split.fragment))
+
+
+class DouBaoDevice:
+    """豆包 16.0.0 设备管理器（支持从文件或字典初始化）。"""
+
+    def __init__(
+        self,
+        device_file: Optional[str] = None,
+        sign_service: str = "http://127.0.0.1:9999",
+        device_info: Optional[Dict[str, Any]] = None,
+        base_url: str = DEFAULT_BASE_URL,
+        proxy: Optional[str] = None,
+        bd_ticket_guard_from_sign_service: bool = False,
+    ):
+        # bd-ticket-guard 材料取材开关：默认关闭。签名服当前无 App Attest 原生路径
+        # （见 BdTicketGuardController 的 501 缺口契约），开启也只会拿到 available=false。
+        self.bd_ticket_guard_from_sign_service = bd_ticket_guard_from_sign_service
+        self._bd_ticket_guard_unavailable = False
+        self.sign_service = sign_service.rstrip("/")
+        self.base_url = base_url.rstrip("/")
+        self.session = requests.Session()
+        # 本地签名服务不得走代理；其余外网请求走代理（TTL 短时现取，见 resolve_proxy）
+        self.session.trust_env = False
+        self.proxy = resolve_proxy(proxy or os.environ.get("DOUBAO_PROXY"))
+        if self.proxy:
+            self.session.proxies = {"http": self.proxy, "https": self.proxy}
+
+        if device_info is not None:
+            self.device_info = dict(device_info)
+        elif device_file is not None:
+            with open(device_file, "r", encoding="utf-8") as f:
+                self.device_info = json.load(f)
+        else:
+            self.device_info = {}
+
+        self.device_id = str(self.device_info.get("device_id", "") or "")
+        self.install_id = str(self.device_info.get("install_id", "") or "")
+        self.device_token = str(self.device_info.get("device_token", "") or "")
+        self.klink_egdi = str(self.device_info.get("klink_egdi", "") or "")
+        self.cookie = str(self.device_info.get("cookie", "") or "")
+        self.odin_tt = str(self.device_info.get("odin_tt", "") or "")
+        self.odin_tt_v2 = str(self.device_info.get("odin_tt_v2", "") or "")
+        self.ttreq = str(self.device_info.get("ttreq", "") or "")
+        self.uid = str(self.device_info.get("uid", "") or "")
+        self.sec_user_id = str(self.device_info.get("sec_user_id", "") or "")
+        self.mobile = str(self.device_info.get("mobile", "") or "")
+        self.x_tt_token = str(self.device_info.get("x_tt_token", "") or "")
+        self.user_is_login = str(
+            self.device_info.get("user_is_login")
+            or ("1" if (self.uid or self.x_tt_token) else "0")
+        )
+        self.device_type = str(self.device_info.get("device_type") or V16_BUILD_META["device_type"])
+        self.os_version = str(self.device_info.get("os_version") or V16_BUILD_META["os_version"])
+        self.screen_width = str(self.device_info.get("screen_width") or V16_BUILD_META["screen_width"])
+        self.screen_height = str(self.device_info.get("screen_height") or V16_BUILD_META["screen_height"])
+        self.dtrait_pk1 = self.device_info.get("dtrait_pk1")
+        self.dtrait_pk2 = self.device_info.get("dtrait_pk2")
+        self.dtrait_pk1_version = str(self.device_info.get("dtrait_pk1_version") or "")
+        self.dtrait_pk2_version = str(self.device_info.get("dtrait_pk2_version") or "")
+        self.badger_payload_data = self.device_info.get("badger_payload_data")
+        # signal 由签名服 dtrait/generate 响应的原生回调真实值填入，用作 sinr 的 badger_signal。
+        # 0 表示尚未生成或未保存。
+        self.badger_signal: int = int(self.device_info.get("badger_signal") or 0)
+        # x-ss-cookie 早期阶段标记：全新设备冷注册响应即下发 odin_tt 时，log_settings/
+        # app_alert_check/app_log batch#1 仍须走 HAR #141/#120/#114 的
+        # install_id; odin_tt_v2; ttreq 分支（延至 arithmetics 刷新 odin_tt 后再清除）。
+        self.xss_early_stage = bool(self.device_info.get("xss_early_stage"))
+
+        if self.device_id:
+            print(f"✓ 设备已加载: device_id={self.device_id}, install_id={self.install_id}")
+
+    # Cookie 四件套的跟踪键：结构化字段为权威来源，cookie 长串仅作回填/补充。
+    _COOKIE_TRACKED_KEYS = ("odin_tt", "odin_tt_v2", "install_id", "ttreq")
+    # 登录态/Passport 常见 Cookie 键（随 sms_login / send_code 下发并需原样保序透传）
+    _AUTH_COOKIE_KEYS = (
+        "sessionid",
+        "sessionid_ss",
+        "sid_tt",
+        "uid_tt",
+        "uid_tt_ss",
+        "sid_guard",
+        "d_ticket",
+        "multi_sids",
+        "n_mh",
+        "session_tlb_tag",
+        "passport_mfa_token",
+        "passport_csrf_token",
+        "passport_csrf_token_default",
+        "is_staff_user",
+        "has_biz_token",
+        "store-region",
+        "store-region-src",
+    )
+    _SESSION_INDICATOR_KEYS = ("sessionid", "sessionid_ss", "sid_tt", "uid_tt", "uid_tt_ss")
+
+    @property
+    def is_logged_in(self) -> bool:
+        """判定当前设备是否处于账号登录态（支持 uid / x-tt-token / session Cookie 任一命中）。"""
+        if self.user_is_login == "1" or bool(self.uid) or bool(self.x_tt_token):
+            return True
+        if self.cookie:
+            for item in self.cookie.split(";"):
+                item = item.strip()
+                if "=" not in item:
+                    continue
+                k, v = item.split("=", 1)
+                if k.strip() in self._SESSION_INDICATOR_KEYS and v.strip():
+                    return True
+        return False
+
+    @staticmethod
+    def _extract_set_cookie_pairs(resp) -> Dict[str, str]:
+        """从响应 CookieJar 与原始 Set-Cookie 头提取所有非空键值（同名后值覆盖前值）。"""
+        found: Dict[str, str] = {}
+        # 1) 原始 Set-Cookie 头（先解析，保证多 Set-Cookie 头不丢，同名后者覆盖前者）
+        raw_headers = getattr(resp, "headers", None)
+        set_cookie_list = []
+        raw_obj = getattr(resp, "raw", None)
+        raw_orig = getattr(raw_obj, "headers", None)
+        if raw_orig is not None and hasattr(raw_orig, "getlist"):
+            set_cookie_list = [s for s in raw_orig.getlist("Set-Cookie") if s]
+        elif raw_headers is not None and hasattr(raw_headers, "get"):
+            raw_sc = raw_headers.get("Set-Cookie") or raw_headers.get("set-cookie") or ""
+            if raw_sc:
+                # 处理 urllib3 逗号拼接的多条 Set-Cookie，跳过 Expires=Tue, 22-Jun-2027 中的逗号
+                set_cookie_list = re.split(
+                    r",\s*(?=[A-Za-z0-9_.-]+=)",
+                    raw_sc,
+                )
+        for line in set_cookie_list:
+            first = line.split(";", 1)[0].strip()
+            if "=" not in first:
+                continue
+            k, v = first.split("=", 1)
+            k = k.strip()
+            v = v.strip()
+            if not k:
+                continue
+            # Max-Age=0 或空值视为清 Cookie，不写入
+            if not v or re.search(r"(?:^|;\s*)max-age\s*=\s*0(?:\s*;|$)", line, re.I):
+                found.pop(k, None)
+                continue
+            found[k] = v
+
+        # 2) CookieJar 兜底（覆盖缺失项）
+        jar = getattr(resp, "cookies", None)
+        if jar is not None:
+            try:
+                for c in jar:
+                    cname = getattr(c, "name", None)
+                    cval = getattr(c, "value", None)
+                    if cname and cval:
+                        found[str(cname)] = str(cval)
+            except TypeError:
+                if hasattr(jar, "get"):
+                    for name in (*DouBaoDevice._COOKIE_TRACKED_KEYS, *DouBaoDevice._AUTH_COOKIE_KEYS):
+                        val = jar.get(name)
+                        if val:
+                            found[name] = str(val)
+        return found
+
+    @staticmethod
+    def _find_header_ignore_case(headers, target: str) -> str:
+        if not headers or not hasattr(headers, "items"):
+            return ""
+        target_low = target.lower()
+        for k, v in headers.items():
+            if k and str(k).lower() == target_low and v:
+                return str(v).strip()
+        return ""
+
+    def _merge_cookies_into_string(self, updates: Dict[str, str]) -> str:
+        """按原有顺序就地更新 self.cookie 中的键值，并把新增键值追加在末尾。"""
+        ordered = []
+        seen = set()
+        if self.cookie:
+            for item in self.cookie.split(";"):
+                item = item.strip()
+                if not item:
+                    continue
+                if "=" in item:
+                    k, v = item.split("=", 1)
+                    k = k.strip()
+                    v = v.strip()
+                    if k in updates:
+                        ordered.append((k, updates[k]))
+                    else:
+                        ordered.append((k, v))
+                    seen.add(k)
+                else:
+                    ordered.append((None, item))
+        for k, v in updates.items():
+            if k not in seen and v:
+                ordered.append((k, v))
+                seen.add(k)
+        return "; ".join(f"{k}={v}" if k is not None else v for k, v in ordered)
+
+    def sync_cookies_from_response(self, resp, persist_file: Optional[str] = None) -> Dict[str, str]:
+        """从响应 Set-Cookie 与响应头同步四件套、登录态 Cookie 及 x-tt-token 到设备对象。
+
+        HAR #146 device_register 下发 odin_tt_v2/install_id/ttreq，#100 下发 odin_tt；
+        /passport/mobile/send_code/v1/ 下发 passport_csrf_token；
+        /passport/mobile/sms_login/ 下发 sessionid/sid_tt/uid_tt/sid_guard/d_ticket 等登录
+        Cookie 与 X-Tt-Token 响应头。统一在此捕获并回写 self.cookie / self.device_info。
+        """
+        updated: Dict[str, str] = {}
+        auth_updates: Dict[str, str] = {}
+        token_updated = False
+        try:
+            all_cookies = self._extract_set_cookie_pairs(resp)
+            for name in self._COOKIE_TRACKED_KEYS:
+                if name in all_cookies and all_cookies[name]:
+                    updated[name] = all_cookies[name]
+            for name in self._AUTH_COOKIE_KEYS:
+                if name in all_cookies and all_cookies[name]:
+                    auth_updates[name] = all_cookies[name]
+                    updated[name] = all_cookies[name]
+
+            raw_headers = getattr(resp, "headers", None)
+            x_tt_token = self._find_header_ignore_case(raw_headers, "x-tt-token")
+            if x_tt_token:
+                self.x_tt_token = x_tt_token
+                self.device_info["x_tt_token"] = x_tt_token
+                token_updated = True
+            for hdr_name, field_name in (
+                ("x-tt-token-sign", "x_tt_token_sign"),
+                ("x-tt-token-supplement", "x_tt_token_supplement"),
+            ):
+                hv = self._find_header_ignore_case(raw_headers, hdr_name)
+                if hv:
+                    self.device_info[field_name] = hv
+        except Exception:
+            pass
+
+        for name in self._COOKIE_TRACKED_KEYS:
+            val = updated.get(name)
+            if not val:
+                continue
+            self._set_structured_cookie_value(name, val)
+            self.device_info[name] = val
+
+        if auth_updates:
+            self.cookie = self._merge_cookies_into_string(auth_updates)
+            if any(k in auth_updates for k in self._SESSION_INDICATOR_KEYS):
+                self.user_is_login = "1"
+                self.device_info["user_is_login"] = "1"
+
+        if updated:
+            # 结构化字段与登录态 Cookie 已刷新：重建 cookie 长串，避免旧脏串继续被优先发送
+            rebuilt = self.build_cookie_header()
+            if rebuilt:
+                self.cookie = rebuilt
+                self.device_info["cookie"] = rebuilt
+
+        if (updated or token_updated) and persist_file:
+            self.save_device_file(persist_file)
+        return updated
+
+    def save_device_file(self, path: str) -> str:
+        """将当前设备与登录态完整持久化到 JSON 文件。"""
+        info = dict(self.device_info)
+        for field in (
+            "device_id",
+            "install_id",
+            "device_token",
+            "klink_egdi",
+            "odin_tt",
+            "odin_tt_v2",
+            "ttreq",
+            "uid",
+            "sec_user_id",
+            "mobile",
+            "x_tt_token",
+            "user_is_login",
+        ):
+            val = getattr(self, field, "")
+            if val:
+                info[field] = val
+        rebuilt = self.build_cookie_header()
+        if rebuilt:
+            self.cookie = rebuilt
+            info["cookie"] = rebuilt
+        self.device_info = info
+        parent = os.path.dirname(os.path.abspath(path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(info, f, ensure_ascii=False, indent=2)
+        return path
+
+    def apply_login_state(
+        self,
+        resp,
+        resp_json: Optional[Dict[str, Any]] = None,
+        mobile: Optional[str] = None,
+        persist_file: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """从登录响应（/passport/mobile/sms_login/ 等）同步账号态、Cookie 与 x-tt-token。"""
+        synced_cookies = self.sync_cookies_from_response(resp)
+        if resp_json is None:
+            try:
+                resp_json = resp.json()
+            except Exception:
+                resp_json = {}
+        data = resp_json.get("data") if isinstance(resp_json, dict) else None
+        if isinstance(data, dict):
+            uid = str(data.get("user_id_str") or data.get("user_id") or "").strip()
+            sec_uid = str(data.get("sec_user_id") or "").strip()
+            if uid and uid != "0":
+                self.uid = uid
+                self.device_info["uid"] = uid
+                self.user_is_login = "1"
+                self.device_info["user_is_login"] = "1"
+            if sec_uid:
+                self.sec_user_id = sec_uid
+                self.device_info["sec_user_id"] = sec_uid
+            if data.get("name"):
+                self.device_info["account_name"] = str(data["name"])
+            if data.get("country_code") is not None:
+                self.device_info["country_code"] = data["country_code"]
+            if data.get("mobile"):
+                self.device_info["masked_mobile"] = str(data["mobile"])
+        if mobile:
+            self.mobile = mobile
+            self.device_info["mobile"] = mobile
+        if self.is_logged_in:
+            self.user_is_login = "1"
+            self.device_info["user_is_login"] = "1"
+        if persist_file:
+            self.save_device_file(persist_file)
+        return {
+            "uid": self.uid,
+            "sec_user_id": self.sec_user_id,
+            "user_is_login": self.user_is_login,
+            "has_x_tt_token": bool(self.x_tt_token),
+            "synced_cookies": sorted(synced_cookies.keys()),
+        }
+
+    def _structured_cookie_value(self, key: str) -> str:
+        return {
+            "odin_tt": self.odin_tt,
+            "odin_tt_v2": self.odin_tt_v2,
+            "install_id": self.install_id,
+            "ttreq": self.ttreq,
+        }.get(key, "")
+
+    def _set_structured_cookie_value(self, key: str, value: str) -> None:
+        if key == "odin_tt":
+            self.odin_tt = value
+        elif key == "odin_tt_v2":
+            self.odin_tt_v2 = value
+        elif key == "ttreq":
+            self.ttreq = value
+        elif key == "install_id":
+            self.install_id = value
+
+    def build_cookie_header(self, include_device_token: bool = False) -> str:
+        """组装 Cookie：结构化字段优先，cookie 长串只补充未跟踪键并回填空缺。
+
+        脏 cookie 判定：四件套中同一值被 ≥2 个键共用（如 odin_tt/odin_tt_v2/
+        install_id/ttreq 全填同一个 128 位串），或与结构化字段冲突——该键的
+        长串值直接丢弃、改用结构化值，绝不让脏值参与签名与发送。结构化字段
+        为空时才从长串回填（且须非脏值）。
+
+        HAR 16.0.0 全量 147 条实证：真机 Cookie 从不携带 device_token（0/147），
+        因此默认 include_device_token=False。
+        """
+        parsed = []  # (key, value) 保序，键缺失时 key=None
+        if self.cookie:
+            for item in self.cookie.split(";"):
+                item = item.strip()
+                if not item:
+                    continue
+                if "=" in item:
+                    k, v = item.split("=", 1)
+                    parsed.append((k.strip(), v.strip()))
+                else:
+                    parsed.append((None, item))
+
+        tracked_in_cookie = {k: v for k, v in parsed if k in self._COOKIE_TRACKED_KEYS and v}
+        # 同一值被多个四件套键共用 => 脏值
+        by_value: Dict[str, list] = {}
+        for k, v in tracked_in_cookie.items():
+            by_value.setdefault(v, []).append(k)
+        dirty_values = {v for v, ks in by_value.items() if len(ks) >= 2}
+
+        def _is_dirty(k: str, v: str) -> bool:
+            if v in dirty_values:
+                return True
+            structured = self._structured_cookie_value(k)
+            return bool(structured) and structured != v
+
+        parts = []
+        existing_keys = set()
+        changed = False
+        for k, v in parsed:
+            if k is None:
+                parts.append(v)
+                continue
+            if k in self._COOKIE_TRACKED_KEYS:
+                structured = self._structured_cookie_value(k)
+                if _is_dirty(k, v):
+                    changed = True
+                    if not structured:
+                        continue  # 脏值且无结构化来源：整键丢弃，不回填
+                    parts.append(f"{k}={structured}")
+                elif structured:
+                    if structured != v:
+                        changed = True
+                    parts.append(f"{k}={structured}")
+                else:
+                    self._set_structured_cookie_value(k, v)
+                    parts.append(f"{k}={v}")
+            else:
+                parts.append(f"{k}={v}")
+            existing_keys.add(k)
+
+        # 结构化四件套若不在长串中，按 HAR 16.0.0 顺序补齐（odin_tt_v2; install_id; ttreq; odin_tt）
+        for k in ("odin_tt_v2", "install_id", "ttreq", "odin_tt"):
+            structured = self._structured_cookie_value(k)
+            if structured and k not in existing_keys and k not in tracked_in_cookie:
+                # 长串中存在但已被判脏的键上已用结构化值回填（existing_keys 已含），此处仅补未出现的键
+                if k not in {kk for kk, _ in parsed if kk}:
+                    parts.append(f"{k}={structured}")
+                    existing_keys.add(k)
+
+        if self.install_id and "install_id" not in existing_keys:
+            parts.append(f"install_id={self.install_id}")
+            existing_keys.add("install_id")
+        if include_device_token and self.device_token and "device_token" not in existing_keys:
+            parts.append(f"device_token={self.device_token}")
+            existing_keys.add("device_token")
+
+        result = "; ".join(parts)
+        if changed:
+            # 脏 cookie 就地修复，后续保存/签名不再复用脏串
+            self.cookie = result
+            self.device_info["cookie"] = result
+        return result
+
+    def _build_xss_cookie_header(self, is_chat_completion: bool = False) -> str:
+        """构建 x-ss-cookie（对齐 HAR 16.0.0）。
+
+        - /chat/completion：odin_tt + odin_tt_v2 + install_id + ttreq（已有项）
+        - 其余 .doubao.com 接口：已有 odin_tt 时发 odin_tt=...（HAR #67~#26）；
+          尚无 odin_tt（注册刚完成阶段，HAR #141/#120/#114）时发 install_id; odin_tt_v2; ttreq。
+          全新设备冷注册即下发 odin_tt 时置 xss_early_stage=True 强制走早期分支，直到
+          arithmetics 刷新 odin_tt（HAR #100）后由调用方清除，避免 _build_xss_cookie_header
+          因 odin_tt 非空提前切到 odin_tt=... 而与 HAR #141/#120/#114 不一致。
+        """
+        if is_chat_completion:
+            xss_parts = []
+            if self.odin_tt:
+                xss_parts.append(f"odin_tt={self.odin_tt}")
+            if self.odin_tt_v2:
+                xss_parts.append(f"odin_tt_v2={self.odin_tt_v2}")
+            if self.install_id:
+                xss_parts.append(f"install_id={self.install_id}")
+            if self.ttreq:
+                xss_parts.append(f"ttreq={self.ttreq}")
+            return "; ".join(xss_parts)
+        if self.odin_tt and not getattr(self, "xss_early_stage", False):
+            return f"odin_tt={self.odin_tt}"
+        early_parts = []
+        if self.install_id:
+            early_parts.append(f"install_id={self.install_id}")
+        if self.odin_tt_v2:
+            early_parts.append(f"odin_tt_v2={self.odin_tt_v2}")
+        if self.ttreq:
+            early_parts.append(f"ttreq={self.ttreq}")
+        return "; ".join(early_parts)
+
+    def generate_sign(self, url: str, body_bytes: bytes = b"", cookie: Optional[str] = None) -> Dict[str, str]:
+        """调用本地 unidbg /api/gorgon/sign，按原始线上字节与 Cookie 生成签名头。"""
+        sign_params: Dict[str, str] = {"url": url}
+        if cookie:
+            sign_params["cookie"] = cookie
+        resp = requests.post(
+            f"{self.sign_service}/api/gorgon/sign",
+            params=sign_params,
+            data=body_bytes,
+            headers={"Content-Type": "application/octet-stream"},
+            timeout=10,
+        )
+        if resp.status_code != 200:
+            raise RuntimeError(f"签名失败: HTTP {resp.status_code} {resp.text[:200]}")
+        return resp.json()
+
+    def tc_encrypt(self, data: Union[str, bytes], gzip_payload: bool = True) -> bytes:
+        """调用本地 unidbg /api/tt-encrypt/tc-encrypt 生成 16.0.0 tc 帧。
+
+        真机 16.0.0 的所有 tc 请求体在进入 AES 信封前都先做 GZIP（HAR 20 条 tc 帧全部以
+        1f8b 开头），因此默认 gzip_payload=True；服务端对未压缩的 JSON 信封会返回
+        {"message":"error data"}。
+        """
+        payload = data.encode("utf-8") if isinstance(data, str) else data
+        resp = requests.post(
+            f"{self.sign_service}/api/tt-encrypt/tc-encrypt",
+            params={"gzip": "true"} if gzip_payload else None,
+            data=payload,
+            headers={"Content-Type": "application/octet-stream"},
+            timeout=10,
+        )
+        if resp.status_code != 200:
+            raise RuntimeError(f"TC 加密失败: HTTP {resp.status_code} {resp.text[:200]}")
+        encrypted_b64 = resp.text.strip().strip('"')
+        return base64.b64decode(encrypted_b64)
+
+    def build_common_params(self) -> Dict[str, str]:
+        """构建对齐 HAR 16.0.0 的通用 Query 参数。"""
+        return {
+            "device_id": self.device_id,
+            "iid": self.install_id,
+            "aid": V16_BUILD_META["aid"],
+            "app_name": V16_BUILD_META["app_name"],
+            "app_version": V16_BUILD_META["app_version"],
+            "version_name": V16_BUILD_META["version_name"],
+            "version_code": V16_BUILD_META["version_code"],
+            "build_number": V16_BUILD_META["build_number"],
+            "update_version_code": V16_BUILD_META["update_version_code"],
+            "doubao_update_version_code": V16_BUILD_META["update_version_code"],
+            "device_type": self.device_type,
+            "doubao_device_type": self.device_type,
+            "device_brand": "iPhone",
+            "doubao_device_brand": "iPhone",
+            "device_platform": "iphone",
+            "doubao_device_platform": "iphone",
+            "os_version": self.os_version,
+            "doubao_os_version": self.os_version,
+            "screen_width": self.screen_width,
+            "screen_height": self.screen_height,
+            "language": "zh",
+            "app_language": "zh",
+            "system_language_detail": "zh-CN",
+            "region": "CN",
+            "tz_name": "Asia/Shanghai",
+            "ac": "WIFI",
+            "channel": V16_BUILD_META["channel"],
+            "cellularProvider": V16_BUILD_META["channel"],
+            "klink_egdi": self.klink_egdi,
+            "user_is_login": self.user_is_login,
+            "dora_status": "0",
+            "is_dora_user": "0",
+            "enterprise_mode": "0",
+            "use-olympus-account": "1",
+            "flow_process_name": V16_BUILD_META["flow_process_name"],
+            "flow_process_id": V16_BUILD_META["flow_process_id"],
+            "flow_git_commit_id": V16_BUILD_META["flow_git_commit_id"],
+            "flow_build_branch": V16_BUILD_META["flow_build_branch"],
+            "flow_build_job_id": V16_BUILD_META["flow_build_job_id"],
+            "flow_app_variant": V16_BUILD_META["flow_app_variant"],
+            "flow_im_arch": "v2",
+            "is_retry": "0",
+            "pkg_type": "release_version",
+            "ttnet_timeout_millis": "15000",
+            "ttnet_heartbeat_interval": "15",
+            # HAR #14 /chat/completion 实测另带以下 6 键（未登录时均为空串）：
+            # carrier/carrier_region/mcc_mnc/openudid/sim_region/uid。
+            "carrier": "",
+            "carrier_region": "",
+            "mcc_mnc": "",
+            "openudid": "",
+            "sim_region": "",
+            "uid": self.uid,
+        }
+
+    def build_common_headers(
+        self,
+        device_register: bool = False,
+        log_service: bool = False,
+    ) -> Dict[str, str]:
+        """构建对齐 HAR 16.0.0 与 DoubaoV16RequestSupport 的通用请求头。
+
+        log_service=True：日志/埋点接口（log_settings / app_alert_check / app_log /
+        stats_collect），不携带 doubao_* 设备头与 x-omni-request；
+        per-interface 的 aid、x-tt-request-tag、bd-ticket-guard-* 通过 extra_headers 传入。
+        """
+        headers = {
+            "sdk-version": V16_BUILD_META["sdk_version"],
+            "passport-sdk-version": V16_BUILD_META["passport_sdk_version"],
+            "passport-sdk-settings": V16_BUILD_META["passport_sdk_settings"],
+            "x-vc-bdturing-sdk-version": V16_BUILD_META["bd_turing_sdk_version"],
+            "tt-request-time": str(int(time.time() * 1000)),
+            "x-tt-trace-id": new_trace_id(),
+            "Accept": "application/json",
+            "Accept-Encoding": "gzip, deflate",
+            "User-Agent": (
+                f"Grace {V16_BUILD_META['app_version']} rv:{V16_BUILD_META['build_number']} "
+                f"(iPhone; iOS {self.os_version}; zh_CN) Cronet"
+            ),
+        }
+        if device_register:
+            headers.update({
+                "aid": V16_BUILD_META["aid"],
+                "x-tt-request-tag": "t=0;n=1;s=-1",
+                "x-neptune": "-11|50:51:59",
+                "bd-ticket-guard-version": "3",
+                "bd-ticket-guard-iteration-version": "3",
+            })
+        elif log_service:
+            # 日志服务接口：HAR 显示不带 doubao_* / x-omni-request；
+            # aid、x-tt-request-tag、bd-ticket-guard-* 因接口而异，由调用方通过 extra_headers 注入。
+            pass
+        else:
+            headers.update({
+                "x-tt-request-tag": "s=1",
+                "x-omni-request": "1",
+                "doubao_device_brand": "iPhone",
+                "doubao_device_type": self.device_type,
+                "doubao_device_platform": "iphone",
+                "doubao_os_version": self.os_version,
+                "doubao_update_version_code": V16_BUILD_META["update_version_code"],
+            })
+        return headers
+
+    # 签名服返回的 bd-ticket-guard 材料字段 -> 设备文件字段（设备文件显式字段优先）
+    _BD_TICKET_FIELD_MAP = {
+        "bd_ticket_client_cert": "client_cert",
+        "bd_ticket_server_cert_sn": "server_cert_sn",
+        "bd_ticket_req_sign_ree": "req_sign_ree",
+        "bd_ree_public_key": "ree_public_key",
+    }
+
+    def _fetch_bd_ticket_guard_material_from_sign_service(self) -> Dict[str, str]:
+        """直连签名服取 bd-ticket-guard 材料（不走代理 session）。
+
+        签名服当前恒回 501 available=false（见 BdTicketGuardController），此时返回空 dict
+        并打印缺口；未来签名服接入真机 App Attest 原生路径后返回 material 时才取材。
+        本方法是模块级 requests.post —— 绝不使用 self.session（其代理指向外网出口，
+        无法连 127.0.0.1 签名服），也绝不伪造任何 cert/sn/签名值。
+        """
+        if self._bd_ticket_guard_unavailable:
+            return {}
+        try:
+            resp = requests.post(
+                f"{self.sign_service}/api/bd-ticket-guard/material",
+                json={"device_id": self.device_id},
+                timeout=10,
+            )
+        except requests.RequestException as exc:
+            print(f"⚠ bd-ticket-guard 签名服取材失败（保持无材料头，不伪造）: {exc}")
+            return {}
+        if resp.status_code != 200:
+            if resp.status_code == 501:
+                self._bd_ticket_guard_unavailable = True
+            try:
+                detail = (resp.json() or {}).get("missing") or resp.text[:200]
+            except ValueError:
+                detail = resp.text[:200]
+            print(f"⚠ bd-ticket-guard 签名服无原生 App Attest 材料 (HTTP {resp.status_code}): {detail}")
+            return {}
+        data = resp.json() or {}
+        material = data.get("material") or {}
+        out: Dict[str, str] = {}
+        for device_field, material_field in self._BD_TICKET_FIELD_MAP.items():
+            value = str(material.get(material_field) or "")
+            if value:
+                out[device_field] = value
+        return out
+
+    def build_bd_ticket_guard_headers(self) -> Dict[str, str]:
+        """生成 bd-ticket-guard-* 头（对齐 HAR log_settings/#141、app_alert_check/#120、sinr/#15）。
+
+        version/iteration-version 恒为 3；client-data 的 timestamp 现取。
+        req_sign_ree、client-cert、server-cert-sn 需 TEE/App Attest 无法本地伪造：
+        取材优先级为设备文件显式字段（bd_ticket_client_cert / bd_ticket_server_cert_sn /
+        bd_ticket_req_sign_ree / bd_ree_public_key）> 签名服（需显式开启
+        bd_ticket_guard_from_sign_service 且签名服回 200 available 材料）；
+        仍无才缺项，绝不臆造占位值。注意：当前签名服恒 501 缺口（无 DCAppAttestService
+        原生实现、SecKey 仅空桩），无真实 req_sign_ree 材料时直接返回空 dict（整组头不发）；
+        且签名服返回 501 后本实例缓存不可用状态，避免重复探测。
+        """
+        material: Dict[str, str] = {}
+        has_device_material = any(
+            str(self.device_info.get(field) or "") for field in self._BD_TICKET_FIELD_MAP
+        )
+        if not has_device_material and self.bd_ticket_guard_from_sign_service:
+            material = self._fetch_bd_ticket_guard_material_from_sign_service()
+
+        def _pick(device_field: str) -> str:
+            # 设备文件显式字段优先；否则用签名服材料（可为空 -> 该头缺项不伪造）
+            return str(self.device_info.get(device_field) or material.get(device_field) or "")
+
+        req_sign = _pick("bd_ticket_req_sign_ree")
+        if not req_sign:
+            # 无真实 req_sign_ree 材料：整组头不发，绝不用空串伪造 client-data
+            return {}
+        payload = json.dumps(
+            {
+                "req_content": "ticket,path,timestamp",
+                "req_sign_ree": req_sign,
+                "timestamp": int(time.time()),
+            },
+            separators=(",", ":"),
+        )
+        client_data = base64.b64encode(payload.encode("utf-8")).decode("ascii")
+        hdrs: Dict[str, str] = {
+            "bd-ticket-guard-version": "3",
+            "bd-ticket-guard-iteration-version": "3",
+            "bd-ticket-guard-client-data": client_data,
+        }
+        ree_key = _pick("bd_ree_public_key")
+        if ree_key:
+            hdrs["bd-ticket-guard-ree-public-key"] = ree_key
+        client_cert = _pick("bd_ticket_client_cert")
+        if client_cert:
+            hdrs["bd-ticket-guard-client-cert"] = client_cert
+        server_cert_sn = _pick("bd_ticket_server_cert_sn")
+        if server_cert_sn:
+            hdrs["bd-ticket-guard-server-cert-sn"] = server_cert_sn
+        return hdrs
+
+    def _serialize_body(
+        self,
+        body: Optional[Union[Dict[str, Any], bytes, str]],
+        need_tc_encrypt: bool,
+    ) -> bytes:
+        if body is None:
+            return b""
+        if isinstance(body, bytes):
+            return body
+        if isinstance(body, str):
+            return self.tc_encrypt(body) if need_tc_encrypt else body.encode("utf-8")
+        json_str = json.dumps(body, ensure_ascii=False, separators=(",", ":"))
+        return self.tc_encrypt(json_str) if need_tc_encrypt else json_str.encode("utf-8")
+
+    def call_api(
+        self,
+        method: str,
+        url: str,
+        params: Optional[Dict[str, Any]] = None,
+        body: Optional[Union[Dict[str, Any], bytes, str]] = None,
+        need_tc_encrypt: bool = False,
+        extra_headers: Optional[Dict[str, str]] = None,
+        device_register: bool = False,
+        log_service: bool = False,
+        override_params: bool = False,
+        content_type: Optional[str] = None,
+        stream: bool = False,
+        timeout: int = 30,
+    ) -> requests.Response:
+        """通用 API 调用：统一编码 URL、按原始字节签名、自动附加 Cookie 与 16.0.0 标准头。
+
+        log_service=True：日志/埋点接口，build_common_headers 跳过 doubao_*/x-omni 头。
+        override_params=True：跳过 build_common_params()，仅使用调用方传入的 params（用于
+        精简 Query 的接口，如 app_alert_check HAR #120 仅 15 个键）。
+        """
+        if url.startswith("/"):
+            url = f"{self.base_url}{url}"
+
+        if override_params:
+            final_params = {k: "" if v is None else str(v) for k, v in (params or {}).items()}
+        else:
+            final_params = self.build_common_params()
+            if device_register:
+                # HAR #146 device_register（50 唯一键）：无 iid / flow_im_arch / is_retry
+                for drop_key in ("iid", "flow_im_arch", "is_retry"):
+                    final_params.pop(drop_key, None)
+            elif log_service:
+                # HAR #141 log_settings / #114 app_log（49 键）与 #46/#43 stats_collect（59 键）：无 flow_im_arch / is_retry
+                for drop_key in ("flow_im_arch", "is_retry"):
+                    final_params.pop(drop_key, None)
+            if params:
+                final_params.update({k: "" if v is None else str(v) for k, v in params.items()})
+        full_url = build_url_with_params(url, final_params)
+
+        body_bytes = self._serialize_body(body, need_tc_encrypt)
+
+        # 先定最终上线 Cookie 字符串，再用同一字符串签名与发送（禁止签后覆写 Cookie）。
+        # 域名隔离与 HAR 16.0.0 对齐：
+        # - device_register（HAR #146）：无 Cookie / 无 x-ss-cookie；
+        # - *.snssdk.com（如 stats_collect HAR #46/#43）：不泄漏 .doubao.com 的 odin_tt_v2/install_id/ttreq，
+        #   仅在设备存有 snssdk_odin_tt 时发送；
+        # - .doubao.com 接口：结构化四件套优先、不混入 device_token（HAR 0/147）。
+        host = (urllib.parse.urlsplit(full_url).hostname or "").lower()
+        is_snssdk_host = host.endswith(".snssdk.com") or host == "snssdk.com"
+        is_chat_completion = "/chat/completion" in url
+        if device_register:
+            cookie_header = ""
+            xss_cookie_header = ""
+        elif is_snssdk_host:
+            snssdk_odin = str(self.device_info.get("snssdk_odin_tt") or "")
+            cookie_header = f"odin_tt={snssdk_odin}" if snssdk_odin else ""
+            xss_cookie_header = cookie_header
+        else:
+            cookie_header = self.build_cookie_header()
+            logged_in = self.is_logged_in
+            if is_chat_completion and not logged_in:
+                # 游客态对齐 HAR #14 /chat/completion：仅携带四件套
+                chat_cookie_parts = []
+                if self.odin_tt_v2:
+                    chat_cookie_parts.append(f"odin_tt_v2={self.odin_tt_v2}")
+                if self.install_id:
+                    chat_cookie_parts.append(f"install_id={self.install_id}")
+                if self.ttreq:
+                    chat_cookie_parts.append(f"ttreq={self.ttreq}")
+                if self.odin_tt:
+                    chat_cookie_parts.append(f"odin_tt={self.odin_tt}")
+                if len(chat_cookie_parts) == 4:
+                    cookie_header = "; ".join(chat_cookie_parts)
+            # 登录态保留完整 session Cookie（含 sessionid/sid_tt/uid_tt/sid_guard 等），不裁剪
+            xss_cookie_header = (
+                cookie_header
+                if logged_in
+                else self._build_xss_cookie_header(is_chat_completion=is_chat_completion)
+            )
+        wire_cookie = cookie_header
+
+        # 始终使用最终线上发送的原始字节与 wire_cookie 参与签名
+        signs = self.generate_sign(full_url, body_bytes=body_bytes, cookie=wire_cookie or None)
+        upper_method = method.upper()
+        if upper_method == "GET":
+            # 对齐 HAR 16.0.0：GET 请求不携带 x-ss-stub（0/38）
+            signs = {k: v for k, v in signs.items() if k.lower() != "x-ss-stub"}
+        elif "x-ss-stub" not in {k.lower() for k in signs}:
+            signs["x-ss-stub"] = hashlib.md5(body_bytes).hexdigest().upper()
+
+        headers = self.build_common_headers(device_register=device_register, log_service=log_service)
+        headers.update(signs)
+        # Cookie 头直接用签名时的 wire_cookie，不再覆写（签发一致）。
+        if wire_cookie:
+            headers["Cookie"] = wire_cookie
+        if xss_cookie_header:
+            headers["x-ss-cookie"] = xss_cookie_header
+        if self.x_tt_token and not device_register and not is_snssdk_host:
+            headers["x-tt-token"] = self.x_tt_token
+
+        if content_type:
+            headers["Content-Type"] = content_type
+        elif need_tc_encrypt and body_bytes:
+            headers["Content-Type"] = "application/octet-stream;tt-data=a"
+        elif body is not None:
+            headers["Content-Type"] = "application/json; encoding=utf-8"
+
+        if extra_headers:
+            headers.update(extra_headers)
+
+        # GET/POST 后自动从 Set-Cookie 同步 odin_tt_v2/ttreq/install_id/odin_tt（HAR #146/#100）
+        if upper_method == "GET":
+            _resp = self.session.get(full_url, headers=headers, timeout=timeout, stream=stream)
+        elif upper_method == "POST":
+            _resp = self.session.post(full_url, data=body_bytes, headers=headers, timeout=timeout, stream=stream)
+        else:
+            raise ValueError(f"不支持的 HTTP 方法: {method}")
+        try:
+            self.sync_cookies_from_response(_resp)
+        except Exception:
+            pass
+        return _resp
+
+    def get_device_info(self) -> Dict[str, Any]:
+        return {
+            "device_id": self.device_id,
+            "install_id": self.install_id,
+            "device_token": self.device_token,
+            "klink_egdi": self.klink_egdi,
+            "dtrait_pk1": self.dtrait_pk1,
+            "dtrait_pk2": self.dtrait_pk2,
+            "uid": self.uid,
+            "sec_user_id": self.sec_user_id,
+            "user_is_login": self.user_is_login,
+            "has_x_tt_token": bool(self.x_tt_token),
+        }
+
+
+def example_usage():
+    print("=" * 80)
+    print("豆包 16.0.0 设备管理器 - 使用示例")
+    print("=" * 80)
+    device = DouBaoDevice("../data/devices/device_3172535064069600.json")
+    resp = device.call_api(method="POST", url="/service/2/app_alert_check/", body={})
+    print(f"HTTP 状态: {resp.status_code}")
+    print(f"响应: {resp.text[:200]}")
+
+
+if __name__ == "__main__":
+    example_usage()

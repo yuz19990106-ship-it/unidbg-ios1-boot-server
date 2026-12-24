@@ -40,6 +40,12 @@ public class UnifiedCryptoController {
         "https://api-normal.doubao.com/im/conversation/main";
     private static final String DEFAULT_CHAT_COMPLETION_BASE_URL =
         "https://api-normal.doubao.com/chat/completion";
+    private static final String DEFAULT_SEND_CODE_BASE_URL =
+        "https://api-normal.doubao.com/passport/mobile/send_code/v1/";
+    private static final String DEFAULT_SEND_VOICE_CODE_BASE_URL =
+        "https://api-normal.doubao.com/passport/mobile/send_voice_code/";
+    private static final String DEFAULT_SMS_LOGIN_BASE_URL =
+        "https://api-normal.doubao.com/passport/mobile/sms_login/";
     private static final String DEFAULT_BOT_ID = "7234781073513644036";
 
     @Autowired
@@ -287,12 +293,13 @@ public class UnifiedCryptoController {
                 ? unifiedCryptoService.generateCompleteRequest(targetUrl, bodyJson, null, cookie, includeAwsV4)
                 : unifiedCryptoService.generateCompleteRequest(targetUrl, bodyJson, null);
 
-            if (rawExtraHeaders instanceof Map || (cookie != null && !cookie.isEmpty())) {
+            if (rawExtraHeaders instanceof Map || (cookie != null && !cookie.isEmpty()) || hasDefaultLoginToken()) {
                 Map<String, String> mergedHeaders = new LinkedHashMap<>(doubaoRequest.getHeaders());
                 if (cookie != null && !cookie.isEmpty()) {
                     putHeaderCaseInsensitive(mergedHeaders, "Cookie", cookie);
                     putHeaderCaseInsensitive(mergedHeaders, "x-ss-cookie", cookie);
                 }
+                attachDefaultLoginToken(mergedHeaders);
                 if (rawExtraHeaders instanceof Map) {
                     for (Map.Entry<?, ?> entry : ((Map<?, ?>) rawExtraHeaders).entrySet()) {
                         if (entry.getKey() != null && entry.getValue() != null) {
@@ -655,6 +662,7 @@ public class UnifiedCryptoController {
                 putHeaderCaseInsensitive(mergedHeaders, "Cookie", cookie);
                 putHeaderCaseInsensitive(mergedHeaders, "x-ss-cookie", cookie);
             }
+            attachDefaultLoginToken(mergedHeaders);
             if (rawExtraHeaders instanceof Map) {
                 for (Map.Entry<?, ?> entry : ((Map<?, ?>) rawExtraHeaders).entrySet()) {
                     if (entry.getKey() != null && entry.getValue() != null) {
@@ -980,6 +988,7 @@ public class UnifiedCryptoController {
                 putHeaderCaseInsensitive(mergedHeaders, "Cookie", cookie);
                 putHeaderCaseInsensitive(mergedHeaders, "x-ss-cookie", cookie);
             }
+            attachDefaultLoginToken(mergedHeaders);
             if (rawExtraHeaders instanceof Map) {
                 for (Map.Entry<?, ?> entry : ((Map<?, ?>) rawExtraHeaders).entrySet()) {
                     if (entry.getKey() != null && entry.getValue() != null) {
@@ -1188,6 +1197,352 @@ public class UnifiedCryptoController {
         }
     }
 
+    /**
+     * 发送手机短信/语音验证码（对应 POST /passport/mobile/send_code/v1/ 或 /passport/mobile/send_voice_code/），
+     * 支持 +86 / +852 等国际区号，自动完成 mix_mode=1 XOR 0x05 编码与 MetaSec 签名。
+     */
+    @PostMapping("/passport/send-code")
+    public ResponseEntity<Map<String, Object>> sendPassportSmsCode(
+            @RequestBody(required = false) Map<String, Object> request) {
+        boolean failed = false;
+        Map<String, Object> result = new LinkedHashMap<>();
+        try {
+            Map<String, Object> req = request != null ? request : new HashMap<>();
+            String rawMobile = extractOptionalString(req.get("mobile"), "mobile", result);
+            String rawUrl = extractOptionalString(req.get("url"), "url", result);
+            String proxy = extractOptionalString(req.get("proxy"), "proxy", result);
+            String codeType = extractOptionalStringOrNumber(req.get("type"), "type", "24", result);
+            String unbindExist = extractOptionalStringOrNumber(req.get("unbind_exist"), "unbind_exist", "0", result);
+            String is6Digits = extractOptionalStringOrNumber(req.get("is6Digits"), "is6Digits", "1", result);
+            String appName = extractOptionalString(req.get("app_name"), "app_name", result);
+            Boolean voice = extractOptionalBoolean(req.get("voice"), "voice", Boolean.FALSE, result);
+            if (Boolean.FALSE.equals(result.get("success"))) {
+                return ResponseEntity.badRequest().body(result);
+            }
+            if (rawMobile == null || rawMobile.isEmpty()) {
+                result.put("success", false);
+                result.put("error", "字段 'mobile' 不能为空");
+                return ResponseEntity.badRequest().body(result);
+            }
+            String normalizedMobile;
+            try {
+                normalizedMobile = DoubaoV16RequestSupport.normalizeMobile(rawMobile);
+            } catch (IllegalArgumentException e) {
+                result.put("success", false);
+                result.put("error", e.getMessage());
+                return ResponseEntity.badRequest().body(result);
+            }
+            Object rawExtraHeaders = req.get("headers");
+            if (rawExtraHeaders != null && !(rawExtraHeaders instanceof Map)) {
+                result.put("success", false);
+                result.put("error", "字段 'headers' 必须是对象");
+                return ResponseEntity.badRequest().body(result);
+            }
+
+            boolean send = !Boolean.FALSE.equals(req.get("send"));
+            boolean includeAwsV4 = Boolean.TRUE.equals(req.get("includeAwsV4"));
+            EnhancedDeviceFingerprintService.DeviceFingerprint fp = fingerprintService != null
+                ? fingerprintService.generateFullFingerprint()
+                : null;
+            String defaultBase = Boolean.TRUE.equals(voice)
+                ? DEFAULT_SEND_VOICE_CODE_BASE_URL
+                : DEFAULT_SEND_CODE_BASE_URL;
+            String targetUrl = rawUrl != null ? rawUrl : DoubaoV16RequestSupport.buildPassportUrl(defaultBase, fp);
+            String cookie = extractCookie(req.get("cookie"), rawExtraHeaders);
+            if ((cookie == null || cookie.isEmpty()) && rawUrl == null) {
+                cookie = buildDefaultGuestCookie();
+            }
+
+            Map<String, String> form = new LinkedHashMap<>();
+            form.put("mobile", DoubaoV16RequestSupport.xorHex(normalizedMobile));
+            form.put("type", DoubaoV16RequestSupport.xorHex(codeType));
+            form.put("unbind_exist", DoubaoV16RequestSupport.xorHex(unbindExist));
+            form.put("mix_mode", "1");
+            form.put("auto_read", "0");
+            form.put("is6Digits", is6Digits);
+            form.put("app_name", appName != null ? appName : DoubaoV16RequestSupport.APP_NAME);
+            String formBody = DoubaoV16RequestSupport.encodeFormUrlEncoded(form);
+
+            long startTime = System.currentTimeMillis();
+            UnifiedCryptoService.DoubaoRequest doubaoRequest =
+                unifiedCryptoService.generateCompleteRequest(targetUrl, formBody, null, cookie, includeAwsV4);
+            applyPassportHeaders(doubaoRequest, cookie, rawExtraHeaders);
+
+            if (send) {
+                OutboundHttpClientService client = outboundHttpClientService != null
+                    ? outboundHttpClientService
+                    : new OutboundHttpClientService();
+                OutboundHttpClientService.OutboundResponse upstream =
+                    (proxy != null && !proxy.trim().isEmpty())
+                        ? client.send("POST", targetUrl, doubaoRequest.getHeaders(),
+                            formBody.getBytes(StandardCharsets.UTF_8), proxy)
+                        : client.send("POST", targetUrl, doubaoRequest.getHeaders(),
+                            formBody.getBytes(StandardCharsets.UTF_8));
+                result.put("upstream", upstream.toMap());
+                String maskedProxy = OutboundHttpClientService.maskProxySpec(proxy);
+                if (maskedProxy != null) {
+                    result.put("proxy", maskedProxy);
+                }
+                syncPassportCookiesFromUpstream(upstream, null, null, normalizedMobile);
+            }
+
+            result.put("success", true);
+            result.put("sent", send);
+            result.put("mobile", normalizedMobile);
+            result.put("request", doubaoRequest.toMap());
+            result.put("duration_ms", System.currentTimeMillis() - startTime);
+        } catch (Exception e) {
+            failed = true;
+            result.put("success", false);
+            result.put("error", e.getMessage());
+            log.error("[HTTP-TRACE][POST /api/unified/passport/send-code] status=ERROR err={}", e.getMessage(), e);
+        }
+        return failed || Boolean.FALSE.equals(result.get("success"))
+            ? ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(result)
+            : ResponseEntity.ok(result);
+    }
+
+    /**
+     * 手机短信验证码登录（对应 POST /passport/mobile/sms_login/），支持 +86 / +852 等国际区号；
+     * 登录成功后自动回填 uid / sec_user_id / x-tt-token 与全部 Session Cookie 到当前设备档案。
+     */
+    @PostMapping("/passport/sms-login")
+    public ResponseEntity<Map<String, Object>> passportSmsLogin(
+            @RequestBody(required = false) Map<String, Object> request) {
+        boolean failed = false;
+        Map<String, Object> result = new LinkedHashMap<>();
+        try {
+            Map<String, Object> req = request != null ? request : new HashMap<>();
+            String rawMobile = extractOptionalString(req.get("mobile"), "mobile", result);
+            String code = extractOptionalStringOrNumber(req.get("code"), "code", "", result);
+            String rawUrl = extractOptionalString(req.get("url"), "url", result);
+            String proxy = extractOptionalString(req.get("proxy"), "proxy", result);
+            String authOpposite = extractOptionalStringOrNumber(req.get("auth_opposite"), "auth_opposite", "1", result);
+            String appName = extractOptionalString(req.get("app_name"), "app_name", result);
+            Boolean registerNewUser = extractOptionalBoolean(req.get("register_new_user"), "register_new_user", Boolean.FALSE, result);
+            String smsCodeKey = extractOptionalString(req.get("sms_code_key"), "sms_code_key", result);
+            String secUid = extractOptionalString(req.get("sec_uid"), "sec_uid", result);
+            String mobileTicket = extractOptionalString(req.get("mobile_ticket"), "mobile_ticket", result);
+            if (Boolean.FALSE.equals(result.get("success"))) {
+                return ResponseEntity.badRequest().body(result);
+            }
+            if (rawMobile == null || rawMobile.isEmpty()) {
+                result.put("success", false);
+                result.put("error", "字段 'mobile' 不能为空");
+                return ResponseEntity.badRequest().body(result);
+            }
+            if (code == null || code.isEmpty()) {
+                result.put("success", false);
+                result.put("error", "字段 'code' 不能为空");
+                return ResponseEntity.badRequest().body(result);
+            }
+            String normalizedMobile;
+            try {
+                normalizedMobile = DoubaoV16RequestSupport.normalizeMobile(rawMobile);
+            } catch (IllegalArgumentException e) {
+                result.put("success", false);
+                result.put("error", e.getMessage());
+                return ResponseEntity.badRequest().body(result);
+            }
+            Object rawExtraHeaders = req.get("headers");
+            if (rawExtraHeaders != null && !(rawExtraHeaders instanceof Map)) {
+                result.put("success", false);
+                result.put("error", "字段 'headers' 必须是对象");
+                return ResponseEntity.badRequest().body(result);
+            }
+
+            boolean send = !Boolean.FALSE.equals(req.get("send"));
+            boolean includeAwsV4 = Boolean.TRUE.equals(req.get("includeAwsV4"));
+            EnhancedDeviceFingerprintService.DeviceFingerprint fp = fingerprintService != null
+                ? fingerprintService.generateFullFingerprint()
+                : null;
+            String targetUrl = rawUrl != null
+                ? rawUrl
+                : DoubaoV16RequestSupport.buildPassportUrl(DEFAULT_SMS_LOGIN_BASE_URL, fp);
+            String cookie = extractCookie(req.get("cookie"), rawExtraHeaders);
+            if ((cookie == null || cookie.isEmpty()) && rawUrl == null) {
+                cookie = buildDefaultGuestCookie();
+            }
+
+            Map<String, String> form = new LinkedHashMap<>();
+            form.put("mobile", DoubaoV16RequestSupport.xorHex(normalizedMobile));
+            form.put("code", DoubaoV16RequestSupport.xorHex(code));
+            form.put("mix_mode", "1");
+            form.put("auth_opposite", authOpposite);
+            form.put("app_name", appName != null ? appName : DoubaoV16RequestSupport.APP_NAME);
+            if (Boolean.TRUE.equals(registerNewUser)) {
+                form.put("register_new_user", "true");
+            }
+            if (smsCodeKey != null) {
+                form.put("sms_code_key", DoubaoV16RequestSupport.xorHex(smsCodeKey));
+            }
+            if (secUid != null) {
+                form.put("sec_uid", secUid);
+            }
+            if (mobileTicket != null) {
+                form.put("mobile_ticket", mobileTicket);
+            }
+            String formBody = DoubaoV16RequestSupport.encodeFormUrlEncoded(form);
+
+            long startTime = System.currentTimeMillis();
+            UnifiedCryptoService.DoubaoRequest doubaoRequest =
+                unifiedCryptoService.generateCompleteRequest(targetUrl, formBody, null, cookie, includeAwsV4);
+            applyPassportHeaders(doubaoRequest, cookie, rawExtraHeaders);
+
+            if (send) {
+                OutboundHttpClientService client = outboundHttpClientService != null
+                    ? outboundHttpClientService
+                    : new OutboundHttpClientService();
+                OutboundHttpClientService.OutboundResponse upstream =
+                    (proxy != null && !proxy.trim().isEmpty())
+                        ? client.send("POST", targetUrl, doubaoRequest.getHeaders(),
+                            formBody.getBytes(StandardCharsets.UTF_8), proxy)
+                        : client.send("POST", targetUrl, doubaoRequest.getHeaders(),
+                            formBody.getBytes(StandardCharsets.UTF_8));
+                result.put("upstream", upstream.toMap());
+                String maskedProxy = OutboundHttpClientService.maskProxySpec(proxy);
+                if (maskedProxy != null) {
+                    result.put("proxy", maskedProxy);
+                }
+                Map<String, Object> loginState = parseAndPersistSmsLogin(upstream, normalizedMobile);
+                if (!loginState.isEmpty()) {
+                    result.put("login_state", loginState);
+                }
+            }
+
+            result.put("success", true);
+            result.put("sent", send);
+            result.put("mobile", normalizedMobile);
+            result.put("request", doubaoRequest.toMap());
+            result.put("duration_ms", System.currentTimeMillis() - startTime);
+        } catch (Exception e) {
+            failed = true;
+            result.put("success", false);
+            result.put("error", e.getMessage());
+            log.error("[HTTP-TRACE][POST /api/unified/passport/sms-login] status=ERROR err={}", e.getMessage(), e);
+        }
+        return failed || Boolean.FALSE.equals(result.get("success"))
+            ? ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(result)
+            : ResponseEntity.ok(result);
+    }
+
+    private void applyPassportHeaders(
+            UnifiedCryptoService.DoubaoRequest doubaoRequest, String cookie, Object rawExtraHeaders) {
+        Map<String, String> mergedHeaders = new LinkedHashMap<>();
+        for (Map.Entry<String, String> entry : doubaoRequest.getHeaders().entrySet()) {
+            if (!DoubaoV16RequestSupport.isDoubaoDeviceContextHeader(entry.getKey())) {
+                mergedHeaders.put(entry.getKey(), entry.getValue());
+            }
+        }
+        putHeaderCaseInsensitive(mergedHeaders, "Content-Type", "application/x-www-form-urlencoded");
+        putHeaderCaseInsensitive(mergedHeaders, "x-tt-request-tag", "t=0;n=0;s=1");
+        putHeaderCaseInsensitive(mergedHeaders, "passport-sdk-sign", "x-tt-token");
+        putHeaderCaseInsensitive(mergedHeaders, "passport-sdk-settings",
+            "device_transfer_s_0,device_transfer_ab_0,x-tt-token");
+        if (cookie != null && !cookie.isEmpty()) {
+            putHeaderCaseInsensitive(mergedHeaders, "Cookie", cookie);
+            putHeaderCaseInsensitive(mergedHeaders, "x-ss-cookie", cookie);
+        }
+        attachDefaultLoginToken(mergedHeaders);
+        if (rawExtraHeaders instanceof Map) {
+            for (Map.Entry<?, ?> entry : ((Map<?, ?>) rawExtraHeaders).entrySet()) {
+                if (entry.getKey() != null && entry.getValue() != null) {
+                    putHeaderCaseInsensitive(mergedHeaders,
+                        String.valueOf(entry.getKey()), String.valueOf(entry.getValue()));
+                }
+            }
+        }
+        doubaoRequest.setHeaders(mergedHeaders);
+    }
+
+    private void syncPassportCookiesFromUpstream(
+            OutboundHttpClientService.OutboundResponse upstream, String uid, String secUserId, String mobile) {
+        if (fingerprintService == null || upstream == null) {
+            return;
+        }
+        String setCookie = findHeaderIgnoreCase(upstream.getHeaders(), "set-cookie");
+        Map<String, String> cookies = DoubaoV16RequestSupport.parseSetCookieHeader(setCookie);
+        String xTtToken = findHeaderIgnoreCase(upstream.getHeaders(), "x-tt-token");
+        if (!cookies.isEmpty() || (xTtToken != null && !xTtToken.isEmpty()) || (uid != null && !uid.isEmpty())) {
+            fingerprintService.applyLoginSession(uid, secUserId, mobile, xTtToken, cookies);
+        }
+    }
+
+    private Map<String, Object> parseAndPersistSmsLogin(
+            OutboundHttpClientService.OutboundResponse upstream, String normalizedMobile) {
+        Map<String, Object> state = new LinkedHashMap<>();
+        if (upstream == null) {
+            return state;
+        }
+        String uid = null;
+        String secUserId = null;
+        try {
+            JsonNode root = OBJECT_MAPPER.readTree(upstream.getBodyText());
+            if ("success".equals(root.path("message").asText(""))) {
+                JsonNode data = root.path("data");
+                if (data.isObject()) {
+                    if (data.hasNonNull("user_id_str") && !data.get("user_id_str").asText("").isEmpty()) {
+                        uid = data.get("user_id_str").asText();
+                    } else if (data.hasNonNull("user_id") && data.get("user_id").asLong(0L) > 0L) {
+                        uid = String.valueOf(data.get("user_id").asLong());
+                    }
+                    if (data.hasNonNull("sec_user_id")) {
+                        secUserId = data.get("sec_user_id").asText();
+                    }
+                    if (uid != null) state.put("uid", uid);
+                    if (secUserId != null && !secUserId.isEmpty()) state.put("sec_user_id", secUserId);
+                    if (data.hasNonNull("name")) state.put("name", data.get("name").asText());
+                    if (data.hasNonNull("mobile")) state.put("masked_mobile", data.get("mobile").asText());
+                    if (data.hasNonNull("country_code")) state.put("country_code", data.get("country_code").asInt());
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        String setCookie = findHeaderIgnoreCase(upstream.getHeaders(), "set-cookie");
+        Map<String, String> cookies = DoubaoV16RequestSupport.parseSetCookieHeader(setCookie);
+        String xTtToken = findHeaderIgnoreCase(upstream.getHeaders(), "x-tt-token");
+        if (xTtToken != null && !xTtToken.isEmpty()) {
+            state.put("x_tt_token", xTtToken);
+        }
+        if (!cookies.isEmpty()) {
+            state.put("cookies", cookies);
+        }
+        if (fingerprintService != null && (!cookies.isEmpty() || (xTtToken != null && !xTtToken.isEmpty()) || uid != null)) {
+            fingerprintService.applyLoginSession(uid, secUserId, normalizedMobile, xTtToken, cookies);
+        }
+        return state;
+    }
+
+    private static String findHeaderIgnoreCase(Map<String, String> headers, String name) {
+        if (headers == null || name == null) {
+            return null;
+        }
+        for (Map.Entry<String, String> e : headers.entrySet()) {
+            if (e.getKey() != null && e.getKey().equalsIgnoreCase(name)) {
+                return e.getValue();
+            }
+        }
+        return null;
+    }
+
+    private boolean hasDefaultLoginToken() {
+        if (fingerprintService == null) {
+            return false;
+        }
+        EnhancedDeviceFingerprintService.DeviceFingerprint fp = fingerprintService.generateFullFingerprint();
+        return fp != null && fp.getXTtToken() != null && !fp.getXTtToken().isEmpty();
+    }
+
+    private void attachDefaultLoginToken(Map<String, String> headers) {
+        if (fingerprintService == null || headers == null) {
+            return;
+        }
+        EnhancedDeviceFingerprintService.DeviceFingerprint fp = fingerprintService.generateFullFingerprint();
+        if (fp != null && fp.getXTtToken() != null && !fp.getXTtToken().isEmpty()) {
+            putHeaderCaseInsensitive(headers, "x-tt-token", fp.getXTtToken());
+        }
+    }
+
     private String buildDefaultGuestCookie() {
         if (fingerprintService == null) {
             return null;
@@ -1196,20 +1551,32 @@ public class UnifiedCryptoController {
         if (fp == null) {
             return null;
         }
-        List<String> parts = new ArrayList<>();
+        Map<String, String> ordered = new LinkedHashMap<>();
         if (fp.getOdinTt() != null && !fp.getOdinTt().isEmpty()) {
-            parts.add("odin_tt=" + fp.getOdinTt());
+            ordered.put("odin_tt", fp.getOdinTt());
         }
         if (fp.getOdinTtV2() != null && !fp.getOdinTtV2().isEmpty()) {
-            parts.add("odin_tt_v2=" + fp.getOdinTtV2());
+            ordered.put("odin_tt_v2", fp.getOdinTtV2());
         }
         if (fp.getInstallId() != null && fp.getInstallId() > 0L) {
-            parts.add("install_id=" + fp.getInstallId());
+            ordered.put("install_id", String.valueOf(fp.getInstallId()));
         }
         if (fp.getTtreq() != null && !fp.getTtreq().isEmpty()) {
-            parts.add("ttreq=" + fp.getTtreq());
+            ordered.put("ttreq", fp.getTtreq());
         }
-        return parts.isEmpty() ? null : String.join("; ", parts);
+        for (Map.Entry<String, String> entry : fp.getSessionCookies().entrySet()) {
+            if (!ordered.containsKey(entry.getKey()) && entry.getValue() != null && !entry.getValue().isEmpty()) {
+                ordered.put(entry.getKey(), entry.getValue());
+            }
+        }
+        if (ordered.isEmpty()) {
+            return null;
+        }
+        List<String> parts = new ArrayList<>();
+        for (Map.Entry<String, String> entry : ordered.entrySet()) {
+            parts.add(entry.getKey() + "=" + entry.getValue());
+        }
+        return String.join("; ", parts);
     }
 
     private static String extractOptionalString(Object raw, String fieldName, Map<String, Object> result) {

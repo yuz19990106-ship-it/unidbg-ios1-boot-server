@@ -90,6 +90,58 @@
         }
       }
     },
+    "/api/unified/passport/send-code": {
+      "post": {
+        "tags": ["Unified"],
+        "summary": "发送豆包短信/语音验证码（支持 +86 / +852 等国际区号）",
+        "description": "对应 POST /passport/mobile/send_code/v1/（voice=true 时走 /passport/mobile/send_voice_code/）。自动按 mix_mode=1 对 mobile/type/unbind_exist 执行 XOR 0x05 编码、补齐 AccountSDK 13 个 Query 键并完成 MetaSec 签名，同时同步 passport_csrf_token 等响应 Cookie 到当前设备档案。",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "example": {
+                "mobile": "+852 70434108",
+                "type": "24",
+                "is6Digits": "1",
+                "voice": false,
+                "proxy": "socks5h://127.0.0.1:1080",
+                "send": true
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": { "description": "发码成功，返回 upstream 响应与签名后请求明细" },
+          "400": { "description": "mobile 缺失或格式非法" },
+          "500": { "description": "签名或上游请求异常" }
+        }
+      }
+    },
+    "/api/unified/passport/sms-login": {
+      "post": {
+        "tags": ["Unified"],
+        "summary": "豆包短信验证码登录（支持 +86 / +852 等国际区号）",
+        "description": "对应 POST /passport/mobile/sms_login/。登录成功后自动回填 uid / sec_user_id / x-tt-token 与完整 Session Cookie（sessionid / sid_tt / uid_tt / sid_guard / d_ticket / store-region 等）到当前设备档案，后续 /api/unified/conversation/main、/api/unified/chat/completion 与 /api/unified/share 自动以登录态透传。",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "example": {
+                "mobile": "+852 70434108",
+                "code": "705167",
+                "proxy": "socks5h://127.0.0.1:1080",
+                "send": true
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": { "description": "登录成功，返回 login_state、upstream 真实响应与签名后请求明细" },
+          "400": { "description": "mobile / code 缺失或格式非法" },
+          "500": { "description": "签名或上游请求异常" }
+        }
+      }
+    },
     "/api/unified/gorgon": {
       "post": {
         "tags": ["Unified"],
