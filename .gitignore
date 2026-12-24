@@ -66,4 +66,5 @@ stderr.txt
 !/scripts/doubao_chat_complete.py
 !/scripts/doubao_sms_login.py
 !/scripts/test_doubao_sms_login.py
+!/scripts/badger_codec.py
 /tools/
