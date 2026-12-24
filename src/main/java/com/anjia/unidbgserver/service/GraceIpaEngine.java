@@ -3,14 +3,17 @@ package com.anjia.unidbgserver.service;
 import com.anjia.unidbgserver.config.UnidbgProperties;
 import com.github.unidbg.Emulator;
 import com.github.unidbg.Module;
+import com.github.unidbg.Svc;
 import com.github.unidbg.Symbol;
 import com.github.unidbg.arm.Arm64Svc;
 import com.github.unidbg.arm.HookStatus;
 import com.github.unidbg.arm.backend.Backend;
+import com.github.unidbg.arm.backend.BackendFactory;
 import com.github.unidbg.arm.backend.DynarmicFactory;
 import com.github.unidbg.arm.backend.EventMemHook;
 import com.github.unidbg.arm.backend.UnHook;
 import com.github.unidbg.arm.backend.Unicorn2Factory;
+import unicorn.Arm64Const;
 import unicorn.UnicornConst;
 import com.github.unidbg.arm.context.EditableArm64RegisterContext;
 import com.github.unidbg.file.ios.DarwinFileIO;
@@ -21,6 +24,8 @@ import com.github.unidbg.hook.ReplaceCallback;
 import com.github.unidbg.memory.SvcMemory;
 import com.github.unidbg.hook.hookzz.HookZz;
 import com.github.unidbg.hook.hookzz.IHookZz;
+import com.github.unidbg.ios.ARM64SyscallHandler;
+import com.github.unidbg.ios.DarwinARM64Emulator;
 import com.github.unidbg.ios.MachOLoader;
 import com.github.unidbg.ios.MachOModule;
 import com.github.unidbg.ios.ipa.EmulatorConfigurator;
@@ -29,9 +34,11 @@ import com.github.unidbg.ios.ipa.LoadedIpa;
 import com.github.unidbg.ios.objc.NSData;
 import com.github.unidbg.ios.objc.NSString;
 import com.github.unidbg.ios.objc.ObjC;
+import com.github.unidbg.ios.struct.kernel.StatFS;
 import com.github.unidbg.ios.struct.objc.ObjcClass;
 import com.github.unidbg.ios.struct.objc.ObjcObject;
 import com.github.unidbg.pointer.UnidbgPointer;
+import com.github.unidbg.unix.UnixSyscallHandler;
 import com.sun.jna.Pointer;
 import org.apache.commons.io.FileUtils;
 import org.slf4j.Logger;
@@ -144,6 +151,10 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
      */
     private volatile UnidbgPointer badgerCompletionStubCode;
     private volatile Emulator<DarwinFileIO> badgerCompletionStubEmulator;
+    /** Badger +p_b_init / f_config / +heB1Baq2esRZogpPcQ37V7xkc 是否已在该 emulator 上完成一次初始化。 */
+    private volatile boolean badgerBootstrapped;
+    private static final String DEFAULT_BADGER_F_CONFIG =
+        "dbdLE+h+0ky88Hxf6xoEu1pAQBjRfy1+hEhE/F2dqHLQKknfZHtuFDwLXmuwezPCOG7G2rEK8rF8AoDkaUMw9EE=";
     private volatile String gfCollectConfigCipher;
     /** 上次成功装入的 GF 配置密文：相同密文只装一次，避免每次 generate 重置原生延迟采集计时。 */
     private volatile String gfCollectConfigInstalledCipher;
@@ -436,7 +447,145 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             log.info("[UNIDBG-TRACE][Engine#{}][LOAD-BEGIN] Loading IPA={} workDir={} useOverrideResolver=true",
                 engineId, ipaFile.getAbsolutePath(), workDir.getAbsolutePath());
 
-            IpaLoader64 loader = new IpaLoader64(ipaFile, workDir);
+            IpaLoader64 loader = new IpaLoader64(ipaFile, workDir) {
+                @Override
+                protected Emulator<DarwinFileIO> createEmulator(File rootDir, boolean is64Bit) throws IOException {
+                    if (!is64Bit) {
+                        return super.createEmulator(rootDir, false);
+                    }
+                    final String hwMachine = System.getProperty("dtrait.hwMachine",
+                        DoubaoV16RequestSupport.DEFAULT_DEVICE_MODEL);
+                    final String hwModel = System.getProperty("dtrait.hwModel", "D53gAP");
+                    final int hwNcpu = Integer.getInteger("dtrait.hwNcpu", 6);
+                    final long hwMemSize = Long.getLong("dtrait.hwMemSize", 4L * 1024L * 1024L * 1024L);
+                    return new DarwinARM64Emulator(executableBundlePath, rootDir, backendFactories, getEnvs(rootDir)) {
+                        @Override
+                        protected UnixSyscallHandler<DarwinFileIO> createSyscallHandler(SvcMemory svcMemory) {
+                            return new ARM64SyscallHandler(svcMemory) {
+                                @Override
+                                protected String getHwMachine() {
+                                    return hwMachine;
+                                }
+
+                                @Override
+                                protected int getHwNcpu() {
+                                    return hwNcpu;
+                                }
+
+                                @Override
+                                protected String getKernelOsRelease() {
+                                    return "22.1.0";
+                                }
+
+                                @Override
+                                protected String getBuildVersion() {
+                                    return "20B101";
+                                }
+
+                                @Override
+                                protected int statfs64(Emulator<DarwinFileIO> emuRef) {
+                                    try {
+                                        UnidbgPointer buf = emuRef.getContext().getPointerArg(1);
+                                        if (buf != null) {
+                                            StatFS statFS = new StatFS(buf);
+                                            statFS.f_bsize = 4096;
+                                            statFS.f_iosize = 1048576;
+                                            statFS.f_blocks = 31250000L; // ~128GB
+                                            statFS.f_bfree = 14500000L;
+                                            statFS.f_bavail = 14200000L;
+                                            statFS.f_files = 125000000L;
+                                            statFS.f_ffree = 124800000L;
+                                            statFS.f_type = 22;
+                                            statFS.f_flags = 0x04809000;
+                                            statFS.setFsTypeName("apfs");
+                                            statFS.setMntOnName("/");
+                                            statFS.setMntFromName("/dev/disk0s1s1");
+                                            statFS.pack();
+                                            return 0;
+                                        }
+                                    } catch (Throwable ignored) {
+                                    }
+                                    return super.statfs64(emuRef);
+                                }
+
+                                @Override
+                                public void hook(Backend backend, int intno, int swi, Object user) {
+                                    if (intno == 2 && swi == 0x80) {
+                                        EditableArm64RegisterContext ctx = getContext();
+                                        int nr = (int) ctx.getXLong(16);
+                                        // Deny W_OK on read-only system paths outside app container so fid=1003.7 == "0"
+                                        if (nr == 33) {
+                                            int mode = ctx.getIntArg(1);
+                                            if ((mode & 2) != 0) {
+                                                UnidbgPointer pathPtr = ctx.getPointerArg(0);
+                                                String path = pathPtr != null ? pathPtr.getString(0) : null;
+                                                if (path != null && !path.contains("/Containers/Data/Application/")) {
+                                                    getMemory().setErrno(13); // EACCES
+                                                    backend.reg_write(Arm64Const.UC_ARM64_REG_X0, 13);
+                                                    long nzcv = backend.reg_read(Arm64Const.UC_ARM64_REG_NZCV).longValue();
+                                                    backend.reg_write(Arm64Const.UC_ARM64_REG_NZCV, nzcv | (1L << 29)); // Set C flag
+                                                    return;
+                                                }
+                                            }
+                                        }
+                                        // Override sysctl hw.model, hw.memsize, and CTL_NET NET_RT_IFLIST cleanly without HookZz
+                                        if (nr == 202) {
+                                            UnidbgPointer namePtr = ctx.getPointerArg(0);
+                                            int namelen = ctx.getIntArg(1);
+                                            UnidbgPointer oldp = ctx.getPointerArg(2);
+                                            UnidbgPointer oldlenp = ctx.getPointerArg(3);
+                                            if (namePtr != null && namelen >= 2) {
+                                                int mib0 = namePtr.getInt(0);
+                                                int mib1 = namePtr.getInt(4);
+                                                // CTL_HW(6), HW_MODEL(2) -> D53gAP (matches iPhone13,2)
+                                                if (mib0 == 6 && mib1 == 2) {
+                                                    byte[] bytes = (hwModel + "\0").getBytes(StandardCharsets.UTF_8);
+                                                    if (oldlenp != null) {
+                                                        long cap = oldlenp.getLong(0);
+                                                        if (oldp != null && cap > 0) {
+                                                            int n = (int) Math.min(cap, bytes.length);
+                                                            oldp.write(0, bytes, 0, n);
+                                                        }
+                                                        oldlenp.setLong(0, bytes.length);
+                                                    }
+                                                    backend.reg_write(Arm64Const.UC_ARM64_REG_X0, 0);
+                                                    long nzcv = backend.reg_read(Arm64Const.UC_ARM64_REG_NZCV).longValue();
+                                                    backend.reg_write(Arm64Const.UC_ARM64_REG_NZCV, nzcv & ~(1L << 29));
+                                                    return;
+                                                }
+                                                // CTL_HW(6), HW_MEMSIZE(24) -> 4GB
+                                                if (mib0 == 6 && mib1 == 24) {
+                                                    if (oldlenp != null) {
+                                                        if (oldp != null && oldlenp.getLong(0) >= 8) {
+                                                            oldp.setLong(0, hwMemSize);
+                                                        }
+                                                        oldlenp.setLong(0, 8L);
+                                                    }
+                                                    backend.reg_write(Arm64Const.UC_ARM64_REG_X0, 0);
+                                                    long nzcv = backend.reg_read(Arm64Const.UC_ARM64_REG_NZCV).longValue();
+                                                    backend.reg_write(Arm64Const.UC_ARM64_REG_NZCV, nzcv & ~(1L << 29));
+                                                    return;
+                                                }
+                                                // CTL_NET(4), PF_ROUTE(17), ..., NET_RT_IFLIST(3) -> clean 0B (avoid host bridge100 overflow)
+                                                if (mib0 == 4 && mib1 == 17 && namelen >= 5 && namePtr.getInt(16) == 3) {
+                                                    if (oldlenp != null) {
+                                                        oldlenp.setLong(0, 0L);
+                                                    }
+                                                    backend.reg_write(Arm64Const.UC_ARM64_REG_X0, 0);
+                                                    long nzcv = backend.reg_read(Arm64Const.UC_ARM64_REG_NZCV).longValue();
+                                                    backend.reg_write(Arm64Const.UC_ARM64_REG_NZCV, nzcv & ~(1L << 29));
+                                                    return;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    super.hook(backend, intno, swi, user);
+                                }
+                            };
+                        }
+                    };
+                }
+            };
             // CRITICAL for 16.0.0 IPA: enables ios/override/usr/lib/libobjc.A.dylib (__DATA_CONST support)
             loader.useOverrideResolver();
             if (props.isDynarmic()) {
@@ -481,6 +630,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
 
             seedMsAppContainerFiles();
             seedCarrierBundlesDirs();
+            seedBadgerContainerDirs();
 
             Module libobjc = emulator.getMemory().findModule("libobjc.A.dylib");
             if (libobjc != null) {
@@ -508,6 +658,8 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             installTicketGuardSecurityShims(emulator, objc);
             installConstantFoundationShims(emulator, objc);
             installBtdCategoryShims(emulator, objc);
+            installDyldImageFilter(emulator);
+            installBadgerProfileShims(emulator, objc);
             installDispatchTraceHooks(emulator);
             installDispatchAfterPumpHook(emulator);
             installCxxThrowTraceHook(emulator);
@@ -852,6 +1004,9 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
     private void installTicketGuardSecurityShims(Emulator<DarwinFileIO> emu, ObjC objc) {
         // _kSec* CFString 常量槽（地址来自 __DATA_CONST chained-fixup bind 表解码）。
         long[][] kSecSlots = new long[][]{
+            {0x11dd275d0L, 0}, // _kSecAttrAccessControl
+            {0x11dd275e8L, 0}, // _kSecAttrAccessibleAfterFirstUnlock
+            {0x11dd275f0L, 0}, // _kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
             {0x11dd27628L, 0}, // _kSecAttrApplicationTag
             {0x11dd27690L, 0}, // _kSecAttrIsPermanent
             {0x11dd27698L, 0}, // _kSecAttrKeyClass
@@ -869,6 +1024,13 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             {0x11dd27828L, 0}, // _kSecClassIdentity
             {0x11dd27830L, 0}, // _kSecClassInternetPassword
             {0x11dd27838L, 0}, // _kSecClassKey
+            {0x11dd27850L, 0}, // _kSecKeyAlgorithmECDHKeyExchangeStandard
+            {0x11dd27858L, 0}, // _kSecKeyAlgorithmECDSASignatureMessageX962SHA1
+            {0x11dd27860L, 0}, // _kSecKeyAlgorithmECDSASignatureMessageX962SHA224
+            {0x11dd27868L, 0}, // _kSecKeyAlgorithmECDSASignatureMessageX962SHA256
+            {0x11dd27870L, 0}, // _kSecKeyAlgorithmECDSASignatureMessageX962SHA384
+            {0x11dd27878L, 0}, // _kSecKeyAlgorithmECDSASignatureMessageX962SHA512
+            {0x11dd27880L, 0}, // _kSecKeyAlgorithmECIESEncryptionCofactorX963SHA256AESGCM
             {0x11dd278e0L, 0}, // _kSecPrivateKeyAttrs
             {0x11dd1f938L, 0}, // _kTTNetServerConfigChangeNotification
             {0x11dd21578L, 0}, // _UIApplicationDidBecomeActiveNotification
@@ -879,23 +1041,131 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             patchKSecConstantSlot(emu, objc, slot[0]);
         }
 
-        // 缺省导出、App 会直接 br 到 0 的 Security 函数槽。SecItemDelete 返回 0（errSecSuccess），
-        // 其余返回 0/no-op：TicketGuard 的密钥删除/枚举只用于补偿刷新，失败不应中断请求组装。
-        long[][] securitySlots = new long[][]{
-            {0x11dd27450L, 0}, // _SecAccessControlCreateWithFlags
-            {0x11dd274b8L, 0}, // _SecItemDelete
-            {0x11dd274c8L, 0}, // _SecKeyCopyExternalRepresentation
-            {0x11dd274d0L, 0}, // _SecKeyCopyKeyExchangeResult
-            {0x11dd274d8L, 0}, // _SecKeyCopyPublicKey
-            {0x11dd274f0L, 0}, // _SecKeyCreateRandomKey
-            {0x11dd274f8L, 0}, // _SecKeyCreateSignature
-            {0x11dd27540L, 0}, // _SecKeyVerifySignature
-        };
-        for (long[] slot : securitySlots) {
-            patchTicketGuardSecuritySlot(emu, slot[0]);
+        // Pre-allocate P-256 ECDSA key/pub/sig & SecAccessControl ObjC objects outside Arm64Svc.handle
+        // so background BsdThread calls never re-enter Unicorn emulation.
+        Module cfMod = emu.getMemory().findModule("CoreFoundation");
+        Symbol cfRetain = cfMod != null ? cfMod.findSymbolByName("_CFRetain", false) : null;
+        NSData acObj = objc.newData(new byte[]{65, 67, 0, 1});
+        final long acPeer = acObj != null ? UnidbgPointer.nativeValue(acObj.getPointer()) : 0L;
+        NSString privKeyObj = objc.newString("SecPrivKeyP256");
+        NSString pubKeyObj = objc.newString("SecPubKeyP256");
+        final long fakePrivKeyPeer = privKeyObj != null ? UnidbgPointer.nativeValue(privKeyObj.getPointer()) : 0L;
+        final long fakePubKeyPeer = pubKeyObj != null ? UnidbgPointer.nativeValue(pubKeyObj.getPointer()) : 0L;
+        long pubKeyDataPeerTmp = 0L;
+        long sigDataPeerTmp = 0L;
+        try {
+            java.security.KeyPairGenerator kpg = java.security.KeyPairGenerator.getInstance("EC");
+            kpg.initialize(new java.security.spec.ECGenParameterSpec("secp256r1"));
+            java.security.KeyPair kp = kpg.generateKeyPair();
+            java.security.interfaces.ECPublicKey ecPub = (java.security.interfaces.ECPublicKey) kp.getPublic();
+            byte[] xRaw = ecPub.getW().getAffineX().toByteArray();
+            byte[] yRaw = ecPub.getW().getAffineY().toByteArray();
+            byte[] unc = new byte[65];
+            unc[0] = 4;
+            System.arraycopy(xRaw, Math.max(0, xRaw.length - 32), unc, 1 + Math.max(0, 32 - xRaw.length), Math.min(32, xRaw.length));
+            System.arraycopy(yRaw, Math.max(0, yRaw.length - 32), unc, 33 + Math.max(0, 32 - yRaw.length), Math.min(32, yRaw.length));
+            NSData pubData = objc.newData(unc);
+            pubKeyDataPeerTmp = pubData != null ? UnidbgPointer.nativeValue(pubData.getPointer()) : 0L;
+
+            java.security.Signature ecdsa = java.security.Signature.getInstance("SHA256withECDSA");
+            ecdsa.initSign(kp.getPrivate());
+            ecdsa.update("badger-p256-init".getBytes(StandardCharsets.UTF_8));
+            byte[] derSig = ecdsa.sign();
+            NSData sigData = objc.newData(derSig);
+            sigDataPeerTmp = sigData != null ? UnidbgPointer.nativeValue(sigData.getPointer()) : 0L;
+            if (cfRetain != null) {
+                for (long p : new long[]{acPeer, fakePrivKeyPeer, fakePubKeyPeer, pubKeyDataPeerTmp, sigDataPeerTmp}) {
+                    if (p != 0L) {
+                        for (int r = 0; r < 16; r++) {
+                            cfRetain.call(emu, p);
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ex) {
+            log.warn("[UNIDBG-TRACE][Engine#{}][SEC-STUB] P-256 prealloc failed: {}", engineId, ex.getMessage());
         }
-        log.info("[UNIDBG-TRACE][Engine#{}][SEC-STUB] TicketGuard Security shims installed (kSec={} fn={})",
-            engineId, kSecSlots.length, securitySlots.length);
+        final long pubKeyDataPeer = pubKeyDataPeerTmp;
+        final long sigDataPeer = sigDataPeerTmp;
+
+        // Patch Security GOT slots for SecItem* (overrides unidbg iOS 7.1 SecItemDelete+0xb4 null deref)
+        Module sec = emu.getMemory().findModule("Security");
+        if (sec != null) {
+            for (final String symName : new String[]{"_SecItemDelete", "_SecItemAdd", "_SecItemUpdate", "_SecItemCopyMatching"}) {
+                Symbol s = sec.findSymbolByName(symName);
+                if (s == null) continue;
+                long targetAddr = s.getAddress();
+                long stubPeer = emu.getSvcMemory().registerSvc(new Arm64Svc("badger_" + symName) {
+                    @Override
+                    public long handle(Emulator<?> e) {
+                        return "_SecItemCopyMatching".equals(symName) ? -25300L : 0L;
+                    }
+                }).peer;
+                for (long slotAddr = 0x11dd27400L; slotAddr < 0x11dd27600L; slotAddr += 8L) {
+                    UnidbgPointer slot = UnidbgPointer.pointer(emu, slotAddr);
+                    if (slot != null && slot.getLong(0) == targetAddr) {
+                        slot.setLong(0, stubPeer);
+                    }
+                }
+            }
+        }
+
+        overwriteGotSlot(emu, 0x11dd27450L, "_SecAccessControlCreateWithFlags", new Arm64Svc("badger_sec_ac") {
+            @Override public long handle(Emulator<?> e) { return acPeer; }
+        });
+        overwriteGotSlot(emu, 0x11dd274b8L, "_SecItemDelete", new Arm64Svc("badger_sec_item_delete") {
+            @Override public long handle(Emulator<?> e) { return 0L; }
+        });
+        overwriteGotSlot(emu, 0x11dd274f0L, "_SecKeyCreateRandomKey", new Arm64Svc("badger_sec_random_key") {
+            @Override public long handle(Emulator<?> e) { return fakePrivKeyPeer; }
+        });
+        overwriteGotSlot(emu, 0x11dd274d8L, "_SecKeyCopyPublicKey", new Arm64Svc("badger_sec_copy_pub") {
+            @Override public long handle(Emulator<?> e) { return fakePubKeyPeer; }
+        });
+        overwriteGotSlot(emu, 0x11dd274c8L, "_SecKeyCopyExternalRepresentation", new Arm64Svc("badger_sec_copy_ext") {
+            @Override public long handle(Emulator<?> e) { return pubKeyDataPeer; }
+        });
+        overwriteGotSlot(emu, 0x11dd274f8L, "_SecKeyCreateSignature", new Arm64Svc("badger_sec_sign") {
+            @Override public long handle(Emulator<?> e) { return sigDataPeer; }
+        });
+        patchTicketGuardSecuritySlot(emu, 0x11dd274d0L); // _SecKeyCopyKeyExchangeResult
+        patchTicketGuardSecuritySlot(emu, 0x11dd27540L); // _SecKeyVerifySignature
+
+        // Patch Badger fid=1005 chained-fixup addend slots (+0x102a330 & +0x23453c) for
+        // SecKeyCreateRandomKey & SecKeyCopyPublicKey (left 0 in iOS 7.1 Security -> 0 - 0x102a330 crash at 0x10052500c).
+        if (sec != null) {
+            Symbol cleanSym1 = sec.findSymbolByName("_SecKeyGetTypeID", false);
+            Symbol cleanSym2 = sec.findSymbolByName("_SecCertificateGetTypeID", false);
+            long cleanAddr1 = cleanSym1 != null ? cleanSym1.getAddress() : sec.base + 0x1000L;
+            long cleanAddr2 = cleanSym2 != null ? cleanSym2.getAddress() : cleanAddr1;
+            UnidbgPointer p1 = UnidbgPointer.pointer(emu, 0x11cd9b6b0L);
+            UnidbgPointer p2 = UnidbgPointer.pointer(emu, 0x11cd9b6b8L);
+            UnidbgPointer p3 = UnidbgPointer.pointer(emu, 0x120b31050L);
+            UnidbgPointer p4 = UnidbgPointer.pointer(emu, 0x120b31058L);
+            if (p1 != null) p1.setLong(0, cleanAddr1 + 0x102a330L);
+            if (p2 != null) p2.setLong(0, cleanAddr2 + 0x102a330L);
+            if (p3 != null) p3.setLong(0, cleanAddr1 + 0x23453cL);
+            if (p4 != null) p4.setLong(0, cleanAddr2 + 0x23453cL);
+            log.info("[UNIDBG-TRACE][Engine#{}][SEC-STUB] patched fid=1005 SecKey addend slots -> 0x{} / 0x{}",
+                engineId, Long.toHexString(cleanAddr1), Long.toHexString(cleanAddr2));
+        }
+
+        log.info("[UNIDBG-TRACE][Engine#{}][SEC-STUB] TicketGuard + Badger P-256 Security shims installed (kSec={})",
+            engineId, kSecSlots.length);
+    }
+
+    private void overwriteGotSlot(Emulator<DarwinFileIO> emu, long slotAddress, String name, Arm64Svc svc) {
+        try {
+            UnidbgPointer slot = UnidbgPointer.pointer(emu, slotAddress);
+            if (slot == null) return;
+            long peer = emu.getSvcMemory().registerSvc(svc).peer;
+            slot.setLong(0, peer);
+            log.debug("[UNIDBG-TRACE][Engine#{}][SEC-STUB] overwrote GOT 0x{} ({}) -> 0x{}",
+                engineId, Long.toHexString(slotAddress), name, Long.toHexString(peer));
+        } catch (Throwable ex) {
+            log.warn("[UNIDBG-TRACE][Engine#{}][SEC-STUB] overwrite GOT 0x{} ({}) failed: {}",
+                engineId, Long.toHexString(slotAddress), name, ex.getMessage());
+        }
     }
 
     /** 把 _kSec* / Notification 空槽绑定成指针指向真实 CFString 常量的全局变量（`NSString * const` 二级解引用语义）。 */
@@ -966,6 +1236,9 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         m.put(0x11dd274f0L, "_SecKeyCreateRandomKey");
         m.put(0x11dd274f8L, "_SecKeyCreateSignature");
         m.put(0x11dd27540L, "_SecKeyVerifySignature");
+        m.put(0x11dd275d0L, "kSecAttrAccessControl");
+        m.put(0x11dd275e8L, "kSecAttrAccessibleAfterFirstUnlock");
+        m.put(0x11dd275f0L, "kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly");
         m.put(0x11dd27628L, "_kSecAttrApplicationTag");
         m.put(0x11dd27690L, "_kSecAttrIsPermanent");
         m.put(0x11dd27698L, "_kSecAttrKeyClass");
@@ -983,6 +1256,13 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         m.put(0x11dd27828L, "_kSecClassIdentity");
         m.put(0x11dd27830L, "_kSecClassInternetPassword");
         m.put(0x11dd27838L, "_kSecClassKey");
+        m.put(0x11dd27850L, "kSecKeyAlgorithmECDHKeyExchangeStandard");
+        m.put(0x11dd27858L, "kSecKeyAlgorithmECDSASignatureMessageX962SHA1");
+        m.put(0x11dd27860L, "kSecKeyAlgorithmECDSASignatureMessageX962SHA224");
+        m.put(0x11dd27868L, "kSecKeyAlgorithmECDSASignatureMessageX962SHA256");
+        m.put(0x11dd27870L, "kSecKeyAlgorithmECDSASignatureMessageX962SHA384");
+        m.put(0x11dd27878L, "kSecKeyAlgorithmECDSASignatureMessageX962SHA512");
+        m.put(0x11dd27880L, "kSecKeyAlgorithmECIESEncryptionCofactorX963SHA256AESGCM");
         m.put(0x11dd278e0L, "_kSecPrivateKeyAttrs");
         m.put(0x11dd1f938L, "kTTNetServerConfigChangeNotification");
         m.put(0x11dd21578L, "UIApplicationDidBecomeActiveNotification");
@@ -2076,30 +2356,33 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
 
             ObjcClass dictCls = objc.lookUpClass("NSDictionary");
             if (dictCls != null) {
-                // btd_jsonStringEncoded / btd_jsonStringEncoded: -> 返回 "{}" NSString 常量指针
+                // Real native ARM64 btd_jsonStringEncoded via NSJSONSerialization + NSString.initWithData:encoding:4
+                // (falls back to "{}" / "[]" if serialization fails or returns nil)
                 com.github.unidbg.ios.objc.NSString emptyJsonObj = objc.newString("{}");
-                if (emptyJsonObj != null) {
-                    UnidbgPointer retEmptyJson = emu.getSvcMemory().allocate(24, "btd_json_empty_obj");
-                    retEmptyJson.setInt(0, 0x58000040); // ldr x0, [pc, #8] -> offset 8? 0+8=8
-                    retEmptyJson.setInt(4, 0xd65f03c0); // ret
-                    retEmptyJson.setLong(8, UnidbgPointer.nativeValue(emptyJsonObj.getPointer()));
-                    com.github.unidbg.memory.MemoryBlock noArgTypes = emu.getMemory().malloc(16, true);
-                    noArgTypes.getPointer().setString(0, "@16@0:8");
-                    classAddMethod.call(emu, dictCls.getPointer(), objc.registerName("btd_jsonStringEncoded"), retEmptyJson, noArgTypes.getPointer());
-                    classAddMethod.call(emu, dictCls.getPointer(), objc.registerName("btd_jsonStringEncoded:"), retEmptyJson, oneArgTypes.getPointer());
-                    classAddMethod.call(emu, dictCls.getPointer(), objc.registerName("btd_jsonStringPrettyEncoded"), retEmptyJson, noArgTypes.getPointer());
-                    ObjcClass arrCls = objc.lookUpClass("NSArray");
-                    if (arrCls != null) {
-                        com.github.unidbg.ios.objc.NSString emptyJsonArr = objc.newString("[]");
-                        UnidbgPointer retEmptyArr = emu.getSvcMemory().allocate(24, "btd_json_empty_arr");
-                        retEmptyArr.setInt(0, 0x58000040); // ldr x0, [pc, #8]
-                        retEmptyArr.setInt(4, 0xd65f03c0); // ret
-                        retEmptyArr.setLong(8, UnidbgPointer.nativeValue(emptyJsonArr.getPointer()));
-                        classAddMethod.call(emu, arrCls.getPointer(), objc.registerName("btd_jsonStringEncoded"), retEmptyArr, noArgTypes.getPointer());
-                        classAddMethod.call(emu, arrCls.getPointer(), objc.registerName("btd_jsonStringEncoded:"), retEmptyArr, oneArgTypes.getPointer());
+                com.github.unidbg.ios.objc.NSString emptyJsonArr = objc.newString("[]");
+                com.github.unidbg.memory.MemoryBlock noArgTypes = emu.getMemory().malloc(16, true);
+                noArgTypes.getPointer().setString(0, "@16@0:8");
+                UnidbgPointer dictJsonImp = buildNativeJsonStringEncodedStub(emu, objc, objcMsgSend, emptyJsonObj);
+                UnidbgPointer arrJsonImp = buildNativeJsonStringEncodedStub(emu, objc, objcMsgSend, emptyJsonArr);
+                if (dictJsonImp != null) {
+                    for (String clsName : new String[]{"NSDictionary", "__NSCFDictionary", "__NSDictionaryM",
+                        "__NSDictionaryI", "NSMutableDictionary"}) {
+                        ObjcClass c = objc.lookUpClass(clsName);
+                        if (c == null) continue;
+                        classAddMethod.call(emu, c.getPointer(), objc.registerName("btd_jsonStringEncoded"), dictJsonImp, noArgTypes.getPointer());
+                        classAddMethod.call(emu, c.getPointer(), objc.registerName("btd_jsonStringEncoded:"), dictJsonImp, oneArgTypes.getPointer());
+                        classAddMethod.call(emu, c.getPointer(), objc.registerName("btd_jsonStringPrettyEncoded"), dictJsonImp, noArgTypes.getPointer());
                     }
                 }
-                log.info("[UNIDBG-TRACE][Engine#{}][BTD-SHIM] Added NSDictionary btd_*ValueForKey & btd_jsonStringEncoded shims", engineId);
+                if (arrJsonImp != null) {
+                    for (String clsName : new String[]{"NSArray", "__NSArrayI", "__NSArrayM", "__NSCFArray", "NSMutableArray"}) {
+                        ObjcClass c = objc.lookUpClass(clsName);
+                        if (c == null) continue;
+                        classAddMethod.call(emu, c.getPointer(), objc.registerName("btd_jsonStringEncoded"), arrJsonImp, noArgTypes.getPointer());
+                        classAddMethod.call(emu, c.getPointer(), objc.registerName("btd_jsonStringEncoded:"), arrJsonImp, oneArgTypes.getPointer());
+                    }
+                }
+                log.info("[UNIDBG-TRACE][Engine#{}][BTD-SHIM] Added native NSJSONSerialization btd_jsonStringEncoded shims", engineId);
             }
 
             // NSMutableDictionary btd_setObject:forKey: -> __NSDictionaryM.setObject:forKey: (x2==nil || x3==nil 时忽略)
@@ -2686,7 +2969,35 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                 log.warn("[UNIDBG-TRACE][Engine#{}][CARRIER] mkdirs failed: {}", engineId, overlay.getAbsolutePath());
                 return;
             }
-            log.info("[UNIDBG-TRACE][Engine#{}][CARRIER] seeded {} (+Overlay)", engineId, base.getAbsolutePath());
+            new File(base, "BundleLinks").mkdirs();
+            new File(base, "Library").mkdirs();
+            // Seed authentic iPhone Carrier Bundle Overlay plists (matching real iPhone device layout)
+            String hwModel = System.getProperty("dtrait.hwModel", "D53gAP");
+            String boardPrefix = hwModel.endsWith("AP") ? hwModel.substring(0, hwModel.length() - 2) : hwModel;
+            String[] overlayNames = new String[]{
+                "device+carrier+46000+" + boardPrefix + "+53.0.plist",
+                "device+carrier+46001+" + boardPrefix + "+53.0.plist",
+                "device+carrier+46011+" + boardPrefix + "+53.0.plist",
+                "device+carrier+Default.bundle+" + boardPrefix + "+53.0.plist"
+            };
+            String plistBody = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                + "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+                + "<plist version=\"1.0\"><dict>"
+                + "<key>DataIndicatorOverrideForLTE</key><string>LTE</string>"
+                + "<key>DerPriFileName</key><string>overrides_" + boardPrefix + ".der.pri</string>"
+                + "<key>Enable4GByDefault</key><true/>"
+                + "</dict></plist>\n";
+            byte[] plistBytes = plistBody.getBytes(StandardCharsets.UTF_8);
+            int seededOverlay = 0;
+            for (String fn : overlayNames) {
+                File pf = new File(overlay, fn);
+                if (!pf.exists()) {
+                    java.nio.file.Files.write(pf.toPath(), plistBytes);
+                    seededOverlay++;
+                }
+            }
+            log.info("[UNIDBG-TRACE][Engine#{}][CARRIER] seeded {} (+Overlay plists={})",
+                engineId, base.getAbsolutePath(), seededOverlay);
             // d_m1 采集经 getMB0 读 MCMeta.plist 的文件属性：路径由两段 base64 拼成
             // /var/mobile/Library/UserConfigurationProfiles/PublicInfo/MCMeta.plist（反汇编 0x10038a468），
             // 文件缺失时 attributesOfItemAtPath: 返回 nil，DM1 结果恒 nil。补一个最小 plist 使属性查询成功。
@@ -2704,6 +3015,343 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             }
         } catch (Throwable t) {
             log.warn("[UNIDBG-TRACE][Engine#{}][CARRIER] seed failed: {}", engineId, t.getMessage());
+        }
+    }
+
+    /** Ensure Documents/bbox_acc exists inside the app container so Badger +p_b_init creates bbox_store_rk.bin cleanly. */
+    private void seedBadgerContainerDirs() {
+        try {
+            File appsDir = new File(workDir, workDirRelativeContainersPath());
+            if (!appsDir.isDirectory()) return;
+            File[] apps = appsDir.listFiles(File::isDirectory);
+            if (apps == null) return;
+            for (File app : apps) {
+                File bboxDir = new File(new File(app, "Documents"), "bbox_acc");
+                if (!bboxDir.exists() && bboxDir.mkdirs()) {
+                    log.info("[UNIDBG-TRACE][Engine#{}][BADGER-DIR] created {}", engineId, bboxDir.getAbsolutePath());
+                }
+            }
+        } catch (Throwable t) {
+            log.warn("[UNIDBG-TRACE][Engine#{}][BADGER-DIR] seed failed: {}", engineId, t.getMessage());
+        }
+    }
+
+    /** Build a thread-safe native ARM64 method calling NSJSONSerialization -> NSString(UTF-8). */
+    private UnidbgPointer buildNativeJsonStringEncodedStub(Emulator<DarwinFileIO> emu, ObjC objc,
+                                                           Symbol objcMsgSend, NSString fallbackStr) {
+        if (fallbackStr == null) return null;
+        long fallbackPeer = UnidbgPointer.nativeValue(fallbackStr.getPointer());
+        ObjcClass jsonSerCls = objc.lookUpClass("NSJSONSerialization");
+        ObjcClass nsStrCls = objc.lookUpClass("NSString");
+        if (objcMsgSend == null || jsonSerCls == null || nsStrCls == null) {
+            UnidbgPointer fb = emu.getSvcMemory().allocate(24, "btd_json_fallback");
+            fb.setInt(0, 0x58000040); // ldr x0, [pc, #8]
+            fb.setInt(4, 0xd65f03c0); // ret
+            fb.setLong(8, fallbackPeer);
+            return fb;
+        }
+        UnidbgPointer code = emu.getSvcMemory().allocate(192, "btd_json_native");
+        int[] insns = new int[]{
+            0xa9be7bfd, // +0x00: stp x29, x30, [sp, #-0x20]!
+            0x910003fd, // +0x04: mov x29, sp
+            0xa90153f3, // +0x08: stp x19, x20, [sp, #0x10]
+            0xaa0003f3, // +0x0c: mov x19, x0
+            0x58000354, // +0x10: ldr x20, [pc, #0x68] -> 0x78 (objc_msgSend)
+            0x58000360, // +0x14: ldr x0,  [pc, #0x6c] -> 0x80 (NSJSONSerialization)
+            0x58000381, // +0x18: ldr x1,  [pc, #0x70] -> 0x88 (dataWithJSONObject:options:error:)
+            0xaa1303e2, // +0x1c: mov x2, x19
+            0xd2800003, // +0x20: mov x3, #0
+            0xd2800004, // +0x24: mov x4, #0
+            0xd63f0280, // +0x28: blr x20
+            0xb40001a0, // +0x2c: cbz x0, +0x34 -> 0x60 (fallback)
+            0xaa0003f3, // +0x30: mov x19, x0 (NSData*)
+            0x580002e0, // +0x34: ldr x0,  [pc, #0x5c] -> 0x90 (NSString)
+            0x58000301, // +0x38: ldr x1,  [pc, #0x60] -> 0x98 (alloc)
+            0xd63f0280, // +0x3c: blr x20
+            0x58000301, // +0x40: ldr x1,  [pc, #0x60] -> 0xa0 (initWithData:encoding:)
+            0xaa1303e2, // +0x44: mov x2, x19
+            0xd2800083, // +0x48: mov x3, #4 (NSUTF8StringEncoding)
+            0xd63f0280, // +0x4c: blr x20
+            0xb4000080, // +0x50: cbz x0, +0x10 -> 0x60 (fallback)
+            0x580002a1, // +0x54: ldr x1,  [pc, #0x54] -> 0xa8 (autorelease)
+            0xd63f0280, // +0x58: blr x20
+            0x14000002, // +0x5c: b +0x08 -> 0x64 (done)
+            0x58000280, // +0x60: ldr x0,  [pc, #0x50] -> 0xb0 (fallbackStr)
+            0xa94153f3, // +0x64: ldp x19, x20, [sp, #0x10]
+            0xa8c27bfd, // +0x68: ldp x29, x30, [sp], #0x20
+            0xd65f03c0, // +0x6c: ret
+            0xd503201f, // +0x70: nop
+            0xd503201f, // +0x74: nop
+        };
+        for (int i = 0; i < insns.length; i++) {
+            code.setInt(i * 4L, insns[i]);
+        }
+        code.setLong(0x78L, objcMsgSend.getAddress());
+        code.setLong(0x80L, UnidbgPointer.nativeValue(jsonSerCls.getPointer()));
+        code.setLong(0x88L, UnidbgPointer.nativeValue(objc.registerName("dataWithJSONObject:options:error:")));
+        code.setLong(0x90L, UnidbgPointer.nativeValue(nsStrCls.getPointer()));
+        code.setLong(0x98L, UnidbgPointer.nativeValue(objc.registerName("alloc")));
+        code.setLong(0xa0L, UnidbgPointer.nativeValue(objc.registerName("initWithData:encoding:")));
+        code.setLong(0xa8L, UnidbgPointer.nativeValue(objc.registerName("autorelease")));
+        code.setLong(0xb0L, fallbackPeer);
+        return code;
+    }
+
+    /** Filter emulator helper libraries (libhookzz/CydiaSubstrate) from Dyld64 _dyld_* SVCs so fid=1003.11 is clean. */
+    private void installDyldImageFilter(final Emulator<DarwinFileIO> emu) {
+        try {
+            Object dyldObj = emu.getDlfcn();
+            java.lang.reflect.Field fCnt = dyldObj.getClass().getDeclaredField("__dyld_image_count");
+            java.lang.reflect.Field fName = dyldObj.getClass().getDeclaredField("__dyld_get_image_name");
+            java.lang.reflect.Field fHdr = dyldObj.getClass().getDeclaredField("__dyld_get_image_header");
+            java.lang.reflect.Field fSlide = dyldObj.getClass().getDeclaredField("__dyld_get_image_vmaddr_slide");
+            fCnt.setAccessible(true);
+            fName.setAccessible(true);
+            fHdr.setAccessible(true);
+            fSlide.setAccessible(true);
+            long pCnt = ((UnidbgPointer) fCnt.get(dyldObj)).peer;
+            long pName = ((UnidbgPointer) fName.get(dyldObj)).peer;
+            long pHdr = ((UnidbgPointer) fHdr.get(dyldObj)).peer;
+            long pSlide = ((UnidbgPointer) fSlide.get(dyldObj)).peer;
+
+            final MachOLoader loader = (MachOLoader) emu.getMemory();
+            final java.lang.reflect.Method getModsM = MachOLoader.class.getDeclaredMethod("getLoadedModulesNoVirtual");
+            getModsM.setAccessible(true);
+
+            java.lang.reflect.Field svcMapF = emu.getSvcMemory().getClass().getDeclaredField("svcMap");
+            svcMapF.setAccessible(true);
+            @SuppressWarnings("unchecked")
+            Map<Integer, Svc> svcMap = (Map<Integer, Svc>) svcMapF.get(emu.getSvcMemory());
+
+            int svcCnt = (emu.getMemory().pointer(pCnt).getInt(0) >> 5) & 0xffff;
+            int svcName = (emu.getMemory().pointer(pName).getInt(0) >> 5) & 0xffff;
+            int svcHdr = (emu.getMemory().pointer(pHdr).getInt(0) >> 5) & 0xffff;
+            int svcSlide = (emu.getMemory().pointer(pSlide).getInt(0) >> 5) & 0xffff;
+
+            final java.util.function.Supplier<List<MachOModule>> cleanMods = () -> {
+                List<MachOModule> out = new ArrayList<>();
+                try {
+                    @SuppressWarnings("unchecked")
+                    java.util.Collection<Module> all = (java.util.Collection<Module>) getModsM.invoke(loader);
+                    for (Module m : all) {
+                        if (!(m instanceof MachOModule)) continue;
+                        MachOModule mm = (MachOModule) m;
+                        String p = mm.getPath();
+                        String pl = p != null ? p.toLowerCase() : "";
+                        if (pl.contains("substrate") || pl.contains("hookzz") || pl.contains("cydia")) {
+                            continue;
+                        }
+                        out.add(mm);
+                    }
+                } catch (Throwable ignored) {
+                }
+                return out;
+            };
+
+            svcMap.put(svcCnt, new Arm64Svc("filtered_dyld_image_count") {
+                @Override public long handle(Emulator<?> e) { return cleanMods.get().size(); }
+            });
+            svcMap.put(svcName, new Arm64Svc("filtered_dyld_get_image_name") {
+                @Override
+                public long handle(Emulator<?> e) {
+                    int idx = e.getContext().getIntArg(0);
+                    List<MachOModule> mods = cleanMods.get();
+                    if (idx < 0 || idx >= mods.size()) return 0L;
+                    return mods.get(idx).createPathMemory(e.getSvcMemory()).peer;
+                }
+            });
+            svcMap.put(svcHdr, new Arm64Svc("filtered_dyld_get_image_header") {
+                @Override
+                public long handle(Emulator<?> e) {
+                    int idx = e.getContext().getIntArg(0);
+                    List<MachOModule> mods = cleanMods.get();
+                    if (idx < 0 || idx >= mods.size()) return 0L;
+                    return mods.get(idx).machHeader;
+                }
+            });
+            svcMap.put(svcSlide, new Arm64Svc("filtered_dyld_get_image_vmaddr_slide") {
+                @Override
+                public long handle(Emulator<?> e) {
+                    int idx = e.getContext().getIntArg(0);
+                    List<MachOModule> mods = cleanMods.get();
+                    if (idx < 0 || idx >= mods.size()) return 0L;
+                    return mods.get(idx).slide;
+                }
+            });
+            log.info("[UNIDBG-TRACE][Engine#{}][DYLD-FILTER] wrapped _dyld_* svcMap entries ({},{},{},{})",
+                engineId, svcCnt, svcName, svcHdr, svcSlide);
+        } catch (Throwable t) {
+            log.warn("[UNIDBG-TRACE][Engine#{}][DYLD-FILTER] failed: {}", engineId, t.getMessage());
+        }
+    }
+
+    /**
+     * Install realistic iPhone ObjC profile shims for Badger collectors:
+     * - disabledFeatures -> @[@"3001"]
+     * - TTNetworkManager publicIPv4List / publicIPv6List (fid=21)
+     * - Motion sensor sample collector 0x101040150 (fid=32)
+     */
+    private void installBadgerProfileShims(final Emulator<DarwinFileIO> emu, final ObjC objc) {
+        try {
+            Module libobjc = emu.getMemory().findModule("libobjc.A.dylib");
+            Symbol classReplaceMethod = libobjc != null ? libobjc.findSymbolByName("_class_replaceMethod") : null;
+            Module cfMod = emu.getMemory().findModule("CoreFoundation");
+            Symbol cfRetain = cfMod != null ? cfMod.findSymbolByName("_CFRetain", false) : null;
+            if (classReplaceMethod == null) return;
+
+            com.github.unidbg.memory.MemoryBlock noArgTypes = emu.getMemory().malloc(16, true);
+            noArgTypes.getPointer().setString(0, "@16@0:8");
+            ObjcClass nsArrayCls = objc.lookUpClass("NSArray");
+
+            // 1. +[UcKmLDIQJOfnwibvJ7Gb0YFj0X74 disabledFeatures] -> @[@"3001"]
+            ObjcClass handlerCls = objc.lookUpClass(BADGER_HANDLER_CLASS);
+            if (handlerCls != null && nsArrayCls != null) {
+                ObjcClass handlerMeta = handlerCls.getMeta();
+                NSString s3001 = objc.newString("3001");
+                ObjcObject disArr = nsArrayCls.callObjc("arrayWithObject:", s3001);
+                if (handlerMeta != null && disArr != null) {
+                    long disPeer = UnidbgPointer.nativeValue(disArr.getPointer());
+                    if (cfRetain != null) {
+                        for (int i = 0; i < 8; i++) cfRetain.call(emu, disPeer);
+                    }
+                    UnidbgPointer stub = emu.getSvcMemory().allocate(24, "badger_disabled_features");
+                    stub.setInt(0, 0x58000040); // ldr x0, [pc, #8]
+                    stub.setInt(4, 0xd65f03c0); // ret
+                    stub.setLong(8, disPeer);
+                    classReplaceMethod.call(emu, handlerMeta.getPointer(), objc.registerName("disabledFeatures"),
+                        stub, noArgTypes.getPointer());
+                    log.info("[UNIDBG-TRACE][Engine#{}][BADGER-PROFILE] +[{} disabledFeatures] -> [@\"3001\"]",
+                        engineId, BADGER_HANDLER_CLASS);
+                }
+            }
+
+            // 2. TTNetworkManager (external bind @ 0x11f69b170) publicIPv4List / publicIPv6List for fid=21
+            ObjcClass ttNetCls = objc.lookUpClass("TTNetworkManager");
+            if (ttNetCls == null) {
+                Symbol allocPair = libobjc.findSymbolByName("_objc_allocateClassPair");
+                Symbol regPair = libobjc.findSymbolByName("_objc_registerClassPair");
+                ObjcClass nsObjCls = objc.lookUpClass("NSObject");
+                if (allocPair != null && regPair != null && nsObjCls != null) {
+                    com.github.unidbg.memory.MemoryBlock nameBlk = emu.getMemory().malloc(32, true);
+                    nameBlk.getPointer().setString(0, "TTNetworkManager");
+                    long newClsPeer = allocPair.call(emu, nsObjCls.getPointer(), nameBlk.getPointer(), 0L).longValue();
+                    if (newClsPeer != 0L) {
+                        regPair.call(emu, newClsPeer);
+                        ttNetCls = objc.lookUpClass("TTNetworkManager");
+                    }
+                }
+            }
+            if (ttNetCls != null && nsArrayCls != null) {
+                long ttNetClsPeer = UnidbgPointer.nativeValue(ttNetCls.getPointer());
+                UnidbgPointer classRefSlot = UnidbgPointer.pointer(emu, 0x11f69b170L);
+                if (classRefSlot != null && classRefSlot.getLong(0) == 0L) {
+                    classRefSlot.setLong(0, ttNetClsPeer);
+                }
+                String ipv4 = System.getProperty("dtrait.publicIpv4", "114.242.248.10");
+                String ipv6 = System.getProperty("dtrait.publicIpv6", "2409:8a00:8410:2b00:14c2:9a8f:6e11:3d04");
+                ObjcObject v4Arr = nsArrayCls.callObjc("arrayWithObject:", objc.newString(ipv4));
+                ObjcObject v6Arr = nsArrayCls.callObjc("arrayWithObject:", objc.newString(ipv6));
+                if (v4Arr != null && v6Arr != null) {
+                    long v4Peer = UnidbgPointer.nativeValue(v4Arr.getPointer());
+                    long v6Peer = UnidbgPointer.nativeValue(v6Arr.getPointer());
+                    if (cfRetain != null) {
+                        for (int i = 0; i < 8; i++) {
+                            cfRetain.call(emu, v4Peer);
+                            cfRetain.call(emu, v6Peer);
+                        }
+                    }
+                    // +[TTNetworkManager shareInstance] returns class object itself (responds to +publicIPv4List/+publicIPv6List)
+                    ObjcClass ttNetMeta = ttNetCls.getMeta();
+                    UnidbgPointer shareStub = emu.getSvcMemory().allocate(24, "ttnet_share_instance");
+                    shareStub.setInt(0, 0x58000040);
+                    shareStub.setInt(4, 0xd65f03c0);
+                    shareStub.setLong(8, ttNetClsPeer);
+                    UnidbgPointer v4Stub = emu.getSvcMemory().allocate(24, "ttnet_ipv4_list");
+                    v4Stub.setInt(0, 0x58000040);
+                    v4Stub.setInt(4, 0xd65f03c0);
+                    v4Stub.setLong(8, v4Peer);
+                    UnidbgPointer v6Stub = emu.getSvcMemory().allocate(24, "ttnet_ipv6_list");
+                    v6Stub.setInt(0, 0x58000040);
+                    v6Stub.setInt(4, 0xd65f03c0);
+                    v6Stub.setLong(8, v6Peer);
+                    classReplaceMethod.call(emu, ttNetCls.getPointer(), objc.registerName("publicIPv4List"),
+                        v4Stub, noArgTypes.getPointer());
+                    classReplaceMethod.call(emu, ttNetCls.getPointer(), objc.registerName("publicIPv6List"),
+                        v6Stub, noArgTypes.getPointer());
+                    if (ttNetMeta != null) {
+                        classReplaceMethod.call(emu, ttNetMeta.getPointer(), objc.registerName("shareInstance"),
+                            shareStub, noArgTypes.getPointer());
+                        classReplaceMethod.call(emu, ttNetMeta.getPointer(), objc.registerName("publicIPv4List"),
+                            v4Stub, noArgTypes.getPointer());
+                        classReplaceMethod.call(emu, ttNetMeta.getPointer(), objc.registerName("publicIPv6List"),
+                            v6Stub, noArgTypes.getPointer());
+                    }
+                    log.info("[UNIDBG-TRACE][Engine#{}][BADGER-PROFILE] TTNetworkManager IPv4/IPv6 shims installed @ 0x{} (fid=21)",
+                        engineId, Long.toHexString(ttNetClsPeer));
+                }
+            }
+
+            // 3. fid=32 motion sensor collector (0x101040150): populate handheld iPhone accel & gyro samples (13 samples ~200ms @60Hz)
+            // Pre-allocate C strings & pointer arrays outside hook (never re-enter malloc inside ReplaceCallback)
+            final int sampleCount = 13;
+            final com.github.unidbg.memory.MemoryBlock accelArrBlk = emu.getMemory().malloc(sampleCount * 8, true);
+            final com.github.unidbg.memory.MemoryBlock gyroArrBlk = emu.getMemory().malloc(sampleCount * 8, true);
+            constantEnumerators.put(UnidbgPointer.nativeValue(accelArrBlk.getPointer()), accelArrBlk);
+            constantEnumerators.put(UnidbgPointer.nativeValue(gyroArrBlk.getPointer()), gyroArrBlk);
+            final String[] accelSamples = new String[]{
+                "0.0142,-0.6421,-0.7664", "0.0158,-0.6409,-0.7671", "0.0135,-0.6430,-0.7658",
+                "0.0149,-0.6417,-0.7668", "0.0161,-0.6412,-0.7670", "0.0138,-0.6425,-0.7662",
+                "0.0145,-0.6419,-0.7666", "0.0152,-0.6414,-0.7669", "0.0140,-0.6422,-0.7663",
+                "0.0147,-0.6418,-0.7667", "0.0155,-0.6411,-0.7672", "0.0139,-0.6427,-0.7660",
+                "0.0144,-0.6420,-0.7665"
+            };
+            final String[] gyroSamples = new String[]{
+                "0.0012,-0.0021,0.0008", "0.0015,-0.0018,0.0005", "0.0009,-0.0024,0.0011",
+                "0.0011,-0.0019,0.0007", "0.0014,-0.0022,0.0006", "0.0008,-0.0020,0.0009",
+                "0.0013,-0.0017,0.0004", "0.0010,-0.0023,0.0010", "0.0012,-0.0021,0.0008",
+                "0.0011,-0.0019,0.0006", "0.0014,-0.0016,0.0005", "0.0009,-0.0022,0.0009",
+                "0.0012,-0.0020,0.0007"
+            };
+            for (int i = 0; i < sampleCount; i++) {
+                com.github.unidbg.memory.MemoryBlock ab = emu.getMemory().malloc(32, true);
+                ab.getPointer().setString(0, accelSamples[i]);
+                constantEnumerators.put(UnidbgPointer.nativeValue(ab.getPointer()), ab);
+                accelArrBlk.getPointer().setLong(i * 8L, ab.getPointer().peer);
+
+                com.github.unidbg.memory.MemoryBlock gb = emu.getMemory().malloc(32, true);
+                gb.getPointer().setString(0, gyroSamples[i]);
+                constantEnumerators.put(UnidbgPointer.nativeValue(gb.getPointer()), gb);
+                gyroArrBlk.getPointer().setLong(i * 8L, gb.getPointer().peer);
+            }
+            final long accelArrPeer = accelArrBlk.getPointer().peer;
+            final long gyroArrPeer = gyroArrBlk.getPointer().peer;
+            IHookZz hz = HookZz.getInstance(emu);
+            hz.replace(0x101040150L, new ReplaceCallback() {
+                @Override
+                public HookStatus onCall(Emulator<?> e, long originFunction) {
+                    long outStruct = ((EditableArm64RegisterContext) e.getContext()).getXLong(8); // indirect return struct pointer in x8
+                    if (outStruct > 0x10000L) {
+                        UnidbgPointer p = UnidbgPointer.pointer(e, outStruct);
+                        p.setLong(0, System.currentTimeMillis());
+                        p.setLong(8, accelArrPeer);
+                        p.setLong(16, sampleCount);
+                        p.setLong(24, gyroArrPeer);
+                        p.setLong(32, sampleCount);
+                    }
+                    return HookStatus.LR(e, 0L);
+                }
+            });
+            // Note: 0x1010735d4 frees the struct populated by 0x101040150; make it no-op so static sample buffers stay valid
+            hz.replace(0x1010735d4L, new ReplaceCallback() {
+                @Override
+                public HookStatus onCall(Emulator<?> e, long originFunction) {
+                    return HookStatus.LR(e, 0L);
+                }
+            });
+            log.info("[UNIDBG-TRACE][Engine#{}][BADGER-PROFILE] fid=32 motion sensor collector hooked ({} accel + {} gyro samples)",
+                engineId, sampleCount, sampleCount);
+        } catch (Throwable t) {
+            log.warn("[UNIDBG-TRACE][Engine#{}][BADGER-PROFILE] failed: {}", engineId, t.getMessage());
         }
     }
 
@@ -3567,10 +4215,32 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                     if (ctx == null) {
                         return new BadgerCollectResult(null, 0, "", false, "context init returned nil");
                     }
+                    ObjcClass handlerCls = lookupCachedClass(objc, BADGER_HANDLER_CLASS);
+                    if (handlerCls == null) {
+                        return new BadgerCollectResult(null, 0, "", false, "handler class not found: " + BADGER_HANDLER_CLASS);
+                    }
+                    if (!badgerBootstrapped) {
+                        objc.msgSend(emu, handlerCls, objc.registerName("p_b_init"));
+                        String fConfig = System.getProperty("dtrait.fConfig", DEFAULT_BADGER_F_CONFIG);
+                        if (fConfig != null && !fConfig.isEmpty()) {
+                            com.github.unidbg.memory.MemoryBlock fcBlk = emu.getMemory().malloc(fConfig.length() + 16, true);
+                            try {
+                                fcBlk.getPointer().setString(0, fConfig);
+                                emu.eFunc(0x100f969b8L, fcBlk.getPointer().peer);
+                            } finally {
+                                try { fcBlk.free(); } catch (Throwable ignored) {}
+                            }
+                        }
+                        objc.msgSend(emu, handlerCls, objc.registerName("heB1Baq2esRZogpPcQ37V7xkc"));
+                        badgerBootstrapped = true;
+                        log.info("[BADGER][Engine#{}] bootstrapped +p_b_init -> f_config -> +heB1Baq2esRZogpPcQ37V7xkc", engineId);
+                    }
                     ctx.callObjc("setBadgerScene:", 23L);
-                    ctx.callObjc("setCollectMode:", 5L);
+                    ctx.callObjc("setCollectMode:", 3L);
                     ctx.callObjc("setNeedAsync:", 0L);
                     ctx.callObjc("setIsCheckAppActivity:", 0L);
+                    ctx.callObjc("setTriggerStage:", objc.newString("periodic_first"));
+                    ctx.callObjc("setCollectStage:", objc.newString("collect_pre"));
                     ctx.callObjc("setSingleScenefrequencyControlInterval:", 0L);
                     ctx.callObjc("setFrequencyControlInterval:", 0L);
                     ctx.callObjc("setPath:", objc.newString("/passport/dtrait/sinr/"));
@@ -3579,10 +4249,6 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                     if (deviceId != null && !deviceId.isEmpty()) {
                         ctx.callObjc("setDeviceId:", objc.newString(deviceId));
                         ctx.callObjc("setChallengeOriginKey:", objc.newString(deviceId));
-                    }
-                    ObjcClass handlerCls = lookupCachedClass(objc, BADGER_HANDLER_CLASS);
-                    if (handlerCls == null) {
-                        return new BadgerCollectResult(null, 0, "", false, "handler class not found: " + BADGER_HANDLER_CLASS);
                     }
                     long startedAt = System.nanoTime();
                     try {
