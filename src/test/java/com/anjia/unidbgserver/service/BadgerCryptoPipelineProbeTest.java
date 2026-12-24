@@ -230,10 +230,13 @@ class BadgerCryptoPipelineProbeTest {
                 }
             });
 
-            // Run 2 rounds via production API to compare per-call randomness vs constants
+            // Run 2 rounds via production API: round 1 with secTs/secTsV2, round 2 without (verify clean zeroing!)
+            String testSecTs = "#9xrcflr+iz3w9UrFFEeLqh5CGX/pTXWARmKaReXQnU+vqS6PpbxYUmHjh31H";
+            Long testSecTsV2 = 1798125999L;
             for (int r = 1; r <= 2; r++) {
                 GraceIpaEngine.BadgerCollectResult res = engine.generateBadgerPayload(
-                    "2301699802836459", null, null, null, null, 1, false, 10000L);
+                    "2301699802836459", null, null, null, null, 1, false, 10000L,
+                    r == 1 ? testSecTs : null, r == 1 ? testSecTsV2 : null);
                 System.out.printf("[PIPE-RES#%d] valid=%s decodedLen=%d head8=%s signal=%d err=%s%n",
                     r, res.valid, res.decodedLen, res.head8Hex, res.signal, res.error);
                 org.junit.jupiter.api.Assertions.assertTrue(res.valid, "Expected valid Badger payload");

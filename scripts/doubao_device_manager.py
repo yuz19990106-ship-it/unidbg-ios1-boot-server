@@ -171,6 +171,10 @@ class DouBaoDevice:
         # signal 由签名服 dtrait/generate 响应的原生回调真实值填入，用作 sinr 的 badger_signal。
         # 0 表示尚未生成或未保存。
         self.badger_signal: int = int(self.device_info.get("badger_signal") or 0)
+        # s_ts / s_ts_v2 来自前置接口响应头 bd-ticket-guard-sec-ts / bd-ticket-guard-ts（如 /passport/user_info/get_sec_ts/）
+        self.badger_sec_ts: str = str(self.device_info.get("badger_sec_ts") or "")
+        self.badger_sec_ts_v2: int = int(self.device_info.get("badger_sec_ts_v2") or 0)
+        self._badger_sec_ts_at: float = float(self.device_info.get("badger_sec_ts_at") or 0.0)
         # x-ss-cookie 早期阶段标记：全新设备冷注册响应即下发 odin_tt 时，log_settings/
         # app_alert_check/app_log batch#1 仍须走 HAR #141/#120/#114 的
         # install_id; odin_tt_v2; ttreq 分支（延至 arithmetics 刷新 odin_tt 后再清除）。
@@ -954,6 +958,19 @@ class DouBaoDevice:
             raise ValueError(f"不支持的 HTTP 方法: {method}")
         try:
             self.sync_cookies_from_response(_resp)
+        except Exception:
+            pass
+        # 自动捕获响应头中的 bd-ticket-guard-sec-ts / bd-ticket-guard-ts，供 Badger s_ts / s_ts_v2 注入
+        try:
+            resp_hdrs = {k.lower(): v for k, v in _resp.headers.items()}
+            sec_ts_hdr = (resp_hdrs.get("bd-ticket-guard-sec-ts") or "").strip()
+            ts_hdr = (resp_hdrs.get("bd-ticket-guard-ts") or "").strip()
+            if sec_ts_hdr:
+                self.badger_sec_ts = sec_ts_hdr
+                self._badger_sec_ts_at = time.time()
+            if ts_hdr and ts_hdr.isdigit():
+                self.badger_sec_ts_v2 = int(ts_hdr)
+                self._badger_sec_ts_at = time.time()
         except Exception:
             pass
         return _resp

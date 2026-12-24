@@ -151,6 +151,10 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
      */
     private volatile UnidbgPointer badgerCompletionStubCode;
     private volatile Emulator<DarwinFileIO> badgerCompletionStubEmulator;
+    /** Badger s_ts_v2 callback stub (base+0xf8 = int64_t (*)(void)) cached per emulator. */
+    private volatile UnidbgPointer badgerSecTsV2ProviderPtr;
+    private volatile Emulator<DarwinFileIO> badgerSecTsV2ProviderEmulator;
+    private volatile long activeBadgerSecTsV2;
     /** Badger +p_b_init / f_config / +heB1Baq2esRZogpPcQ37V7xkc 是否已在该 emulator 上完成一次初始化。 */
     private volatile boolean badgerBootstrapped;
     private static final String DEFAULT_BADGER_F_CONFIG =
@@ -4132,6 +4136,14 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
     public BadgerCollectResult generateBadgerPayload(String deviceId, String dtraitPk1, String dtraitPk2,
                                                      String pk1Version, String pk2Version,
                                                      int dtraitVersion, boolean bindDtrait, long timeoutMs) {
+        return generateBadgerPayload(deviceId, dtraitPk1, dtraitPk2, pk1Version, pk2Version,
+            dtraitVersion, bindDtrait, timeoutMs, null, null);
+    }
+
+    public BadgerCollectResult generateBadgerPayload(String deviceId, String dtraitPk1, String dtraitPk2,
+                                                     String pk1Version, String pk2Version,
+                                                     int dtraitVersion, boolean bindDtrait, long timeoutMs,
+                                                     String secTs, Long secTsV2) {
         if (!isIpaAvailable()) {
             return new BadgerCollectResult(null, 0, "", false, "IPA unavailable");
         }
@@ -4267,6 +4279,37 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                         }
                     } else {
                         emu.eFunc(0x100fcb1e8L, 0L, 1L);
+                    }
+                    // Sync s_ts (base+0x100 = 0x1219bcd50, char[64]) & s_ts_v2 callback (base+0xf8 = 0x1219bcd48, int64_t(*)(void))
+                    // from upstream bd-ticket-guard-sec-ts / bd-ticket-guard-ts response headers;
+                    // always zero-fill when omitted so stale values never leak across reused emulator requests.
+                    long slide = graceModule != null ? graceModule.base : 0L;
+                    UnidbgPointer stsV2FnSlot = UnidbgPointer.pointer(emu, 0x1219bcd48L + slide);
+                    UnidbgPointer stsPtr = UnidbgPointer.pointer(emu, 0x1219bcd50L + slide);
+                    if (stsV2FnSlot != null && stsPtr != null) {
+                        byte[] zero64 = new byte[64];
+                        if (secTs != null && !secTs.isEmpty()) {
+                            byte[] utf8 = secTs.getBytes(StandardCharsets.UTF_8);
+                            int copyLen = Math.min(utf8.length, 63);
+                            System.arraycopy(utf8, 0, zero64, 0, copyLen);
+                        }
+                        stsPtr.write(0, zero64, 0, 64);
+                        if (secTsV2 != null && secTsV2.longValue() > 0L) {
+                            if (badgerSecTsV2ProviderPtr == null || badgerSecTsV2ProviderEmulator != emu) {
+                                badgerSecTsV2ProviderPtr = emu.getSvcMemory().registerSvc(new Arm64Svc("badger_sec_ts_v2") {
+                                    @Override
+                                    public long handle(Emulator<?> e) {
+                                        return activeBadgerSecTsV2;
+                                    }
+                                });
+                                badgerSecTsV2ProviderEmulator = emu;
+                            }
+                            activeBadgerSecTsV2 = secTsV2.longValue();
+                            stsV2FnSlot.setLong(0, badgerSecTsV2ProviderPtr.peer);
+                        } else {
+                            activeBadgerSecTsV2 = 0L;
+                            stsV2FnSlot.setLong(0, 0L);
+                        }
                     }
                     long startedAt = System.nanoTime();
                     try {

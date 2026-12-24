@@ -230,7 +230,9 @@ public class EnhancedDeviceController {
         @RequestParam(required = false) String pk2Version,
         @RequestParam(required = false) String gfConfig,
         @RequestParam(required = false, defaultValue = "0") long type,
-        @RequestParam(required = false) String scene
+        @RequestParam(required = false) String scene,
+        @RequestParam(required = false) String secTs,
+        @RequestParam(required = false) Long secTsV2
     ) {
         try {
             if (graceIpaEngine == null || !graceIpaEngine.isReady()) {
@@ -244,8 +246,9 @@ public class EnhancedDeviceController {
             // 校验未通过（降级残缺）才返 501 并回实测 decodedLen。
             boolean wantsBadger = "23".equals(scene) || !GraceIpaEngine.isSupportedBdInstallDtraitType(type);
             if (wantsBadger) {
+                String cleanSecTs = (secTs != null && !secTs.trim().isEmpty()) ? secTs.trim() : null;
                 String cachedDeviceId = deviceId != null && !deviceId.trim().isEmpty() ? deviceId.trim() : null;
-                String cached = graceIpaEngine.getBadgerPayload(cachedDeviceId);
+                String cached = (cleanSecTs == null && secTsV2 == null) ? graceIpaEngine.getBadgerPayload(cachedDeviceId) : null;
                 if (cached != null && GraceIpaEngine.isValidBadgerPayload(cached)) {
                     Map<String, Object> ok = new LinkedHashMap<>();
                     ok.put("status", "success");
@@ -282,7 +285,8 @@ public class EnhancedDeviceController {
                 }
                 int bVersion = fpBadger.getDtraitVersion() != null ? fpBadger.getDtraitVersion() : 0;
                 GraceIpaEngine.BadgerCollectResult coll = graceIpaEngine.generateBadgerPayload(
-                    badgerDeviceId, bPk1, bPk2, bPk1Ver, bPk2Ver, bVersion, bindDtrait, timeoutMs);
+                    badgerDeviceId, bPk1, bPk2, bPk1Ver, bPk2Ver, bVersion, bindDtrait, timeoutMs,
+                    cleanSecTs, secTsV2);
                 if (coll.valid && coll.payloadB64 != null) {
                     Map<String, Object> ok = new LinkedHashMap<>();
                     ok.put("status", "success");

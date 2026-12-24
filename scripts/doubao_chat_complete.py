@@ -522,6 +522,50 @@ class DouBaoChat:
         print(f"  {'✓' if ok else '⚠️'} enter_conversation: HTTP {response.status_code}")
         return ok
 
+    def fetch_sec_ts(self) -> bool:
+        """调用 /passport/user_info/get_sec_ts/ 获取 bd-ticket-guard-sec-ts 与 bd-ticket-guard-ts（对齐 HAR #99）。"""
+        sinr_params = {
+            "app_version_in_dbact_sdk": "16.0.0.47",
+            "doubao_account_sdk_version": "0.0.2",
+            "identity_token_client_request": "1",
+            "install_id": self.device.install_id,
+            "is_from_ttaccountsdk": "1",
+            "multi_login": "1",
+            "os_type": "5",
+            "passport-sdk-version": "5.19.0",
+            "passport_support_flow": "flow_ban,verify",
+            "resolution": "1170*2532",
+            "ssmix": "a",
+            "terminal_type": "4",
+            "use_new_token_expire_rule": "1",
+        }
+        extra_headers = {
+            "x-tt-request-tag": "t=0;n=0;s=-1",
+            "passport-sdk-version": "5.19.0",
+            "passport-sdk-settings": "device_transfer_s_0,device_transfer_ab_0",
+            "scene": "0",
+            **self.device.build_bd_ticket_guard_headers(),
+        }
+        try:
+            resp = self.device.call_api(
+                method="POST",
+                url="/passport/user_info/get_sec_ts/",
+                params=sinr_params,
+                body=b"",
+                log_service=True,
+                content_type="application/x-www-form-urlencoded",
+                extra_headers=extra_headers,
+            )
+            ok = resp.status_code == 200 and bool(getattr(self.device, "badger_sec_ts", ""))
+            if ok:
+                print(f"  ✓ get_sec_ts: s_ts={self.device.badger_sec_ts[:18]}... s_ts_v2={self.device.badger_sec_ts_v2}")
+            else:
+                print(f"  ⚠️ get_sec_ts: HTTP {resp.status_code} (no bd-ticket-guard-sec-ts header)")
+            return ok
+        except Exception as e:
+            print(f"  ⚠️ get_sec_ts 请求失败: {e}")
+            return False
+
     def _fetch_badger_payload_from_sign_service(self) -> Optional[str]:
         """向签名服原生引擎请求 badger_payload_data（encryptDtraitWithType）。
 
@@ -534,6 +578,8 @@ class DouBaoChat:
         pk1, pk2 = self.device.dtrait_pk1, self.device.dtrait_pk2
         if not pk1 or not pk2:
             return None
+        if not getattr(self.device, "badger_sec_ts", ""):
+            self.fetch_sec_ts()
         params: dict = {
             "deviceId": self.device.device_id,
             "timeoutMs": 15000,
@@ -544,6 +590,14 @@ class DouBaoChat:
             "scene": "23",
             "type": 0,
         }
+        sec_ts = getattr(self.device, "badger_sec_ts", "")
+        sec_ts_v2 = int(getattr(self.device, "badger_sec_ts_v2", 0) or 0)
+        sec_ts_at = float(getattr(self.device, "_badger_sec_ts_at", 0.0) or 0.0)
+        if sec_ts:
+            params["secTs"] = sec_ts
+            if sec_ts_v2 > 0:
+                elapsed = max(0, int(time.time() - sec_ts_at)) if sec_ts_at > 0 else 0
+                params["secTsV2"] = sec_ts_v2 + elapsed
         # 显式传版本号，对齐服务端 bPk1Ver/bPk2Ver 兜底（引擎内部默认 "a0"/"b0"，
         # 传出来保证与设备文件一致，避免多实例场景下内存状态脏写）。
         pk1_ver = getattr(self.device, "dtrait_pk1_version", None)
