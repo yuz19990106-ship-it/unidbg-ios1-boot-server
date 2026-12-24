@@ -875,7 +875,7 @@ class DouBaoChat:
                 "is_audio": False,
                 "history_messages": [],
                 "is_regen": False,
-                "unique_key": str(uuid.uuid4()),
+                "unique_key": "0_" + str(uuid.uuid4()),
                 "send_message_scene": "keyboard",
                 "create_time_ms": now_ms,
                 "conversation_init_ext": {},
