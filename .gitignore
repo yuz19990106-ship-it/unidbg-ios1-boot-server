@@ -61,5 +61,9 @@ stderr.txt
 /reports/
 /research/
 /reverse-engineering/
-/scripts/
+/scripts/*
+!/scripts/doubao_device_manager.py
+!/scripts/doubao_chat_complete.py
+!/scripts/doubao_sms_login.py
+!/scripts/test_doubao_sms_login.py
 /tools/

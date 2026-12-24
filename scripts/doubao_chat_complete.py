@@ -1,0 +1,829 @@
+#!/usr/bin/env python3
+"""
+豆包 16.0.0 完整对话流程实现（对齐真机 HAR 全链路）
+
+流程：
+1. 获取 Bot 列表 (/alice/bot/get_bot_list_v2)
+2. 获取对话主界面 (/im/conversation/main, cmd=1118)
+3. 进入会话初始化：
+   - /im/conversation/info (cmd=1110)
+   - /im/chain/single (cmd=3100)
+   - /alice/bot/action_bar_v3/list (可选)
+   - /im/conversation/in_out (cmd=4210 进房)
+   - /passport/dtrait/sinr/ (当设备含 badger_payload_data 时)
+4. 发起流式对话 (/chat/completion, text/event-stream) + 逐帧 SSE 解析 + thinkmode_memory_report
+5. 结束收尾：
+   - /im/conversation/in_out (cmd=4200 离场)
+   - /im/message/mark_conv_read (cmd=2100 标记已读)
+   - /im/chain/recent_conv (cmd=3200 刷新会话摘要)
+"""
+
+import json
+import time
+import urllib.parse
+import uuid
+from dataclasses import dataclass, field
+from typing import Any, Dict, Iterable, List, Optional, Union
+
+import requests
+
+from doubao_device_manager import DEFAULT_BOT_ID, DouBaoDevice
+
+
+@dataclass
+class SSEResult:
+    """SSE /chat/completion 流式解析结果。"""
+    text: str = ""
+    brief: str = ""
+    conversation_id: Optional[str] = None
+    section_id: Optional[str] = None
+    last_message_index: Optional[int] = None
+    reply_message_id: Optional[str] = None
+    badge_count: Optional[int] = None
+    read_badge_count: Optional[int] = None
+    event_counts: Dict[str, int] = field(default_factory=dict)
+    replies: Dict[str, str] = field(default_factory=dict)
+    error: Optional[str] = None
+    finished: bool = False
+
+
+def _extract_text_from_patch_op(patch_ops: List[Dict[str, Any]]) -> str:
+    """从 STREAM_CHUNK 的 patch_op 中提取文本增量（兼容 text_block）。"""
+    parts: List[str] = []
+    for op in patch_ops:
+        val = op.get("patch_value")
+        if not isinstance(val, dict):
+            continue
+        blocks = val.get("content_block")
+        if not isinstance(blocks, list):
+            continue
+        for blk in blocks:
+            if not isinstance(blk, dict):
+                continue
+            content = blk.get("content")
+            if not isinstance(content, dict):
+                continue
+            text_block = content.get("text_block")
+            if isinstance(text_block, dict) and text_block.get("text"):
+                parts.append(str(text_block["text"]))
+    return "".join(parts)
+
+
+def parse_sse_stream(lines: Iterable[Union[str, bytes]]) -> SSEResult:
+    """解析豆包 16.0.0 /chat/completion SSE 事件流（按 message_id 隔离并行候选回复）。"""
+    result = SSEResult()
+    chunks_by_mid: Dict[str, List[str]] = {}
+    mid_order: List[str] = []
+    last_stream_mid: str = "_default"
+    current_event: Optional[str] = None
+
+    def _append_chunk(mid: str, text: str) -> None:
+        if mid not in chunks_by_mid:
+            chunks_by_mid[mid] = []
+            mid_order.append(mid)
+        chunks_by_mid[mid].append(text)
+
+    for raw_line in lines:
+        line = raw_line.decode("utf-8", errors="replace") if isinstance(raw_line, bytes) else raw_line
+        line = line.strip()
+        if not line:
+            continue
+        if line.startswith("event:"):
+            current_event = line.split(":", 1)[1].strip()
+            result.event_counts[current_event] = result.event_counts.get(current_event, 0) + 1
+            continue
+        if not line.startswith("data:"):
+            continue
+
+        raw_data = line.split(":", 1)[1].strip()
+        if not raw_data:
+            continue
+        try:
+            payload = json.loads(raw_data)
+        except json.JSONDecodeError:
+            if current_event == "STREAM_ERROR":
+                result.error = raw_data
+            continue
+
+        if current_event == "SSE_ACK":
+            ack_meta = payload.get("ack_client_meta") or {}
+            if ack_meta.get("conversation_id"):
+                result.conversation_id = str(ack_meta["conversation_id"])
+            if ack_meta.get("section_id"):
+                result.section_id = str(ack_meta["section_id"])
+            qlist = payload.get("query_list") or []
+            if qlist and isinstance(qlist, list) and isinstance(qlist[0], dict):
+                if qlist[0].get("message_index") is not None:
+                    result.last_message_index = int(qlist[0]["message_index"])
+        elif current_event == "CHUNK_DELTA":
+            delta = payload.get("text")
+            if delta:
+                _append_chunk(last_stream_mid, str(delta))
+        elif current_event == "STREAM_CHUNK":
+            mid = str(payload.get("message_id") or last_stream_mid)
+            last_stream_mid = mid
+            if payload.get("message_id") and not result.reply_message_id:
+                result.reply_message_id = mid
+            patch_ops = payload.get("patch_op")
+            if isinstance(patch_ops, list):
+                extracted = _extract_text_from_patch_op(patch_ops)
+                if extracted:
+                    _append_chunk(mid, extracted)
+        elif current_event == "SSE_REPLY_END":
+            result.finished = True
+            attr = payload.get("msg_finish_attr") or {}
+            if attr.get("msgid") and not result.reply_message_id:
+                result.reply_message_id = str(attr["msgid"])
+            if attr.get("badge_count") is not None:
+                result.badge_count = int(attr["badge_count"])
+            if attr.get("read_badge_count") is not None:
+                result.read_badge_count = int(attr["read_badge_count"])
+            if attr.get("brief") and not result.brief:
+                result.brief = str(attr["brief"])
+        elif current_event == "STREAM_ERROR":
+            result.error = json.dumps(payload, ensure_ascii=False)
+
+    result.replies = {mid: "".join(parts) for mid, parts in chunks_by_mid.items()}
+    primary_mid = result.reply_message_id if result.reply_message_id in result.replies else (mid_order[0] if mid_order else None)
+    result.text = (result.replies.get(primary_mid, "") if primary_mid else "") or result.brief
+    return result
+
+
+class DouBaoChat:
+    """豆包 16.0.0 完整对话实现。"""
+
+    def __init__(self, device_or_file: Union[str, DouBaoDevice], sign_service: str = "http://127.0.0.1:9999"):
+        if isinstance(device_or_file, DouBaoDevice):
+            self.device = device_or_file
+        else:
+            self.device = DouBaoDevice(device_file=device_or_file, sign_service=sign_service)
+
+        self.conversation_id: Optional[str] = None
+        self.bot_id: str = DEFAULT_BOT_ID
+        self.last_message_index: int = 0
+        self.last_section_id: Optional[str] = None
+        self.read_badge_count: int = 0
+
+    def get_bot_list(self, scene: str = "default") -> bool:
+        """步骤 1: 获取 Bot 列表（对齐 HAR 16.0.0 payload）。"""
+        print("\n[步骤 1] 获取 Bot 列表 (/alice/bot/get_bot_list_v2)...")
+        response = self.device.call_api(
+            method="POST",
+            url="/alice/bot/get_bot_list_v2",
+            body={
+                "bot_id_list": [self.bot_id],
+                "page_size": 1,
+                "scene": scene,
+                "page_index": 0,
+            },
+        )
+        if response.status_code == 200:
+            data = response.json()
+            inner = data.get("data") if isinstance(data, dict) else None
+            if isinstance(inner, dict):
+                bots = inner.get("bots") or inner.get("bot_info_list") or []
+            elif isinstance(inner, list):
+                # 16.0.0 实际返回 data 直接就是 bot 数组
+                bots = inner
+            else:
+                bots = []
+            if bots and all(isinstance(b, dict) for b in bots):
+                default_bot = next((b for b in bots if b.get("is_default")), bots[0])
+                bot_id = default_bot.get("bot_id") or default_bot.get("id")
+                if bot_id:
+                    self.bot_id = str(bot_id)
+                print(f"  ✓ 获取到 bot_id: {self.bot_id} ({default_bot.get('name', 'N/A')})")
+                return True
+            if isinstance(data, dict) and data.get("code") == 0:
+                print(f"  ✓ 接口成功，保留默认 bot_id: {self.bot_id}")
+                return True
+
+        print(f"  ✗ 失败: HTTP {response.status_code}")
+        return False
+
+    def get_conversation_main(self) -> bool:
+        """步骤 2: 获取对话主界面（修复为 HAR 16.0.0 cmd=1118 信封格式）。"""
+        print("\n[步骤 2] 获取对话主界面 (/im/conversation/main, cmd=1118)...")
+        response = self.device.call_api(
+            method="POST",
+            url="/im/conversation/main",
+            body={
+                "cmd": 1118,
+                "uplink_body": {
+                    "get_conv_main_uplink_body": {
+                        "ext": {},
+                    }
+                },
+                "version": "1",
+                "sequence_id": str(uuid.uuid4()),
+            },
+        )
+        if response.status_code == 200:
+            data = response.json()
+            downlink = data.get("downlink_body") or {}
+            conv_body = downlink.get("get_conv_main_downlink_body") or {}
+            conv_info = conv_body.get("conversation_info") or {}
+            if conv_info.get("conversation_id"):
+                self.conversation_id = str(conv_info["conversation_id"])
+                print(f"  ✓ 获取到 conversation_id: {self.conversation_id}")
+                return True
+
+        print(f"  ✗ 失败: HTTP {response.status_code}")
+        return False
+
+    def get_conversation_info(self) -> bool:
+        """步骤 3a: 获取会话详情 (/im/conversation/info, cmd=1110)。"""
+        if not self.conversation_id:
+            return False
+        print("\n[步骤 3a] 获取会话详情 (/im/conversation/info, cmd=1110)...")
+        response = self.device.call_api(
+            method="POST",
+            url="/im/conversation/info",
+            body={
+                "cmd": 1110,
+                "uplink_body": {
+                    "get_conv_info_uplink_body": {
+                        "ext": {
+                            "is_from_shortcuts": "0",
+                            "push_content_id": "",
+                            "ug_advertise_schema": "",
+                        },
+                        "conversation_id": self.conversation_id,
+                        "bot_id": "",
+                        "conversation_type": 3,
+                    }
+                },
+                "sequence_id": str(uuid.uuid4()),
+                "version": "1",
+            },
+        )
+        ok = response.status_code == 200
+        print(f"  {'✓' if ok else '⚠️'} conversation/info: HTTP {response.status_code}")
+        return ok
+
+    def get_conversation_history(self, limit: int = 20) -> bool:
+        """步骤 3b: 获取单会话历史消息链 (/im/chain/single, cmd=3100)。"""
+        if not self.conversation_id:
+            return False
+        print("\n[步骤 3b] 获取会话历史 (/im/chain/single, cmd=3100)...")
+        response = self.device.call_api(
+            method="POST",
+            url="/im/chain/single",
+            body={
+                "cmd": 3100,
+                "uplink_body": {
+                    "pull_singe_chain_uplink_body": {
+                        "anchor_index": 1,
+                        "option": {"lazy_load_strategy": 0},
+                        "evaluate_common_params": "",
+                        "ext": {"is_first_page": "1", "has_local_data": "0"},
+                        "conversation_type": 3,
+                        "limit": limit,
+                        "conversation_id": self.conversation_id,
+                        "evaluate_ab_params": "",
+                        "direction": 1,
+                    }
+                },
+                "version": "1",
+                "sequence_id": str(uuid.uuid4()),
+            },
+        )
+        if response.status_code == 200:
+            data = response.json()
+            downlink = data.get("downlink_body") or {}
+            chain_body = downlink.get("pull_singe_chain_downlink_body") or {}
+            messages = chain_body.get("messages") or []
+            indices = [int(m["index_in_conv"]) for m in messages if m.get("index_in_conv") is not None]
+            self.last_message_index = max(indices) if indices else 0
+            print(f"  ✓ 历史消息数: {len(messages)}, last_message_index: {self.last_message_index}")
+            return True
+
+        print(f"  ✗ 失败: HTTP {response.status_code}")
+        return False
+
+    def get_action_bar(self) -> bool:
+        """步骤 3c: 加载输入框技能栏 (/alice/bot/action_bar_v3/list，对齐 HAR 16.0.0 payload)。"""
+        print("\n[步骤 3c] 加载技能栏 (/alice/bot/action_bar_v3/list)...")
+        response = self.device.call_api(
+            method="POST",
+            url="/alice/bot/action_bar_v3/list",
+            body={
+                "language_code": "zh",
+                "bot_id": self.bot_id,
+                "conversation_id": self.conversation_id or "",
+                "instruction_code_version": {},
+            },
+        )
+        ok = response.status_code == 200
+        print(f"  {'✓' if ok else '⚠️'} action_bar_v3/list: HTTP {response.status_code}")
+        return ok
+
+    def enter_conversation(self) -> bool:
+        """步骤 3d: 上报进入会话 (/im/conversation/in_out, cmd=4210)。"""
+        if not self.conversation_id:
+            return False
+        print("\n[步骤 3d] 上报进房 (/im/conversation/in_out, cmd=4210)...")
+        response = self.device.call_api(
+            method="POST",
+            url="/im/conversation/in_out",
+            body={
+                "cmd": 4210,
+                "uplink_body": {
+                    "send_conv_in_uplink_body": {
+                        "conversation_type": 3,
+                        "conversation_id": self.conversation_id,
+                        "local_message_id": str(uuid.uuid4()),
+                    }
+                },
+                "version": "1",
+                "sequence_id": str(uuid.uuid4()),
+            },
+        )
+        ok = response.status_code == 200
+        print(f"  {'✓' if ok else '⚠️'} enter_conversation: HTTP {response.status_code}")
+        return ok
+
+    def _fetch_badger_payload_from_sign_service(self) -> Optional[str]:
+        """向签名服原生引擎请求 badger_payload_data（encryptDtraitWithType）。
+
+        前置：设备需含 dtrait_pk1/pk2（设备文件或档案回填）。无 pk 或签名服
+        不可用/未就绪时返回 None，由调用方显式打印跳过原因，不伪造载荷。
+
+        副作用：成功时把响应的原生 signal 写入 self.device.badger_signal，
+        供 report_dtrait_sinr 作为 badger_signal 字段原样发送。
+        """
+        pk1, pk2 = self.device.dtrait_pk1, self.device.dtrait_pk2
+        if not pk1 or not pk2:
+            return None
+        params: dict = {
+            "deviceId": self.device.device_id,
+            "timeoutMs": 15000,
+            "pk1Override": pk1,
+            "pk2Override": pk2,
+            # 显式 Badger 链：不传时默认落 type=0(bind-dtrait)，其 bdinstall_payload_data
+            # 不是 sinr 信封，禁止冒充 badger_payload_data 发送。未就绪服务端返回 501。
+            "scene": "23",
+            "type": 0,
+        }
+        # 显式传版本号，对齐服务端 bPk1Ver/bPk2Ver 兜底（引擎内部默认 "a0"/"b0"，
+        # 传出来保证与设备文件一致，避免多实例场景下内存状态脏写）。
+        pk1_ver = getattr(self.device, "dtrait_pk1_version", None)
+        pk2_ver = getattr(self.device, "dtrait_pk2_version", None)
+        if pk1_ver:
+            params["pk1Version"] = pk1_ver
+        if pk2_ver:
+            params["pk2Version"] = pk2_ver
+        try:
+            resp = requests.post(
+                f"{self.device.sign_service}/api/enhanced/dtrait/generate",
+                params=params,
+                timeout=30,
+            )
+            if resp.status_code != 200:
+                print(f"  ⚠️ dtrait/generate HTTP {resp.status_code}: {resp.text[:200]}")
+                return None
+            data = resp.json() or {}
+            # 仅接受 Badger 链字段；bdinstall_payload_data(type=0) 不是 sinr 信封，故意不读。
+            if data.get("bdinstall_payload_data") and not data.get("badger_payload_data"):
+                print("  ⚠️ dtrait/generate 返回 bdinstall_payload_data(type=0 绑定链)，"
+                      "非 sinr badger_payload_data，不冒充发送")
+                return None
+            payload = data.get("badger_payload_data")
+            if payload:
+                self.device.badger_payload_data = payload
+                # 保存原生回调 signal：服务端要求 badger_signal 与载荷内嵌 signal 一致，
+                # 不能用 time.time() 伪造。
+                raw_signal = data.get("signal")
+                if raw_signal:
+                    try:
+                        self.device.badger_signal = int(raw_signal)
+                    except (ValueError, TypeError):
+                        pass
+            return payload
+        except Exception as e:
+            print(f"  ⚠️ dtrait/generate 请求失败: {e}")
+            return None
+
+    def report_dtrait_sinr(self, badger_payload_data: Optional[str] = None) -> bool:
+        """步骤 3e: 发消息后风控特征上报 (/passport/dtrait/sinr/，需有效 badger_payload_data)。对齐 HAR #15。
+
+        对齐 HAR #15：表单三字段 badger_payload_data/badger_scene=23/badger_signal
+        (毫秒时间戳)，body 须 URL 编码；extra 带 x-tt-request-tag=t=0;n=0;s=1 及
+        build_bd_ticket_guard_headers() 已有项（client-cert/server-cert-sn/req_sign_ree
+        需 TEE/App Attest，设备文件有同名字段才带，无则头缺该项——不伪造）。
+        载荷优先级：显式参数 > 设备 badger_payload_data > 签名服原生生成；全无则
+        打印明确跳过原因并返回 False。
+        """
+        print("\n[步骤 3e] 风控特征上报 (/passport/dtrait/sinr/)...")
+        payload = badger_payload_data or self.device.badger_payload_data
+        if not payload:
+            payload = self._fetch_badger_payload_from_sign_service()
+        if not payload:
+            print("  ⚠️ 跳过 dtrait/sinr：无 badger_payload_data（设备文件未提供，"
+                  "且未能从签名服 dtrait/generate 生成——需 dtrait_pk1/pk2 且引擎就绪）")
+            return False
+        # badger_signal 必须使用载荷生成时的原生回调 signal，不能用 time.time() 伪造。
+        # _fetch_badger_payload_from_sign_service 会把 signal 写入 self.device.badger_signal；
+        # 若载荷来自设备文件（已持久化）则也应一并保存了 badger_signal 字段。
+        # 只有两者都缺失时才降级为当前时间（极少数兼容旧设备文件的回退路径）。
+        saved_signal = getattr(self.device, "badger_signal", 0)
+        effective_signal = saved_signal if saved_signal else int(time.time() * 1000)
+        body = urllib.parse.urlencode({
+            "badger_payload_data": payload,
+            "badger_scene": "23",
+            "badger_signal": str(effective_signal),
+        })
+        extra_headers = {
+            "x-tt-request-tag": "t=0;n=0;s=1",
+            # HAR #15 sinr 专属：passport-sdk-sign + passport-sdk-settings 带 x-tt-token 后缀
+            # （其余接口的 passport-sdk-settings 只有前两项，因此此处覆写而非改全局常量）
+            "passport-sdk-sign": "x-tt-token",
+            "passport-sdk-settings": "device_transfer_s_0,device_transfer_ab_0,x-tt-token",
+            **self.device.build_bd_ticket_guard_headers(),
+        }
+        # HAR #15 sinr 专属 query：13 个缺失键（其余接口如 get_sec_ts 也带同组 13 键）。
+        # 同时用 log_service=True 去掉 flow_im_arch/is_retry 与 x-omni-request/doubao_device_*
+        # 头（HAR #15 sinr 均无），补齐后与 HAR #15 的 62 个唯一 query 键一致。
+        sinr_params = {
+            "app_version_in_dbact_sdk": "16.0.0.47",
+            "doubao_account_sdk_version": "0.0.2",
+            "identity_token_client_request": "1",
+            "install_id": self.device.install_id,
+            "is_from_ttaccountsdk": "1",
+            "multi_login": "1",
+            "os_type": "5",
+            "passport-sdk-version": "5.19.0",
+            "passport_support_flow": "flow_ban,verify",
+            "resolution": "1170*2532",
+            "ssmix": "a",
+            "terminal_type": "4",
+            "use_new_token_expire_rule": "1",
+        }
+        response = self.device.call_api(
+            method="POST",
+            url="/passport/dtrait/sinr/",
+            params=sinr_params,
+            body=body,
+            log_service=True,
+            content_type="application/x-www-form-urlencoded",
+            extra_headers=extra_headers,
+        )
+        try:
+            resp_json = response.json()
+        except Exception:
+            resp_json = None
+        detail = ""
+        if isinstance(resp_json, dict):
+            detail = f" {resp_json}".strip()[:200]
+        # 仅 HTTP 200 不足以判定成功：服务端可能返回 200 + message="error" +
+        # data.error_code=-2（decode_fail，badger_payload_data 解不开）。必须三者同时满足。
+        data_obj = resp_json.get("data") if isinstance(resp_json, dict) else None
+        err_code = data_obj.get("error_code") if isinstance(data_obj, dict) else None
+        ok = (
+            response.status_code == 200
+            and isinstance(resp_json, dict)
+            and resp_json.get("message") == "success"
+            and err_code == 0
+        )
+        print(f"  {'✓' if ok else '⚠️'} dtrait/sinr: HTTP {response.status_code}{detail}")
+        return ok
+
+    def report_thinkmode_memory(self) -> bool:
+        """步骤 4b: 伴随上报思考模式记忆 (/alice/slot/action_bar_v3/thinkmode_memory_report)。"""
+        response = self.device.call_api(
+            method="POST",
+            url="/alice/slot/action_bar_v3/thinkmode_memory_report",
+            body={
+                "conversation_source": 1,
+                "memory_item": {
+                    "model_reasoning_effort": 3,
+                    "agent_mode": 2,
+                    "selection_mode": "model",
+                    "mode_id": "1",
+                    "model_item": {"item_id": "0", "model_item_key": "0"},
+                },
+                "behavior_source": 2,
+            },
+        )
+        return response.status_code == 200
+
+    def send_message(self, message_text: str, need_create_conversation: Optional[bool] = None) -> SSEResult:
+        """步骤 4: 发送消息并按 SSE 状态机流式解析响应 (/chat/completion)。"""
+        print(f"\n[步骤 4] 发送消息 (/chat/completion SSE): {message_text}")
+
+        create_conv = (self.conversation_id is None) if need_create_conversation is None else need_create_conversation
+        conv_id = self.conversation_id or str(int(time.time() * 1000000))[-18:]
+        local_message_id = str(uuid.uuid4()).upper()
+        block_id = str(uuid.uuid4()).upper()
+        now_ms = int(time.time() * 1000)
+
+        chat_request = {
+            "chat_ability": {
+                "ability_param": "",
+                "ability_type": 0,
+            },
+            "ext": {
+                "commerce_credit_config_enable": "0",
+                "send_message_scene": "keyboard",
+                "tts": "0",
+                "agent_mode": "2",
+                "is_app_background": "0",
+                "wiki": "2",
+                "create_time_ms": str(now_ms),
+                "media_player_business_scene": "",
+                "need_deep_think": "0",
+                "need_net_search": "0",
+                "media_search_type": "1",
+                "is_luna_installed": "0",
+                "search_engine_type": "4",
+                "answer_with_suggest": "1",
+                "is_douyin_installed": "0",
+                "record_status": "1",
+                # HAR #14 补齐：click_clear_context / delay_request_interval_ms /
+                # prompt_type / recommend_from / source（keyboard 场景值，非 onboarding 专属）
+                "click_clear_context": "true",
+                "delay_request_interval_ms": "",
+                "prompt_type": "multi_one_line",
+                "recommend_from": "",
+                "source": "",
+            },
+            "user_context": [],
+            "client_meta": {
+                "scene_type": 0,
+                "biz_type": "",
+                "history_message_list": [],
+                "last_section_id": self.last_section_id or "",
+                "conversation_id": conv_id,
+                "bot_id": self.bot_id,
+                "last_message_index": self.last_message_index,
+                # 对齐 HAR #14：local_permissions 8 项（iOS 权限名，status=3 已授权）
+                "local_permissions": [
+                    {"status": 3, "permission_name": "ACCESS_BACKGROUND_LOCATION"},
+                    {"status": 3, "permission_name": "RECORD_AUDIO"},
+                    {"status": 3, "permission_name": "CALENDAR"},
+                    {"status": 3, "permission_name": "ACCESS_FINE_LOCATION"},
+                    {"status": 3, "permission_name": "ACCESS_COARSE_LOCATION"},
+                    {"status": 3, "permission_name": "WRITE_CONTACTS"},
+                    {"status": 3, "permission_name": "BLUETOOTH"},
+                    {"status": 3, "permission_name": "CAMERA"},
+                ],
+            },
+            "option": {
+                "agent_mode": 2,
+                "is_replace": False,
+                "conversation_init_option": {
+                    "need_ack_conversation": True,
+                    "independent_sites": [],
+                },
+                "edit_query_id": [],
+                "from_suggest": False,
+                "prompt_modification": "",
+                "no_replace_for_regen": False,
+                "regen_instruction": "",
+                "shared_app_name": "",
+                "answer_with_suggest": True,
+                "select_text_action": "",
+                "sse_recv_event_options": {
+                    "support_chunk_delta": True,
+                },
+                "aggregate_params": {
+                    "agent_mode": "2",
+                    "reasoning_effort": "3",
+                    "mode_id": "1",
+                    "model_item_key": "0",
+                },
+                "model_config": {
+                    "additional_list": [],
+                    "model_extra_params": {},
+                    "reasoning_effort": 3,
+                    "model_item_key": "0",
+                },
+                "need_deep_think": 0,
+                "need_create_conversation": create_conv,
+                "message_from": 0,
+                "is_audio": False,
+                "history_messages": [],
+                "is_regen": False,
+                "unique_key": str(uuid.uuid4()),
+                "send_message_scene": "keyboard",
+                "create_time_ms": now_ms,
+                "conversation_init_ext": {},
+                "start_seq": 0,
+                "click_clear_context": True,
+                "regen_query_id": [],
+                "resend_for_regen": False,
+                "disable_sse_cache": False,
+                "collect_id": "",
+                "support_lazy_fetch_stream": True,
+                "ab_launch_only": False,
+                "is_from_click_option": False,
+                "is_from_click_softlink": False,
+                "is_eligible_for_intro_offer": True,
+                "general_task_param": {
+                    "action": 0,
+                    "thread_local_message_id": [],
+                    "skill_selections": [],
+                    "selected_skills": [],
+                    "source_type": 1,
+                    "agent_task_param": {
+                        "local_app_id": "",
+                        "runtime_type": 0,
+                        "workspace": "",
+                        "local_device_id": "",
+                        "folder_name": "",
+                        "device_name": "",
+                    },
+                    "server_do_compare": True,
+                    "project_id": "",
+                },
+                "banner_send_ext": {},
+                "dora_vision_info": "",
+                "connector_info_list": [],
+                "related_deleted_message_ids": {},
+                "append_system_prompts": [],
+                "lark_mention": False,
+                "permission_interact": 0,
+                "user_ug_source_info": {},
+            },
+            "messages": [
+                {
+                    "message_status": 0,
+                    "content_block": [
+                        {
+                            "is_finish": True,
+                            "content": {
+                                # 对齐 HAR #14：text_block 仅 text + text_block_scene
+                                "text_block": {
+                                    "text": message_text,
+                                    "text_block_scene": 0,
+                                },
+                            },
+                            "meta_info": [],
+                            "block_id": block_id,
+                            "block_type": 10000,
+                            "append_fields": [],
+                            "parent_id": "",
+                        }
+                    ],
+                    "local_message_id": local_message_id,
+                    "message_specific_ext": {
+                        "before_content_type": 1,
+                    },
+                }
+            ],
+        }
+
+        response = self.device.call_api(
+            method="POST",
+            url="/chat/completion",
+            body=chat_request,
+            stream=True,
+            timeout=60,
+        )
+        print(f"  响应状态: HTTP {response.status_code}")
+
+        if response.status_code != 200:
+            err = SSEResult(error=f"HTTP {response.status_code}: {response.text[:300]}")
+            print(f"  ✗ 失败: {err.error}")
+            return err
+
+        # decode_unicode=False：响应头无 charset 时 requests 会按 ISO-8859-1 解码，
+        # 导致中文 error_msg 变乱码；交给 parse_sse_stream 统一按 UTF-8 解码。
+        sse_result = parse_sse_stream(response.iter_lines(decode_unicode=False))
+        if sse_result.conversation_id:
+            self.conversation_id = sse_result.conversation_id
+        if sse_result.section_id:
+            self.last_section_id = sse_result.section_id
+        if sse_result.last_message_index is not None:
+            self.last_message_index = sse_result.last_message_index
+        if sse_result.badge_count is not None:
+            self.read_badge_count = sse_result.badge_count
+
+        if sse_result.error:
+            print(f"  ✗ SSE 错误: {sse_result.error}")
+        else:
+            print(f"  ✓ SSE 完成: events={sse_result.event_counts}")
+            if sse_result.text:
+                print(f"  回复预览: {sse_result.text[:300]}")
+
+        return sse_result
+
+    def leave_conversation(self) -> bool:
+        """步骤 5a: 上报离开会话 (/im/conversation/in_out, cmd=4200)。"""
+        if not self.conversation_id:
+            return False
+        print("\n[步骤 5a] 上报离场 (/im/conversation/in_out, cmd=4200)...")
+        response = self.device.call_api(
+            method="POST",
+            url="/im/conversation/in_out",
+            body={
+                "cmd": 4200,
+                "uplink_body": {
+                    "send_conv_out_uplink_body": {
+                        "conversation_type": 3,
+                        "conversation_id": self.conversation_id,
+                        "local_message_id": str(uuid.uuid4()),
+                    }
+                },
+                "version": "1",
+                "sequence_id": str(uuid.uuid4()),
+            },
+        )
+        ok = response.status_code == 200
+        print(f"  {'✓' if ok else '⚠️'} leave_conversation: HTTP {response.status_code}")
+        return ok
+
+    def mark_conversation_read(self) -> bool:
+        """步骤 5b: 标记会话已读 (/im/message/mark_conv_read, cmd=2100)。"""
+        if not self.conversation_id:
+            return False
+        print("\n[步骤 5b] 标记已读 (/im/message/mark_conv_read, cmd=2100)...")
+        read_index = max(self.last_message_index, self.read_badge_count)
+        response = self.device.call_api(
+            method="POST",
+            url="/im/message/mark_conv_read",
+            body={
+                "cmd": 2100,
+                "uplink_body": {
+                    "mark_conv_read_uplink_body": {
+                        "read_badge_count": self.read_badge_count,
+                        "read_index": read_index,
+                        "conversation_id": self.conversation_id,
+                        "conversation_type": 3,
+                    }
+                },
+                "sequence_id": str(uuid.uuid4()),
+                "version": "1",
+            },
+        )
+        ok = response.status_code == 200
+        print(f"  {'✓' if ok else '⚠️'} mark_conv_read: HTTP {response.status_code}")
+        return ok
+
+    def refresh_recent_conversations(self) -> bool:
+        """步骤 5c: 刷新最近会话列表 (/im/chain/recent_conv, cmd=3200)。"""
+        print("\n[步骤 5c] 刷新会话摘要 (/im/chain/recent_conv, cmd=3200)...")
+        response = self.device.call_api(
+            method="POST",
+            url="/im/chain/recent_conv",
+            body={
+                "cmd": 3200,
+                "uplink_body": {
+                    "pull_recent_conv_chain_uplink_body": {
+                        "option": {
+                            "exclude_archive": False,
+                            "lazy_load_strategy": 0,
+                            "only_archive": False,
+                        },
+                        "coco_only": False,
+                        "limit_conv_version": 0,
+                        "api_version": 1,
+                        "limit": 10,
+                        "direction": 3,
+                        "conv_version": 0,
+                        "message_count_per_conv": 5,
+                        "need_bot": True,
+                    }
+                },
+                "version": "1",
+                "sequence_id": str(uuid.uuid4()),
+            },
+        )
+        ok = response.status_code == 200
+        print(f"  {'✓' if ok else '⚠️'} recent_conv: HTTP {response.status_code}")
+        return ok
+
+    def chat(self, message: str, close_after: bool = True) -> SSEResult:
+        """执行完整的 16.0.0 对话闭环。"""
+        print("=" * 80)
+        print("豆包 16.0.0 完整对话流程")
+        print("=" * 80)
+
+        self.get_bot_list()
+        if self.get_conversation_main():
+            self.get_conversation_info()
+            self.get_conversation_history()
+            self.get_action_bar()
+            self.enter_conversation()
+        # HAR 时序（entries 按 startedDateTime 升序）：#15 dtrait sinr 05:08:54.206
+        # 在 #14 chat 05:08:55.247 之前约 1s，#13 thinkmode_memory_report 05:08:55.409 同期偏后。
+        # 故顺序：sinr -> chat -> thinkmode。
+        self.report_dtrait_sinr()
+
+        result = self.send_message(message)
+        self.report_thinkmode_memory()
+
+        if close_after:
+            self.leave_conversation()
+            self.mark_conversation_read()
+            self.refresh_recent_conversations()
+
+        print("=" * 80)
+        print("✅ 对话闭环结束" if not result.error else f"⚠️ 对话结束（含错误: {result.error}）")
+        print("=" * 80)
+        return result
+
+
+if __name__ == "__main__":
+    chat = DouBaoChat("../data/devices/device_2187372535750112.json")
+    chat.chat("你好，请简单介绍一下你自己")

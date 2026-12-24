@@ -5,6 +5,8 @@ import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 
 import java.security.SecureRandom;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
@@ -63,6 +65,11 @@ public class EnhancedDeviceFingerprintService {
         private Integer dtraitVersion;
         private String deviceToken;
         private boolean bindDtrait;
+        private String uid;
+        private String secUserId;
+        private String mobile;
+        private String xTtToken;
+        private final Map<String, String> sessionCookies = new LinkedHashMap<>();
 
         public String getIdfv() { return idfv; }
         public void setIdfv(String idfv) { this.idfv = idfv; }
@@ -138,6 +145,47 @@ public class EnhancedDeviceFingerprintService {
 
         public boolean isBindDtrait() { return bindDtrait; }
         public void setBindDtrait(boolean bindDtrait) { this.bindDtrait = bindDtrait; }
+
+        public String getUid() { return uid; }
+        public void setUid(String uid) { this.uid = uid; }
+
+        public String getSecUserId() { return secUserId; }
+        public void setSecUserId(String secUserId) { this.secUserId = secUserId; }
+
+        public String getMobile() { return mobile; }
+        public void setMobile(String mobile) { this.mobile = mobile; }
+
+        public String getXTtToken() { return xTtToken; }
+        public void setXTtToken(String xTtToken) { this.xTtToken = xTtToken; }
+
+        public Map<String, String> getSessionCookies() {
+            return Collections.unmodifiableMap(sessionCookies);
+        }
+
+        public void putSessionCookies(Map<String, String> cookies) {
+            if (cookies == null || cookies.isEmpty()) {
+                return;
+            }
+            for (Map.Entry<String, String> entry : cookies.entrySet()) {
+                if (entry.getKey() != null && !entry.getKey().trim().isEmpty()
+                        && entry.getValue() != null && !entry.getValue().trim().isEmpty()) {
+                    sessionCookies.put(entry.getKey().trim(), entry.getValue().trim());
+                }
+            }
+        }
+
+        public boolean isLoggedIn() {
+            if (uid != null && !uid.isEmpty()) {
+                return true;
+            }
+            if (xTtToken != null && !xTtToken.isEmpty()) {
+                return true;
+            }
+            return sessionCookies.containsKey("sessionid")
+                || sessionCookies.containsKey("sessionid_ss")
+                || sessionCookies.containsKey("sid_tt")
+                || sessionCookies.containsKey("uid_tt");
+        }
 
         public boolean isRegistered() {
             return deviceId != null && deviceId > 0L && installId != null && installId > 0L;
@@ -338,6 +386,43 @@ public class EnhancedDeviceFingerprintService {
             fp.setDeviceToken(deviceToken);
         }
         fp.setBindDtrait(bindDtrait);
+    }
+
+    /**
+     * 短信登录或 Passport 响应后回填账号登录态（uid / sec_user_id / x-tt-token / Session Cookies），
+     * 供后续 /im/conversation/main、/chat/completion、/im/message/share/save 自动复用。
+     */
+    public synchronized void applyLoginSession(
+        String uid, String secUserId, String mobile, String xTtToken, Map<String, String> cookies
+    ) {
+        DeviceFingerprint fp = generateFullFingerprint();
+        if (uid != null && !uid.trim().isEmpty() && !"0".equals(uid.trim())) {
+            fp.setUid(uid.trim());
+        }
+        if (secUserId != null && !secUserId.trim().isEmpty()) {
+            fp.setSecUserId(secUserId.trim());
+        }
+        if (mobile != null && !mobile.trim().isEmpty()) {
+            fp.setMobile(mobile.trim());
+        }
+        if (xTtToken != null && !xTtToken.trim().isEmpty()) {
+            fp.setXTtToken(xTtToken.trim());
+        }
+        if (cookies != null && !cookies.isEmpty()) {
+            String odinTt = cookies.get("odin_tt");
+            if (odinTt != null && !odinTt.isEmpty()) {
+                fp.setOdinTt(odinTt);
+            }
+            String odinTtV2 = cookies.get("odin_tt_v2");
+            if (odinTtV2 != null && !odinTtV2.isEmpty()) {
+                fp.setOdinTtV2(odinTtV2);
+            }
+            String ttreq = cookies.get("ttreq");
+            if (ttreq != null && !ttreq.isEmpty()) {
+                fp.setTtreq(ttreq);
+            }
+            fp.putSessionCookies(cookies);
+        }
     }
 
     public synchronized void resetFingerprint() {
