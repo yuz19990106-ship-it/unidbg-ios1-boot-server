@@ -31,6 +31,11 @@ public class UnidbgServerApplication {
     private static final String PROFILE_PREFIX = "application";
 
     public static void main(String[] args) {
+        if (args != null && args.length > 0 && "--ms-capture-worker".equals(args[0])) {
+            int exitCode = com.anjia.unidbgserver.service.GraceIpaEngine.runMsCaptureWorkerCli(args);
+            System.exit(exitCode);
+            return;
+        }
         SpringApplication app = new SpringApplication(UnidbgServerApplication.class);
         Environment env = app.run(args).getEnvironment();
         logApplicationStartup(env);

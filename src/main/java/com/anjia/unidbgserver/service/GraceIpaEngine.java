@@ -215,12 +215,20 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
     private volatile String loadedBundleId;
     private volatile String loadedBundleVersion;
 
+    private final boolean msHttpCaptureMode;
+    private final Object msCaptureLock = new Object();
+
     @Autowired
     public GraceIpaEngine(UnidbgProperties props) {
+        this(props, false);
+    }
+
+    private GraceIpaEngine(UnidbgProperties props, boolean msHttpCaptureMode) {
         if (props == null) {
             throw new IllegalArgumentException("UnidbgProperties must not be null");
         }
         this.props = props.copy();
+        this.msHttpCaptureMode = msHttpCaptureMode;
         this.engineId = ENGINE_SEQ.incrementAndGet();
         String ipaPath = props.getIpaPath();
         this.ipaFile = (ipaPath != null && !ipaPath.trim().isEmpty()) ? new File(ipaPath) : null;
@@ -278,6 +286,16 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         } catch (Throwable e) {
             log.warn("[UNIDBG-TRACE][Engine#{}][PRELOAD-WARN] Preload encountered error: {}", engineId, e.getMessage(), e);
         }
+    }
+
+    public static GraceIpaEngine forMsCapture(UnidbgProperties baseProps) {
+        UnidbgProperties capProps = baseProps.copy();
+        capProps.setPreload(false);
+        capProps.setAsync(false);
+        if (capProps.getOpTimeoutMs() <= 0L || capProps.getOpTimeoutMs() < 45_000L) {
+            capProps.setOpTimeoutMs(45_000L);
+        }
+        return new GraceIpaEngine(capProps, true);
     }
 
     public int getEngineId() {
@@ -848,7 +866,9 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             installUIKitScreenShims(emulator, objc);
             installDyldImageFilter(emulator);
             installBadgerProfileShims(emulator, objc);
-            installMsHttpCaptureHook(emulator);
+            if (msHttpCaptureMode) {
+                installMsHttpCaptureHook(emulator);
+            }
             installDispatchTraceHooks(emulator);
             installDispatchAfterPumpHook(emulator);
             installCxxThrowTraceHook(emulator);
@@ -4582,6 +4602,16 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         if (!isIpaAvailable()) {
             return java.util.Collections.emptyList();
         }
+        // 在隔离的独立子进程中执行 MetaSec 后台线程捕获，避免：
+        // 1. 后台上报线程将共享主引擎的 x-gorgon bytes 4~5 置位为 2000（DEGRADED）；
+        // 2. 后台线程/虚拟时钟干扰主引擎的 Badger collect（invalid scene id）；
+        // 3. 第二台新设备复用首台设备缓存的旧 /sdi/get_token 载荷；
+        // 4. macOS ARM64 下同进程并发创建/销毁第二个 Unicorn 实例触发 libunicorn TCG JIT SIGSEGV。
+        if (!msHttpCaptureMode) {
+            synchronized (msCaptureLock) {
+                return runMsCaptureInSubprocess(deviceId, installId, scene, host);
+            }
+        }
         return executeOnEmulatorThread("MSManagerML.triggerReportCapture", () -> {
             Emulator<DarwinFileIO> emu = ensureEmulatorLoaded();
             if (emu == null) {
@@ -4646,6 +4676,243 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                 }
             }
         });
+    }
+
+    private java.util.List<CapturedMsHttpRequest> runMsCaptureInSubprocess(
+        String deviceId, String installId, String scene, String host
+    ) {
+        long t0 = System.currentTimeMillis();
+        java.nio.file.Path outFile = null;
+        java.nio.file.Path logFile = null;
+        try {
+            outFile = java.nio.file.Files.createTempFile("unidbg-ms-cap-out-", ".json");
+            logFile = java.nio.file.Files.createTempFile("unidbg-ms-cap-log-", ".log");
+            String javaBin = new File(System.getProperty("java.home"), "bin/java").getAbsolutePath();
+            String classpath = System.getProperty("java.class.path", "");
+            long workerOpTimeoutMs = Math.max(45_000L, props.getOpTimeoutMs());
+            long waitTimeoutMs = Math.max(75_000L, workerOpTimeoutMs + 30_000L);
+
+            java.util.List<String> cmd = new java.util.ArrayList<>();
+            cmd.add(javaBin);
+            cmd.add("-Xmx2g");
+            String seedDir = System.getProperty("unidbg.ms.seedDir");
+            if (seedDir != null && !seedDir.trim().isEmpty()) {
+                cmd.add("-Dunidbg.ms.seedDir=" + seedDir.trim());
+            }
+            String traceFiles = System.getProperty("unidbg.ms.traceFiles");
+            if (traceFiles != null && !traceFiles.trim().isEmpty()) {
+                cmd.add("-Dunidbg.ms.traceFiles=" + traceFiles.trim());
+            }
+            if (isSpringBootFatJar(classpath)) {
+                cmd.add("-jar");
+                cmd.add(classpath);
+            } else {
+                cmd.add("-cp");
+                cmd.add(classpath);
+                cmd.add("com.anjia.unidbgserver.UnidbgServerApplication");
+            }
+            cmd.add("--ms-capture-worker");
+            cmd.add("--ipa");
+            cmd.add(ipaFile.getAbsolutePath());
+            cmd.add("--out");
+            cmd.add(outFile.toAbsolutePath().toString());
+            cmd.add("--device-id");
+            cmd.add(deviceId != null ? deviceId : "");
+            cmd.add("--install-id");
+            cmd.add(installId != null ? installId : "");
+            cmd.add("--scene");
+            cmd.add(scene != null ? scene : "");
+            cmd.add("--host");
+            cmd.add(host != null ? host : "");
+            cmd.add("--timeout-ms");
+            cmd.add(String.valueOf(workerOpTimeoutMs));
+
+            ProcessBuilder pb = new ProcessBuilder(cmd);
+            pb.redirectErrorStream(true);
+            pb.redirectOutput(logFile.toFile());
+            Process proc = pb.start();
+            boolean finished = proc.waitFor(waitTimeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS);
+            if (!finished) {
+                proc.destroyForcibly();
+                log.warn("[UNIDBG-TRACE][Engine#{}][MS-CAPTURE-WORKER] timed out after {}ms; tail:\n{}",
+                    engineId, waitTimeoutMs, readTailSnippet(logFile, 25));
+                return java.util.Collections.emptyList();
+            }
+            int exitCode = proc.exitValue();
+            java.util.List<CapturedMsHttpRequest> parsed = readCapturedJsonFile(outFile);
+            long elapsedMs = System.currentTimeMillis() - t0;
+            if (exitCode != 0 || parsed.isEmpty()) {
+                log.warn("[UNIDBG-TRACE][Engine#{}][MS-CAPTURE-WORKER] exitCode={} captured={} elapsedMs={}; tail:\n{}",
+                    engineId, exitCode, parsed.size(), elapsedMs, readTailSnippet(logFile, 25));
+            } else {
+                log.info("[UNIDBG-TRACE][Engine#{}][MS-CAPTURE-WORKER] exitCode={} captured={} elapsedMs={}",
+                    engineId, exitCode, parsed.size(), elapsedMs);
+            }
+            return parsed;
+        } catch (Exception e) {
+            log.warn("[UNIDBG-TRACE][Engine#{}][MS-CAPTURE-WORKER] failed: {}", engineId, e.getMessage());
+            return java.util.Collections.emptyList();
+        } finally {
+            if (outFile != null) {
+                try {
+                    java.nio.file.Files.deleteIfExists(outFile);
+                } catch (IOException ignored) {
+                }
+            }
+            if (logFile != null) {
+                try {
+                    java.nio.file.Files.deleteIfExists(logFile);
+                } catch (IOException ignored) {
+                }
+            }
+        }
+    }
+
+    private static boolean isSpringBootFatJar(String classpath) {
+        if (classpath == null || classpath.trim().isEmpty() || classpath.contains(File.pathSeparator)) {
+            return false;
+        }
+        File f = new File(classpath.trim());
+        if (!f.isFile() || !f.getName().endsWith(".jar")) {
+            return false;
+        }
+        try (java.util.jar.JarFile jf = new java.util.jar.JarFile(f)) {
+            java.util.jar.Manifest mf = jf.getManifest();
+            if (mf == null) {
+                return false;
+            }
+            String startClass = mf.getMainAttributes().getValue("Start-Class");
+            return startClass != null && !startClass.trim().isEmpty();
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private static java.util.List<CapturedMsHttpRequest> readCapturedJsonFile(java.nio.file.Path outFile) {
+        if (outFile == null || !java.nio.file.Files.isRegularFile(outFile)) {
+            return java.util.Collections.emptyList();
+        }
+        try {
+            byte[] raw = java.nio.file.Files.readAllBytes(outFile);
+            if (raw.length == 0) {
+                return java.util.Collections.emptyList();
+            }
+            com.fasterxml.jackson.databind.ObjectMapper mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+            java.util.List<Map<String, Object>> rows = mapper.readValue(
+                raw, new com.fasterxml.jackson.core.type.TypeReference<java.util.List<Map<String, Object>>>() {});
+            if (rows == null || rows.isEmpty()) {
+                return java.util.Collections.emptyList();
+            }
+            java.util.List<CapturedMsHttpRequest> out = new java.util.ArrayList<>(rows.size());
+            for (Map<String, Object> row : rows) {
+                if (row == null) {
+                    continue;
+                }
+                String url = row.get("url") != null ? String.valueOf(row.get("url")) : null;
+                String b64 = row.get("bodyBase64") != null ? String.valueOf(row.get("bodyBase64")) : "";
+                byte[] body = !b64.isEmpty() ? java.util.Base64.getDecoder().decode(b64) : new byte[0];
+                long ts = 0L;
+                Object tsObj = row.get("capturedAtMs");
+                if (tsObj instanceof Number) {
+                    ts = ((Number) tsObj).longValue();
+                }
+                out.add(new CapturedMsHttpRequest(url, body, ts));
+            }
+            return out;
+        } catch (Exception e) {
+            log.warn("[UNIDBG-TRACE][MS-CAPTURE-WORKER] failed to parse output json: {}", e.getMessage());
+            return java.util.Collections.emptyList();
+        }
+    }
+
+    private static String readTailSnippet(java.nio.file.Path logFile, int maxLines) {
+        if (logFile == null || !java.nio.file.Files.isRegularFile(logFile)) {
+            return "";
+        }
+        try {
+            java.util.List<String> lines = java.nio.file.Files.readAllLines(logFile, StandardCharsets.UTF_8);
+            int from = Math.max(0, lines.size() - maxLines);
+            return String.join("\n", lines.subList(from, lines.size()));
+        } catch (Exception ignored) {
+            return "";
+        }
+    }
+
+    /**
+     * 独立子进程入口：由 {@code UnidbgServerApplication.main} 在检测到 {@code --ms-capture-worker} 时调用。
+     * 在隔离进程中加载一次 IPA 并执行 MetaSec 上报捕获，结果写入 {@code --out} 指定 JSON 文件后退出。
+     */
+    public static int runMsCaptureWorkerCli(String[] args) {
+        String ipaPath = null;
+        String outPath = null;
+        String deviceId = "";
+        String installId = "";
+        String scene = "did-iid-update";
+        String host = "";
+        long timeoutMs = 45_000L;
+        for (int i = 1; i < args.length; i++) {
+            String key = args[i];
+            String val = (i + 1 < args.length) ? args[i + 1] : null;
+            if ("--ipa".equals(key) && val != null) {
+                ipaPath = val;
+                i++;
+            } else if ("--out".equals(key) && val != null) {
+                outPath = val;
+                i++;
+            } else if ("--device-id".equals(key) && val != null) {
+                deviceId = val;
+                i++;
+            } else if ("--install-id".equals(key) && val != null) {
+                installId = val;
+                i++;
+            } else if ("--scene".equals(key) && val != null) {
+                scene = val;
+                i++;
+            } else if ("--host".equals(key) && val != null) {
+                host = val;
+                i++;
+            } else if ("--timeout-ms".equals(key) && val != null) {
+                try {
+                    timeoutMs = Long.parseLong(val);
+                } catch (NumberFormatException ignored) {
+                }
+                i++;
+            }
+        }
+        if (ipaPath == null || ipaPath.trim().isEmpty() || outPath == null || outPath.trim().isEmpty()) {
+            System.err.println("[MS-CAPTURE-WORKER] missing required --ipa or --out argument");
+            return 2;
+        }
+        UnidbgProperties workerProps = new UnidbgProperties();
+        workerProps.setIpaPath(ipaPath);
+        workerProps.setPreload(false);
+        workerProps.setAsync(false);
+        workerProps.setOpTimeoutMs(Math.max(45_000L, timeoutMs));
+        try (GraceIpaEngine worker = GraceIpaEngine.forMsCapture(workerProps)) {
+            java.util.List<CapturedMsHttpRequest> captured =
+                worker.triggerMsReportAndCapture(deviceId, installId, scene, host);
+            java.util.List<Map<String, Object>> rows = new java.util.ArrayList<>();
+            if (captured != null) {
+                for (CapturedMsHttpRequest req : captured) {
+                    if (req == null) {
+                        continue;
+                    }
+                    Map<String, Object> row = new LinkedHashMap<>();
+                    row.put("url", req.url);
+                    row.put("bodyBase64", req.body != null
+                        ? java.util.Base64.getEncoder().encodeToString(req.body) : "");
+                    row.put("capturedAtMs", req.capturedAtMs);
+                    rows.add(row);
+                }
+            }
+            com.fasterxml.jackson.databind.ObjectMapper mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+            byte[] jsonBytes = mapper.writeValueAsBytes(rows);
+            java.nio.file.Files.write(java.nio.file.Paths.get(outPath), jsonBytes);
+            return 0;
+        } catch (Throwable t) {
+            t.printStackTrace(System.err);
+            return 1;
+        }
     }
 
     private ObjcObject buildNsDictionaryFromJson(ObjC objc, String jsonOrEmpty) {

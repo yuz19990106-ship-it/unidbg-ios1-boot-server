@@ -32,6 +32,13 @@ class MssdkNativeCaptureTest {
         props.setOpTimeoutMs(30_000L);
 
         try (GraceIpaEngine engine = new GraceIpaEngine(props)) {
+            java.util.Map<String, String> signBefore = engine.generateNativeSecurityHeaders(
+                "https://api-normal.doubao.com/service/2/device_register/?aid=482431",
+                new byte[]{1, 2, 3});
+            System.out.println("[CAP-CHECK] signBefore x-gorgon=" + (signBefore != null ? signBefore.get("x-gorgon") : "null")
+                + " degraded=" + GraceIpaEngine.isDegradedSignature(signBefore)
+                + " medusaLen=" + (signBefore != null && signBefore.get("x-medusa") != null ? signBefore.get("x-medusa").length() : -1));
+
             List<GraceIpaEngine.CapturedMsHttpRequest> captured = engine.triggerMsReportAndCapture(
                 "3656300820434215", "3656300820438311", "did-iid-update", "");
 
@@ -68,6 +75,30 @@ class MssdkNativeCaptureTest {
             assertNotNull(reportEnv.getCipherBody());
             assertTrue(reportEnv.getCipherBody().length >= 1000,
                 "ri/report f4 应远大于 48B 截断值，实测=" + reportEnv.getCipherBody().length);
+
+            // 验证捕获前后主引擎零污染：x-gorgon 维持 0000 (degraded=false) 且 Badger 正常出包 (>=1200B)
+            assertNotNull(signBefore, "捕获前签名不应为空");
+            assertEquals(Boolean.FALSE, GraceIpaEngine.isDegradedSignature(signBefore),
+                "捕获前签名不应退化: " + signBefore.get("x-gorgon"));
+
+            java.util.Map<String, String> signAfter = engine.generateNativeSecurityHeaders(
+                "https://api-normal.doubao.com/chat/completion?device_id=3656300820434215&iid=3656300820438311&aid=482431",
+                new byte[]{1, 2, 3});
+            System.out.println("[CAP-CHECK] signAfter x-gorgon=" + (signAfter != null ? signAfter.get("x-gorgon") : "null")
+                + " degraded=" + GraceIpaEngine.isDegradedSignature(signAfter)
+                + " medusaLen=" + (signAfter != null && signAfter.get("x-medusa") != null ? signAfter.get("x-medusa").length() : -1));
+            assertNotNull(signAfter, "捕获后签名不应为空");
+            assertEquals(Boolean.FALSE, GraceIpaEngine.isDegradedSignature(signAfter),
+                "隔离捕获后主引擎 x-gorgon 应保持 0000 不退化: " + signAfter.get("x-gorgon"));
+
+            GraceIpaEngine.BadgerCollectResult badgerRes = engine.generateBadgerPayload(
+                "3656300820434215", null, null, null, null, 1, false, 10_000L);
+            System.out.println("[CAP-CHECK] badgerRes valid=" + badgerRes.valid
+                + " decodedLen=" + badgerRes.decodedLen
+                + " head8=" + badgerRes.head8Hex
+                + " err=" + badgerRes.error);
+            assertTrue(badgerRes.valid, "隔离捕获后主引擎 Badger 载荷应保持有效, err=" + badgerRes.error);
+            assertTrue(badgerRes.decodedLen >= 1000, "Badger decodedLen 应 >= 1000, 实测=" + badgerRes.decodedLen);
         }
     }
 }

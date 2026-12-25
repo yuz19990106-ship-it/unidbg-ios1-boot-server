@@ -297,4 +297,43 @@ class MssdkServiceAndControllerTest {
             .andExpect(jsonPath("$.f4_length").value(720));
     }
 
+    @Test
+    void captureNeverLeaksDifferentDeviceStaleToken() {
+        GraceIpaEngine engine = mock(GraceIpaEngine.class);
+        when(engine.isIpaAvailable()).thenReturn(true);
+
+        byte[] f4Token = new byte[720];
+        Arrays.fill(f4Token, (byte) 0x21);
+        byte[] staleTokenBody = SecurityRequestWireBuilder.mssdkEnvelope(2, f4Token, 1798181285276L);
+
+        byte[] f4Report = new byte[2448];
+        Arrays.fill(f4Report, (byte) 0x22);
+        byte[] freshReportBody = SecurityRequestWireBuilder.mssdkEnvelope(3, f4Report, 1798181286725L);
+
+        String staleTokenUrl = "https://mssdk.bytedance.com/sdi/get_token?aid=482431&device_id=11111&iid=22222&mode=2";
+        String freshReportUrl = "https://mssdk.bytedance.com/ri/report?aid=482431&device_id=99999&iid=88888&mode=3";
+
+        when(engine.triggerMsReportAndCapture("99999", "88888", "did-iid-update", ""))
+            .thenReturn(Arrays.asList(
+                new GraceIpaEngine.CapturedMsHttpRequest(staleTokenUrl, staleTokenBody, 1798181285276L),
+                new GraceIpaEngine.CapturedMsHttpRequest(freshReportUrl, freshReportBody, 1798181286725L)
+            ));
+
+        MssdkService svc = new MssdkService();
+        ReflectionTestUtils.setField(svc, "graceIpaEngine", engine);
+
+        Map<String, Object> all = svc.captureAll("99999", "88888", null);
+        assertEquals("ok", all.get("status"));
+
+        @SuppressWarnings("unchecked")
+        Map<String, Object> tok = (Map<String, Object>) all.get("get_token");
+        assertEquals(Boolean.FALSE, tok.get("sendable"));
+        assertEquals("capture_empty", tok.get("status"));
+
+        @SuppressWarnings("unchecked")
+        Map<String, Object> rep = (Map<String, Object>) all.get("report");
+        assertEquals(Boolean.TRUE, rep.get("sendable"));
+        assertEquals(freshReportUrl, rep.get("url"));
+    }
+
 }

@@ -97,7 +97,7 @@ public class MssdkService {
             String effectiveScene = (scene != null && !scene.trim().isEmpty()) ? scene.trim() : "did-iid-update";
             List<GraceIpaEngine.CapturedMsHttpRequest> captured =
                 graceIpaEngine.triggerMsReportAndCapture(deviceId, installId, effectiveScene, "");
-            GraceIpaEngine.CapturedMsHttpRequest matched = pickLatestMatching(captured, endpoint);
+            GraceIpaEngine.CapturedMsHttpRequest matched = pickLatestMatching(captured, endpoint, deviceId);
             buildCapturedResult(result, mode, endpoint, matched);
             log.info("[UNIDBG-TRACE][mssdk capture {}] mode={} status={} envelopeStatus={} bodyLen={} f4Len={} durationMs={}",
                 endpoint, mode, result.get("status"), result.get("envelope_status"),
@@ -136,14 +136,16 @@ public class MssdkService {
             tokenRes.put("mode", MODE_GET_TOKEN);
             tokenRes.put("expected_f4_length", expectedF4Length(MODE_GET_TOKEN));
             tokenRes.put("native", Boolean.TRUE);
-            buildCapturedResult(tokenRes, MODE_GET_TOKEN, "/sdi/get_token", pickLatestMatching(captured, "/sdi/get_token"));
+            buildCapturedResult(tokenRes, MODE_GET_TOKEN, "/sdi/get_token",
+                pickLatestMatching(captured, "/sdi/get_token", deviceId));
 
             Map<String, Object> reportRes = new LinkedHashMap<>();
             reportRes.put("endpoint", "/ri/report");
             reportRes.put("mode", MODE_REPORT);
             reportRes.put("expected_f4_length", expectedF4Length(MODE_REPORT));
             reportRes.put("native", Boolean.TRUE);
-            buildCapturedResult(reportRes, MODE_REPORT, "/ri/report", pickLatestMatching(captured, "/ri/report"));
+            buildCapturedResult(reportRes, MODE_REPORT, "/ri/report",
+                pickLatestMatching(captured, "/ri/report", deviceId));
 
             boolean anySendable = Boolean.TRUE.equals(tokenRes.get("sendable"))
                 || Boolean.TRUE.equals(reportRes.get("sendable"));
@@ -161,17 +163,63 @@ public class MssdkService {
     }
 
     private static GraceIpaEngine.CapturedMsHttpRequest pickLatestMatching(
-        List<GraceIpaEngine.CapturedMsHttpRequest> list, String endpointPath
+        List<GraceIpaEngine.CapturedMsHttpRequest> list, String endpointPath, String deviceId
     ) {
         if (list == null || list.isEmpty()) {
             return null;
         }
+        String targetDid = (deviceId != null) ? deviceId.trim() : "";
+        if (!targetDid.isEmpty()) {
+            for (int i = list.size() - 1; i >= 0; i--) {
+                GraceIpaEngine.CapturedMsHttpRequest item = list.get(i);
+                if (matchesEndpoint(item, endpointPath)
+                    && targetDid.equals(extractQueryParam(item.url, "device_id"))) {
+                    return item;
+                }
+            }
+        }
         for (int i = list.size() - 1; i >= 0; i--) {
             GraceIpaEngine.CapturedMsHttpRequest item = list.get(i);
-            if (item != null && item.url != null && item.url.contains(endpointPath)
-                && item.body != null && item.body.length > 0) {
-                return item;
+            if (!matchesEndpoint(item, endpointPath)) {
+                continue;
             }
+            if (!targetDid.isEmpty()) {
+                String urlDid = extractQueryParam(item.url, "device_id");
+                if (urlDid != null && !urlDid.isEmpty() && !urlDid.equals(targetDid)) {
+                    continue;
+                }
+            }
+            return item;
+        }
+        return null;
+    }
+
+    private static boolean matchesEndpoint(GraceIpaEngine.CapturedMsHttpRequest item, String endpointPath) {
+        return item != null && item.url != null && item.url.contains(endpointPath)
+            && item.body != null && item.body.length > 0;
+    }
+
+    private static String extractQueryParam(String url, String key) {
+        if (url == null || key == null || key.isEmpty()) {
+            return null;
+        }
+        int qIdx = url.indexOf('?');
+        if (qIdx < 0 || qIdx + 1 >= url.length()) {
+            return null;
+        }
+        String query = url.substring(qIdx + 1);
+        String prefix = key + "=";
+        int start = 0;
+        while (start <= query.length()) {
+            int amp = query.indexOf('&', start);
+            String pair = (amp < 0) ? query.substring(start) : query.substring(start, amp);
+            if (pair.startsWith(prefix)) {
+                return pair.substring(prefix.length());
+            }
+            if (amp < 0) {
+                break;
+            }
+            start = amp + 1;
         }
         return null;
     }
