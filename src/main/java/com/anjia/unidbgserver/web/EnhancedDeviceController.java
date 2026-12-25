@@ -602,6 +602,19 @@ public class EnhancedDeviceController {
      * @param versionJson     可选兼容参数。缺省时按真机 iOS HAR #43 省略外层 version 字段；显式传入时原文内嵌
      * @param queryString     可选完整 query 串（不带 ?）；为空时用当前设备档案 query（同段1）
      */
+    public ResponseEntity<Map<String, Object>> statsCollectSecond(
+        String gfConfig,
+        String headerJson,
+        String encryptedDtrait,
+        Long clientTime,
+        String dataJson,
+        String versionJson,
+        String queryString
+    ) {
+        return statsCollectSecond(gfConfig, headerJson, encryptedDtrait, clientTime, dataJson, versionJson, queryString,
+            null, null, null, null);
+    }
+
     @PostMapping("stats-collect/second")
     public ResponseEntity<Map<String, Object>> statsCollectSecond(
         @RequestParam(required = false) String gfConfig,
@@ -610,7 +623,11 @@ public class EnhancedDeviceController {
         @RequestParam(required = false) Long clientTime,
         @RequestParam(required = false) String dataJson,
         @RequestParam(required = false) String versionJson,
-        @RequestParam(required = false) String queryString
+        @RequestParam(required = false) String queryString,
+        @RequestParam(required = false) String deviceId,
+        @RequestParam(required = false) String installId,
+        @RequestParam(required = false) String deviceModel,
+        @RequestParam(required = false) String osVersion
     ) {
         Map<String, Object> result = new LinkedHashMap<>();
         try {
@@ -681,7 +698,8 @@ public class EnhancedDeviceController {
                     return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(result);
                 }
                 try {
-                    header = applyFingerprintOverridesToHeader(generated.trim(), headerOverrides);
+                    header = applyFingerprintOverridesToHeader(
+                        generated.trim(), headerOverrides, deviceId, installId, deviceModel, osVersion);
                     headerSource = "native-generateGFCollectHeader";
                 } catch (Exception e) {
                     result.put("status", "error");
@@ -813,15 +831,20 @@ public class EnhancedDeviceController {
     }
 
     /**
-     * 把原生 {@code generateGFCollectHeader:} 生成的 header JSON 用设备指纹值覆写设备身份
-     * 字段（aid/device_model/device_platform/os_version/app_version/version_code/package/
-     * device_brand），替换 unidbg 占位环境下的不可靠值（aid=0、iPhone6,2、7.1 等）。
-     * aid/app_version/version_code/package 与 {@link #buildStatsCollectQuery()} 同常量；
-     * device_model/os_version/device_brand 取当前设备档案指纹；
-     * device_platform 按档案模型前缀归一（iPhone→iphone，iPad→ipad）。
-     * sdk_version 不覆写（原生指针样值来源不明，见返回 gaps）。覆写清单回填 overrides。
+     * 把原生 {@code generateGFCollectHeader:} 生成的 13 键 header JSON 对齐真机 HAR #43 18 键结构：
+     * 覆写设备身份字段（aid 为整数 482431、app_version/version_code=16.0.0.47、device_brand=Apple、
+     * device_model/device_type/device_platform/os_version/package），并补齐原生占位环境缺失的
+     * device_id/install_id/app_name/channel/user_agent。
+     * sdk_version 不覆写（原生指针样值与 HAR #46/#43 同构）。覆写清单回填 overrides。
      */
-    private String applyFingerprintOverridesToHeader(String generatedHeaderJson, List<String> overrides) {
+    private String applyFingerprintOverridesToHeader(
+        String generatedHeaderJson,
+        List<String> overrides,
+        String callerDeviceId,
+        String callerInstallId,
+        String callerDeviceModel,
+        String callerOsVersion
+    ) {
         com.alibaba.fastjson.JSONObject obj = com.alibaba.fastjson.JSON.parseObject(generatedHeaderJson);
         if (obj == null) {
             throw new IllegalArgumentException("generated header is not a JSON object");
@@ -831,21 +854,70 @@ public class EnhancedDeviceController {
             fp = fingerprintService.generateFullFingerprint();
         } catch (Exception ignored) {
         }
-        String deviceModel = fp != null && fp.getDeviceModel() != null ? fp.getDeviceModel() : "iPhone13,2";
-        String osVersion = fp != null && fp.getIosVersion() != null ? fp.getIosVersion() : "16.1.1";
-        String deviceBrand = fp != null && fp.getDeviceBrand() != null && !fp.getDeviceBrand().isEmpty()
-            ? fp.getDeviceBrand() : "iPhone";
-        String devicePlatform = deviceModel != null && deviceModel.toLowerCase(Locale.ROOT).startsWith("ipad")
+        String effDeviceModel = (callerDeviceModel != null && !callerDeviceModel.trim().isEmpty())
+            ? callerDeviceModel.trim()
+            : (fp != null && fp.getDeviceModel() != null && !fp.getDeviceModel().isEmpty()
+                ? fp.getDeviceModel() : "iPhone13,2");
+        String effOsVersion = (callerOsVersion != null && !callerOsVersion.trim().isEmpty())
+            ? callerOsVersion.trim()
+            : (fp != null && fp.getIosVersion() != null && !fp.getIosVersion().isEmpty()
+                ? fp.getIosVersion() : "16.1.1");
+        String devicePlatform = effDeviceModel.toLowerCase(Locale.ROOT).startsWith("ipad")
             ? "ipad" : "iphone";
-        putOverride(obj, overrides, "aid", "482431");
-        putOverride(obj, overrides, "app_version", "16.0.0");
-        putOverride(obj, overrides, "version_code", "16.0.0");
+        String deviceType = mapAppleDeviceMarketingName(effDeviceModel);
+        String effDeviceId = (callerDeviceId != null && !callerDeviceId.trim().isEmpty())
+            ? callerDeviceId.trim()
+            : (fp != null && fp.getDeviceId() != null && fp.getDeviceId() > 0
+                ? String.valueOf(fp.getDeviceId()) : null);
+        String effInstallId = (callerInstallId != null && !callerInstallId.trim().isEmpty())
+            ? callerInstallId.trim()
+            : (fp != null && fp.getInstallId() != null && fp.getInstallId() > 0
+                ? String.valueOf(fp.getInstallId()) : null);
+        String uaDevice = "ipad".equals(devicePlatform) ? "iPad" : "iPhone";
+        String userAgent = "Grace 16.0.0 rv:16000047 (" + uaDevice + "; iOS " + effOsVersion + "; zh_CN) Cronet";
+
+        // HAR #43/#46 实测 aid 为整型 482431（字符串类型会导致上游 parameters invalid）
+        obj.put("aid", 482431);
+        overrides.add("aid=482431");
+        putOverride(obj, overrides, "app_name", "nova_ai");
+        putOverride(obj, overrides, "app_version", "16.0.0.47");
+        putOverride(obj, overrides, "version_code", "16.0.0.47");
+        putOverride(obj, overrides, "channel", "App Store");
         putOverride(obj, overrides, "package", "com.bot.doubao");
-        putOverride(obj, overrides, "device_model", deviceModel);
+        putOverride(obj, overrides, "device_brand", "Apple");
+        putOverride(obj, overrides, "device_model", effDeviceModel);
+        putOverride(obj, overrides, "device_type", deviceType);
         putOverride(obj, overrides, "device_platform", devicePlatform);
-        putOverride(obj, overrides, "os_version", osVersion);
-        putOverride(obj, overrides, "device_brand", deviceBrand);
+        putOverride(obj, overrides, "os_version", effOsVersion);
+        putOverride(obj, overrides, "user_agent", userAgent);
+        putOverride(obj, overrides, "device_id", effDeviceId);
+        putOverride(obj, overrides, "install_id", effInstallId);
         return obj.toJSONString();
+    }
+
+    private static String mapAppleDeviceMarketingName(String model) {
+        if (model == null || model.isEmpty()) {
+            return "iPhone 12";
+        }
+        switch (model) {
+            case "iPhone13,1": return "iPhone 12 mini";
+            case "iPhone13,2": return "iPhone 12";
+            case "iPhone13,3": return "iPhone 12 Pro";
+            case "iPhone13,4": return "iPhone 12 Pro Max";
+            case "iPhone14,2": return "iPhone 13 Pro";
+            case "iPhone14,3": return "iPhone 13 Pro Max";
+            case "iPhone14,4": return "iPhone 13 mini";
+            case "iPhone14,5": return "iPhone 13";
+            case "iPhone14,7": return "iPhone 14";
+            case "iPhone14,8": return "iPhone 14 Plus";
+            case "iPhone15,2": return "iPhone 14 Pro";
+            case "iPhone15,3": return "iPhone 14 Pro Max";
+            case "iPhone15,4": return "iPhone 15";
+            case "iPhone15,5": return "iPhone 15 Plus";
+            case "iPhone16,1": return "iPhone 15 Pro";
+            case "iPhone16,2": return "iPhone 15 Pro Max";
+            default: return model;
+        }
     }
 
     private static void putOverride(com.alibaba.fastjson.JSONObject obj, List<String> overrides,
