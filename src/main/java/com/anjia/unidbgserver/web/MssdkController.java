@@ -42,14 +42,22 @@ public class MssdkController {
     @PostMapping("report")
     public Map<String, Object> report(
         @RequestParam(required = false) String reportRaw,
-        @RequestParam(required = false) String customInfo
+        @RequestParam(required = false) String customInfo,
+        @RequestParam(required = false) String deviceId,
+        @RequestParam(required = false) String installId,
+        @RequestParam(required = false) String scene,
+        @RequestParam(required = false) Boolean nativeCapture
     ) {
         long t0 = System.currentTimeMillis();
-        Map<String, Object> result = mssdkService.report(reportRaw, customInfo);
-        log.info("[HTTP-TRACE][POST /api/mssdk/report] reportRawChars={} customInfoChars={} status={} durationMs={}",
-            reportRaw != null ? reportRaw.length() : 0,
-            customInfo != null ? customInfo.length() : 0,
-            result.get("status"),
+        boolean useCapture = Boolean.TRUE.equals(nativeCapture)
+            || (deviceId != null && !deviceId.isEmpty())
+            || (installId != null && !installId.isEmpty())
+            || (scene != null && !scene.isEmpty());
+        Map<String, Object> result = useCapture
+            ? mssdkService.captureNative(MssdkService.MODE_REPORT, deviceId, installId, scene)
+            : mssdkService.report(reportRaw, customInfo);
+        log.info("[HTTP-TRACE][POST /api/mssdk/report] useCapture={} status={} envelopeStatus={} durationMs={}",
+            useCapture, result.get("status"), result.get("envelope_status"),
             System.currentTimeMillis() - t0);
         return result;
     }
@@ -60,14 +68,42 @@ public class MssdkController {
     @PostMapping("get-token")
     public Map<String, Object> getToken(
         @RequestParam(required = false) String reportRaw,
-        @RequestParam(required = false) String customInfo
+        @RequestParam(required = false) String customInfo,
+        @RequestParam(required = false) String deviceId,
+        @RequestParam(required = false) String installId,
+        @RequestParam(required = false) String scene,
+        @RequestParam(required = false) Boolean nativeCapture
     ) {
         long t0 = System.currentTimeMillis();
-        Map<String, Object> result = mssdkService.getToken(reportRaw, customInfo);
-        log.info("[HTTP-TRACE][POST /api/mssdk/get-token] reportRawChars={} customInfoChars={} status={} durationMs={}",
-            reportRaw != null ? reportRaw.length() : 0,
-            customInfo != null ? customInfo.length() : 0,
-            result.get("status"),
+        boolean useCapture = Boolean.TRUE.equals(nativeCapture)
+            || (deviceId != null && !deviceId.isEmpty())
+            || (installId != null && !installId.isEmpty())
+            || (scene != null && !scene.isEmpty());
+        Map<String, Object> result = useCapture
+            ? mssdkService.captureNative(MssdkService.MODE_GET_TOKEN, deviceId, installId, scene)
+            : mssdkService.getToken(reportRaw, customInfo);
+        log.info("[HTTP-TRACE][POST /api/mssdk/get-token] useCapture={} status={} envelopeStatus={} durationMs={}",
+            useCapture, result.get("status"), result.get("envelope_status"),
+            System.currentTimeMillis() - t0);
+        return result;
+    }
+
+    /**
+     * POST /api/mssdk/capture
+     *
+     * 单次驱动 MetaSec 原生后台上报线程，同时捕获 /sdi/get_token (mode=2) 与 /ri/report (mode=3)
+     * 完整 Protobuf 请求体及 HAR 对齐请求头。
+     */
+    @PostMapping("capture")
+    public Map<String, Object> capture(
+        @RequestParam(required = false) String deviceId,
+        @RequestParam(required = false) String installId,
+        @RequestParam(required = false) String scene
+    ) {
+        long t0 = System.currentTimeMillis();
+        Map<String, Object> result = mssdkService.captureAll(deviceId, installId, scene);
+        log.info("[HTTP-TRACE][POST /api/mssdk/capture] deviceId={} status={} capturedCount={} durationMs={}",
+            deviceId, result.get("status"), result.get("captured_count"),
             System.currentTimeMillis() - t0);
         return result;
     }

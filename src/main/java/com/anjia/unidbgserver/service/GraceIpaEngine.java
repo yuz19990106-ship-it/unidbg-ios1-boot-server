@@ -181,6 +181,30 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
     private volatile Module graceModule;
     private Symbol autoreleasePoolPush;
     private Symbol autoreleasePoolPop;
+    /** MetaSec 内部 HTTP POST (Grace+0x134d5fbc) 捕获结果：供 /api/mssdk/report 与 /get-token 获取原生完整 protobuf 载荷。 */
+    public static final class CapturedMsHttpRequest {
+        public final String url;
+        public final byte[] body;
+        public final long capturedAtMs;
+
+        public CapturedMsHttpRequest(String url, byte[] body, long capturedAtMs) {
+            this.url = url;
+            this.body = body;
+            this.capturedAtMs = capturedAtMs;
+        }
+    }
+
+    private final java.util.List<CapturedMsHttpRequest> capturedMsHttpRequests =
+        new java.util.concurrent.CopyOnWriteArrayList<>();
+
+    public java.util.List<CapturedMsHttpRequest> getCapturedMsHttpRequests() {
+        return new java.util.ArrayList<>(capturedMsHttpRequests);
+    }
+
+    public void clearCapturedMsHttpRequests() {
+        capturedMsHttpRequests.clear();
+    }
+
     private volatile ObjcObject msManagerInstance;
     // 失败后允许有限次重试（瞬时 OOM / 初始化异常不应让引擎永久不可用）；仅在模拟器线程内读写。
     private static final int MAX_LOAD_ATTEMPTS = 2;
@@ -592,6 +616,38 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                                                 return;
                                             }
                                         }
+                                        // SYS_psynch_cvsignal (304): 直接返回 0（不抛 ThreadContextSwitchException，
+                                        // 避免主线程初始化阶段被提前切走导致死锁）
+                                        if (argBase == 0 && nr == 304) {
+                                            backend.reg_write(Arm64Const.UC_ARM64_REG_X0, 0);
+                                            long nzcv = backend.reg_read(Arm64Const.UC_ARM64_REG_NZCV).longValue();
+                                            backend.reg_write(Arm64Const.UC_ARM64_REG_NZCV, nzcv & ~(1L << 29));
+                                            return;
+                                        }
+                                        // SYS___semwait_signal (334): 后台线程驱动期间将长 sleep/timed-wait 压缩至 5ms
+                                        if (argBase == 0 && nr == 334 && suppressAutoreleasePopForBgThreads) {
+                                            int timeout = ctx.getIntArg(2);
+                                            int relative = ctx.getIntArg(3);
+                                            long tvSec = ctx.getLongArg(4);
+                                            int tvNsec = ctx.getIntArg(5);
+                                            if (timeout == 1 && relative == 1 && (tvSec > 0 || tvNsec > 5_000_000)) {
+                                                backend.reg_write(Arm64Const.UC_ARM64_REG_X4, 0L);
+                                                backend.reg_write(Arm64Const.UC_ARM64_REG_X5, 5_000_000L);
+                                            }
+                                        }
+                                        // mach_msg_trap (-31): unidbg 对 mach_vm_region (msgh_id=4816) 仅支持 flavor=9，
+                                        // 收到 flavor=10 (VM_REGION_BASIC_INFO) 会抛 UnsupportedOperationException 杀死
+                                        // MetaSec /ri/report 采集线程；按 MIG 错误回包返回 KERN_INVALID_ADDRESS(1) 即可安全跳过。
+                                        if (argBase == 0 && nr == -31) {
+                                            UnidbgPointer msg = ctx.getPointerArg(0);
+                                            if (msg != null && msg.getInt(0x14) == 4816 && msg.getInt(0x28) != 9) {
+                                                msg.setInt(0x04, 36);          // msgh_size = sizeof(mig_reply_error_t)
+                                                msg.setInt(0x14, 4816 + 100);  // reply msgh_id
+                                                msg.setInt(0x20, 1);           // RetCode = KERN_INVALID_ADDRESS
+                                                backend.reg_write(Arm64Const.UC_ARM64_REG_X0, 0L);
+                                                return;
+                                            }
+                                        }
                                         // SYS_getattrlist(220): unidbg BaseDarwinFileIO.getattrlist 对 ATTR_CMN_CRTIME(0x200)
                                         // 误用未填值的 TimeSpec32(8B) 导致 NSFileCreationDate 恒为 1970-01-01 (d_m1="0.000000")。
                                         // Foundation -[NSFileManager attributesOfItemAtPath:error:] 固定以 common=0x4200
@@ -792,6 +848,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             installUIKitScreenShims(emulator, objc);
             installDyldImageFilter(emulator);
             installBadgerProfileShims(emulator, objc);
+            installMsHttpCaptureHook(emulator);
             installDispatchTraceHooks(emulator);
             installDispatchAfterPumpHook(emulator);
             installCxxThrowTraceHook(emulator);
@@ -2420,6 +2477,136 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
 
             log.info("[UNIDBG-TRACE][Engine#{}][UIKIT-SHIM] UIScreen nativeBounds={} nativeScale={} brightness={} added(bounds={}, scale={}, brightness={})",
                 engineId, "{0,0,1170,2532}", 3.0, 0.5, addedBounds, addedScale, addedBrightness);
+
+            // +[UIScreen screens] -> @[[UIScreen mainScreen]]，以及 -[UIScreen isCaptured] / mirroredScreen
+            // MetaSec 后台采集线程 (0x113466010 -> 0x1133e66bc) 查询屏幕数量与录屏/投屏状态
+            ObjcClass uiScreenMeta = uiScreenCls.getMeta();
+            ObjcClass nsArrayCls = objc.lookUpClass("NSArray");
+            Module cfMod = emu.getMemory().findModule("CoreFoundation");
+            Symbol cfRetain = cfMod != null ? cfMod.findSymbolByName("_CFRetain", false) : null;
+            if (uiScreenMeta != null && nsArrayCls != null) {
+                ObjcObject mainScr = uiScreenCls.callObjc("mainScreen");
+                ObjcObject scrArr = mainScr != null ? nsArrayCls.callObjc("arrayWithObject:", mainScr) : nsArrayCls.callObjc("array");
+                if (scrArr != null) {
+                    long arrPeer = UnidbgPointer.nativeValue(scrArr.getPointer());
+                    if (cfRetain != null) {
+                        for (int i = 0; i < 8; i++) cfRetain.call(emu, arrPeer);
+                    }
+                    UnidbgPointer screensImp = emu.getSvcMemory().allocate(24, "uiscreen_screens");
+                    screensImp.setInt(0, 0x58000040); // ldr x0, [pc, #8]
+                    screensImp.setInt(4, 0xd65f03c0); // ret
+                    screensImp.setLong(8, arrPeer);
+                    com.github.unidbg.memory.MemoryBlock objTypes = emu.getMemory().malloc(16, true);
+                    objTypes.getPointer().setString(0, "@16@0:8");
+                    int addedScreens = classAddMethod.call(emu, uiScreenMeta.getPointer(),
+                        objc.registerName("screens"), screensImp, objTypes.getPointer()).intValue();
+                    log.info("[UNIDBG-TRACE][Engine#{}][UIKIT-SHIM] +[UIScreen screens] added={}", engineId, addedScreens);
+                }
+            }
+            // -[UIScreen isCaptured] -> NO (0), -[UIScreen mirroredScreen] -> nil (0)
+            UnidbgPointer retZeroImp = emu.getSvcMemory().allocate(16, "uikit_ret_zero");
+            retZeroImp.setInt(0, 0xd2800000); // mov x0, #0
+            retZeroImp.setInt(4, 0xd65f03c0); // ret
+            com.github.unidbg.memory.MemoryBlock zeroTypes = emu.getMemory().malloc(16, true);
+            zeroTypes.getPointer().setString(0, "@16@0:8");
+            classAddMethod.call(emu, uiScreenCls.getPointer(), objc.registerName("isCaptured"), retZeroImp, zeroTypes.getPointer());
+            classAddMethod.call(emu, uiScreenCls.getPointer(), objc.registerName("mirroredScreen"), retZeroImp, zeroTypes.getPointer());
+
+            // -[CTCarrier allowsVOIP] -> YES (1)：MetaSec 后台上报采集线程 (0x1134bebb8 -> 0x1134beee4 -> 0x113495838)
+            // 组装 /ri/report 采集体时调用 -[CTCarrier allowsVOIP]，unidbg 内置 CoreTelephony 缺该 selector 会抛 NSException abort。
+            ObjcClass ctCarrierCls = objc.lookUpClass("CTCarrier");
+            if (ctCarrierCls != null) {
+                UnidbgPointer allowsVoipImp = emu.getSvcMemory().allocate(16, "ctcarrier_allowsVOIP");
+                allowsVoipImp.setInt(0, 0x52800020); // mov w0, #1 (YES)
+                allowsVoipImp.setInt(4, 0xd65f03c0); // ret
+                com.github.unidbg.memory.MemoryBlock boolTypes = emu.getMemory().malloc(16, true);
+                boolTypes.getPointer().setString(0, "B16@0:8");
+                int addedVoip = classAddMethod.call(emu, ctCarrierCls.getPointer(),
+                    objc.registerName("allowsVOIP"), allowsVoipImp, boolTypes.getPointer()).intValue();
+                log.info("[UNIDBG-TRACE][Engine#{}][UIKIT-SHIM] CTCarrier allowsVOIP=YES added={}", engineId, addedVoip);
+            }
+            // -[UIDevice isMultitaskingSupported] 等设备属性：MetaSec /ri/report 采集线程查询，
+            // class_addMethod 仅在缺失时补充，不会覆盖 unidbg 已有实现。
+            ObjcClass uiDeviceCls = objc.lookUpClass("UIDevice");
+            if (uiDeviceCls != null) {
+                UnidbgPointer yesImp = emu.getSvcMemory().allocate(16, "uidevice_yes");
+                yesImp.setInt(0, 0x52800020); // mov w0, #1
+                yesImp.setInt(4, 0xd65f03c0); // ret
+                UnidbgPointer noImp = emu.getSvcMemory().allocate(16, "uidevice_no");
+                noImp.setInt(0, 0x52800000); // mov w0, #0
+                noImp.setInt(4, 0xd65f03c0); // ret
+                UnidbgPointer noopImp = emu.getSvcMemory().allocate(16, "uidevice_noop");
+                noopImp.setInt(0, 0xd65f03c0); // ret
+                com.github.unidbg.memory.MemoryBlock boolTypes = emu.getMemory().malloc(16, true);
+                boolTypes.getPointer().setString(0, "B16@0:8");
+                com.github.unidbg.memory.MemoryBlock voidBoolTypes = emu.getMemory().malloc(16, true);
+                voidBoolTypes.getPointer().setString(0, "v20@0:8B16");
+                int addedMulti = classAddMethod.call(emu, uiDeviceCls.getPointer(),
+                    objc.registerName("isMultitaskingSupported"), yesImp, boolTypes.getPointer()).intValue();
+                classAddMethod.call(emu, uiDeviceCls.getPointer(),
+                    objc.registerName("isProximityMonitoringEnabled"), noImp, boolTypes.getPointer());
+                classAddMethod.call(emu, uiDeviceCls.getPointer(),
+                    objc.registerName("proximityState"), noImp, boolTypes.getPointer());
+                classAddMethod.call(emu, uiDeviceCls.getPointer(),
+                    objc.registerName("isGeneratingDeviceOrientationNotifications"), noImp, boolTypes.getPointer());
+                classAddMethod.call(emu, uiDeviceCls.getPointer(),
+                    objc.registerName("setProximityMonitoringEnabled:"), noopImp, voidBoolTypes.getPointer());
+                classAddMethod.call(emu, uiDeviceCls.getPointer(),
+                    objc.registerName("setBatteryMonitoringEnabled:"), noopImp, voidBoolTypes.getPointer());
+                log.info("[UNIDBG-TRACE][Engine#{}][UIKIT-SHIM] UIDevice isMultitaskingSupported=YES added={}", engineId, addedMulti);
+            }
+
+            // _NXGetLocalArchInfo (GOT @ 0x11dd27d30): unidbg 默认返回 NULL，导致 MetaSec 后台线程
+            // 0x11344a2b4 读取 info->description ([x0, #0x18]) 时触发 Read addr=0x18 崩溃。
+            // 构造真实 iPhone 12 (A14 arm64e) NXArchInfo 结构体并覆写 GOT 槽。
+            UnidbgPointer nxArchGot = UnidbgPointer.pointer(emu, 0x11dd27d30L);
+            if (nxArchGot != null) {
+                com.github.unidbg.memory.MemoryBlock archNameBlk = emu.getMemory().malloc(16, true);
+                archNameBlk.getPointer().setString(0, "arm64e");
+                com.github.unidbg.memory.MemoryBlock archInfoBlk = emu.getMemory().malloc(32, true);
+                long namePeer = UnidbgPointer.nativeValue(archNameBlk.getPointer());
+                archInfoBlk.getPointer().setLong(0x00, namePeer);   // name
+                archInfoBlk.getPointer().setInt(0x08, 0x0100000c);  // CPU_TYPE_ARM64
+                archInfoBlk.getPointer().setInt(0x0c, 2);           // CPU_SUBTYPE_ARM64E
+                archInfoBlk.getPointer().setInt(0x10, 1);           // NX_LittleEndian
+                archInfoBlk.getPointer().setLong(0x18, namePeer);   // description
+                long infoPeer = UnidbgPointer.nativeValue(archInfoBlk.getPointer());
+                constantEnumerators.put(namePeer, archNameBlk);
+                constantEnumerators.put(infoPeer, archInfoBlk);
+                UnidbgPointer nxStub = emu.getSvcMemory().allocate(24, "nx_get_local_arch_info");
+                nxStub.setInt(0, 0x58000040); // ldr x0, [pc, #8]
+                nxStub.setInt(4, 0xd65f03c0); // ret
+                nxStub.setLong(8, infoPeer);
+                nxArchGot.setLong(0, nxStub.peer);
+                log.info("[UNIDBG-TRACE][Engine#{}][SYM-STUB] patched _NXGetLocalArchInfo GOT 0x11dd27d30 -> 0x{} (arm64e)",
+                    engineId, Long.toHexString(nxStub.peer));
+            }
+            // _res_9_ninit (GOT @ 0x11dd29c30): 离线 unidbg 下尝试通过 dnsinfo XPC 联系 mDNSResponder，
+            // 会永久死锁在 semaphore_wait_trap (-36)，直接卡死 MetaSec /ri/report 与 /sdi/get_token 两条后台采集线程。
+            // 填充真实可用 DNS 服务器（223.5.5.5:53）到 struct __res_9_state（nscount@+0x10, nsaddr_list[0]@+0x18）并返回 0。
+            UnidbgPointer resNinitGot = UnidbgPointer.pointer(emu, 0x11dd29c30L);
+            if (resNinitGot != null) {
+                UnidbgPointer resStub = emu.getSvcMemory().registerSvc(new com.github.unidbg.arm.Arm64Svc("res_9_ninit") {
+                    @Override
+                    public long handle(Emulator<?> e) {
+                        UnidbgPointer statp = e.getContext().getPointerArg(0);
+                        if (statp != null) {
+                            statp.setInt(0x10, 1); // nscount = 1
+                            // struct sockaddr_in @ +0x18: len=16, family=AF_INET(2), port=htons(53), addr=223.5.5.5
+                            byte[] sin = new byte[]{
+                                16, 2, 0, 53,
+                                (byte) 223, 5, 5, 5,
+                                0, 0, 0, 0, 0, 0, 0, 0
+                            };
+                            statp.write(0x18, sin, 0, sin.length);
+                        }
+                        return 0L;
+                    }
+                });
+                resNinitGot.setLong(0, resStub.peer);
+                log.info("[UNIDBG-TRACE][Engine#{}][SYM-STUB] patched _res_9_ninit GOT 0x11dd29c30 -> 0x{} (DNS 223.5.5.5)",
+                    engineId, Long.toHexString(resStub.peer));
+            }
         } catch (Throwable e) {
             log.warn("[UNIDBG-TRACE][Engine#{}][UIKIT-SHIM-WARN] {}", engineId, e.toString());
         }
@@ -4221,6 +4408,242 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                 return result.isEmpty() ? null : result;
             } finally {
                 popAutoreleasePool(emu, pool);
+            }
+        });
+    }
+
+    private volatile boolean suppressAutoreleasePopForBgThreads = false;
+    private volatile long virtualSteadyClockOffsetNs = 0L;
+    private volatile long virtualSteadyClockAdvanceBudgetMs = 0L;
+    private final java.util.concurrent.atomic.AtomicInteger eventWaitLogCount = new java.util.concurrent.atomic.AtomicInteger(0);
+
+    /**
+     * 拦截 MetaSec 内部统一 HTTP POST 发送入口（Grace+0x134d5fbc，调用点 0x1133c2a18），
+     * 捕获 /ri/report 与 /sdi/get_token 的原生完整 URL 与 Protobuf 请求体，避免离线进入 NSURLSession 阻塞。
+     */
+    private void installMsHttpCaptureHook(Emulator<DarwinFileIO> emu) {
+        if (graceModule == null) {
+            return;
+        }
+        try {
+            long base = (graceModule != null && graceModule.base >= 0x100000000L) ? graceModule.base : 0x100000000L;
+            long targetAddr = base + 0x134d5fbcL;
+            IHookZz hookZz = HookZz.getInstance(emu);
+            // 0. unidbg UniThreadDispatcher 并发调度多个 BsdThread 时共用同一 TLS autorelease pool 槽位，
+            //    跨线程交叉 pop 会造成重复释放崩溃（addr=0x20）。仅在 runThreads 期间跳过 pop 即可隔离。
+            Module libobjc = emu.getMemory().findModule("libobjc.A.dylib");
+            Symbol popSym = libobjc != null ? libobjc.findSymbolByName("_objc_autoreleasePoolPop", false) : null;
+            if (popSym != null) {
+                hookZz.replace(popSym, new ReplaceCallback() {
+                    @Override
+                    public HookStatus onCall(Emulator<?> e, long originFunction) {
+                        if (suppressAutoreleasePopForBgThreads) {
+                            return HookStatus.LR(e, 0L);
+                        }
+                        return HookStatus.RET(e, originFunction);
+                    }
+                });
+            }
+            // 0b. unidbg iOS 7.1 libsystem_platform.dylib 的 __OSSpinLockLockSlow$VARIANT$mp (+0x7590)
+            //     在多线程协作切换或锁值非 0/1 时直接跳 __os_lock_corruption_abort (brk #1) 卡死模拟线程。
+            //     仅在 runThreads 期间放行慢路径，避免误杀 MetaSec /ri/report 后台线程。
+            Module libplatform = emu.getMemory().findModule("libsystem_platform.dylib");
+            if (libplatform != null) {
+                hookZz.replace(libplatform.base + 0x7590L, new ReplaceCallback() {
+                    @Override
+                    public HookStatus onCall(Emulator<?> e, long originFunction) {
+                        if (suppressAutoreleasePopForBgThreads) {
+                            return HookStatus.LR(e, 0L);
+                        }
+                        return HookStatus.RET(e, originFunction);
+                    }
+                });
+            }
+            // 1. 让 MS_NetworkReachability.ms_currentReachabilityStatus 返回 1 (WiFi 可达)，
+            //    避免离线 SCNetworkReachabilityGetFlags 失败导致 0x1133c2918 走 -106 断网短路。
+            hookZz.replace(base + 0x13430f0cL, new ReplaceCallback() {
+                @Override
+                public HookStatus onCall(Emulator<?> e, long originFunction) {
+                    return HookStatus.LR(e, 1L);
+                }
+            });
+            // 1b. 推进 MetaSec 内部 MessageLoop 延迟任务队列的虚拟单调时钟：
+            //     Grace+0x15ebb59c (GOT 0x11dd22458) = std::chrono::steady_clock::now()；
+            //     Grace+0x1348c4bc = Event::TimedWait(event, delay_ms)，unidbg psynch_cvwait 不会推进时间，
+            //     会导致 MessagePump::Run (0x113462010) 忙等死循环而无法触发冷启动延迟上报。
+            long steadyNowTarget = readU64FromBackend(emu, base + 0x1dd22458L);
+            if (steadyNowTarget > 0x10000L) {
+                hookZz.replace(steadyNowTarget, new ReplaceCallback() {
+                    @Override
+                    public HookStatus onCall(Emulator<?> e, com.github.unidbg.hook.HookContext context, long originFunction) {
+                        return HookStatus.RET(e, originFunction);
+                    }
+
+                    @Override
+                    public void postCall(Emulator<?> e, com.github.unidbg.hook.HookContext context) {
+                        long offset = virtualSteadyClockOffsetNs;
+                        if (offset > 0L) {
+                            long now = e.getBackend().reg_read(Arm64Const.UC_ARM64_REG_X0).longValue();
+                            e.getBackend().reg_write(Arm64Const.UC_ARM64_REG_X0, now + offset);
+                        }
+                    }
+                }, true);
+                log.info("[UNIDBG-TRACE][Engine#{}][MS-HTTP-CAP] hooked steady_clock::now at 0x{}",
+                    engineId, Long.toHexString(steadyNowTarget));
+            }
+            hookZz.replace(base + 0x1348c4bcL, new ReplaceCallback() {
+                @Override
+                public HookStatus onCall(Emulator<?> e, long originFunction) {
+                    if (!suppressAutoreleasePopForBgThreads) {
+                        return HookStatus.RET(e, originFunction);
+                    }
+                    com.github.unidbg.arm.context.RegisterContext ctx = e.getContext();
+                    UnidbgPointer eventPtr = ctx.getPointerArg(0);
+                    int delayMs = ctx.getIntArg(1);
+                    if (eventPtr != null) {
+                        int count = eventPtr.getInt(0);
+                        if (count >= 1) {
+                            eventPtr.setInt(0, 0);
+                            return HookStatus.LR(e, 1L);
+                        }
+                    }
+                    if (delayMs > 0 && delayMs < 0x7fffffff && virtualSteadyClockAdvanceBudgetMs > 0L) {
+                        long stepMs = Math.min((long) delayMs + 5L, virtualSteadyClockAdvanceBudgetMs);
+                        virtualSteadyClockOffsetNs += stepMs * 1_000_000L;
+                        virtualSteadyClockAdvanceBudgetMs -= stepMs;
+                        return HookStatus.LR(e, 0L);
+                    }
+                    // 无限等待或预算耗尽：交给原逻辑让出当前时间片
+                    return HookStatus.RET(e, originFunction);
+                }
+            });
+            // 2. 拦截 MetaSec 内部统一 HTTP POST 发送函数 Grace+0x134d5fbc，捕获完整 URL 与 Protobuf 请求体
+            hookZz.replace(targetAddr, new ReplaceCallback() {
+                @Override
+                public HookStatus onCall(Emulator<?> e, long originFunction) {
+                    try {
+                        com.github.unidbg.arm.context.RegisterContext ctx = e.getContext();
+                        UnidbgPointer urlHolder = ctx.getPointerArg(1);
+                        UnidbgPointer bodyHolder = ctx.getPointerArg(2);
+                        String url = "";
+                        byte[] body = new byte[0];
+                        if (urlHolder != null) {
+                            long innerUrl = readU64FromBackend(emu, urlHolder.peer);
+                            if (innerUrl > 0x10000L) {
+                                long cstrAddr = readU64FromBackend(emu, innerUrl + 0x10L);
+                                if (cstrAddr > 0x10000L) {
+                                    UnidbgPointer cstrPtr = UnidbgPointer.pointer(e, cstrAddr);
+                                    if (cstrPtr != null) {
+                                        url = cstrPtr.getString(0);
+                                    }
+                                }
+                            }
+                        }
+                        if (bodyHolder != null) {
+                            long innerBody = readU64FromBackend(emu, bodyHolder.peer);
+                            if (innerBody > 0x10000L) {
+                                UnidbgPointer ibPtr = UnidbgPointer.pointer(e, innerBody);
+                                if (ibPtr != null) {
+                                    int len = ibPtr.getInt(0x0c);
+                                    long dataAddr = readU64FromBackend(emu, innerBody + 0x10L);
+                                    if (len > 0 && len <= 256 * 1024 && dataAddr > 0x10000L) {
+                                        UnidbgPointer dataPtr = UnidbgPointer.pointer(e, dataAddr);
+                                        if (dataPtr != null) {
+                                            body = dataPtr.getByteArray(0, len);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        capturedMsHttpRequests.add(new CapturedMsHttpRequest(url, body, System.currentTimeMillis()));
+                        log.info("[UNIDBG-TRACE][Engine#{}][MS-HTTP-CAP] captured POST url={} bodyLen={}",
+                            engineId, url, body.length);
+                    } catch (Throwable t) {
+                        log.warn("[UNIDBG-TRACE][Engine#{}][MS-HTTP-CAP] capture failed: {}", engineId, t.toString());
+                    }
+                    // 返回 400 让 0x1133c2a34 立即退出重试循环，不阻塞等待离线 socket
+                    return HookStatus.LR(e, 400L);
+                }
+            });
+            log.info("[UNIDBG-TRACE][Engine#{}][MS-HTTP-CAP] installed hook on Grace+0x134d5fbc (0x{})",
+                engineId, Long.toHexString(targetAddr));
+        } catch (Throwable t) {
+            log.warn("[UNIDBG-TRACE][Engine#{}][MS-HTTP-CAP] failed to install hook: {}", engineId, t.getMessage());
+        }
+    }
+
+    /**
+     * 触发原生 MSManagerML 上报路径（初始化 + 身份注入 + reportForScene:/report:toHost: + 推进后台线程队列），
+     * 返回捕获到的 MetaSec HTTP POST 请求列表。
+     */
+    public java.util.List<CapturedMsHttpRequest> triggerMsReportAndCapture(
+        String deviceId, String installId, String scene, String host
+    ) {
+        if (!isIpaAvailable()) {
+            return java.util.Collections.emptyList();
+        }
+        return executeOnEmulatorThread("MSManagerML.triggerReportCapture", () -> {
+            Emulator<DarwinFileIO> emu = ensureEmulatorLoaded();
+            if (emu == null) {
+                return java.util.Collections.emptyList();
+            }
+            long pool = pushAutoreleasePool(emu);
+            try {
+                ObjC objc = ObjC.getInstance(emu);
+                ObjcObject mgr = ensureMsManagerInitialized(emu, objc);
+                if (mgr == null) {
+                    return new java.util.ArrayList<>(capturedMsHttpRequests);
+                }
+                if ((deviceId != null && !deviceId.isEmpty()) || (installId != null && !installId.isEmpty())) {
+                    String fakeUrl = "https://api-normal.doubao.com/?device_id="
+                        + (deviceId != null ? deviceId : "")
+                        + "&iid=" + (installId != null ? installId : "");
+                    applyMsIdentityFromUrl(emu, objc, mgr, fakeUrl);
+                }
+                if (scene != null && !scene.isEmpty()) {
+                    NSString sceneStr = objc.newString(scene);
+                    if (host != null && !host.isEmpty()) {
+                        NSString hostStr = objc.newString(host);
+                        mgr.call("report:toHost:", sceneStr, hostStr);
+                    } else {
+                        mgr.call("reportForScene:", sceneStr);
+                    }
+                }
+                popAutoreleasePool(emu, pool);
+                pool = 0L;
+                int startIdx = capturedMsHttpRequests.size();
+                eventWaitLogCount.set(0);
+                virtualSteadyClockAdvanceBudgetMs = 60_000L;
+                suppressAutoreleasePopForBgThreads = true;
+                try {
+                    for (int round = 0; round < 2; round++) {
+                        pumpDueDispatchAfterBlocks(emu);
+                        int beforeTasks = emu.getThreadDispatcher().getTaskCount();
+                        if (beforeTasks > 0) {
+                            emu.getThreadDispatcher().runThreads(3500, java.util.concurrent.TimeUnit.MILLISECONDS);
+                        }
+                        boolean hasReport = false;
+                        boolean hasToken = false;
+                        for (int i = startIdx; i < capturedMsHttpRequests.size(); i++) {
+                            String u = capturedMsHttpRequests.get(i).url;
+                            if (u != null && u.contains("/ri/report")) {
+                                hasReport = true;
+                            } else if (u != null && u.contains("/sdi/get_token")) {
+                                hasToken = true;
+                            }
+                        }
+                        if (hasReport && (hasToken || startIdx > 0)) {
+                            break;
+                        }
+                    }
+                } finally {
+                    suppressAutoreleasePopForBgThreads = false;
+                }
+                return new java.util.ArrayList<>(capturedMsHttpRequests);
+            } finally {
+                if (pool != 0L) {
+                    popAutoreleasePool(emu, pool);
+                }
             }
         });
     }

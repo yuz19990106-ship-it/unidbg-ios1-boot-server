@@ -217,4 +217,84 @@ class MssdkServiceAndControllerTest {
             .andExpect(jsonPath("$.gap").isString());
     }
 
+    @Test
+    void captureNativeReturnsSendableCompleteEnvelopesFromEngineHook() throws Exception {
+        GraceIpaEngine engine = mock(GraceIpaEngine.class);
+        when(engine.isIpaAvailable()).thenReturn(true);
+
+        byte[] f4Token = new byte[720];
+        Arrays.fill(f4Token, (byte) 0x33);
+        byte[] tokenBody = SecurityRequestWireBuilder.mssdkEnvelope(2, f4Token, 1798181285276L);
+
+        byte[] f4Report = new byte[3200];
+        Arrays.fill(f4Report, (byte) 0x44);
+        byte[] reportBody = SecurityRequestWireBuilder.mssdkEnvelope(3, f4Report, 1798181286725L);
+
+        String tokenUrl = "https://mssdk.bytedance.com/sdi/get_token?aid=482431&device_id=12345&iid=67890&mode=2";
+        String reportUrl = "https://mssdk.bytedance.com/ri/report?aid=482431&device_id=12345&iid=67890&mode=3";
+
+        when(engine.triggerMsReportAndCapture("12345", "67890", "did-iid-update", ""))
+            .thenReturn(Arrays.asList(
+                new GraceIpaEngine.CapturedMsHttpRequest(tokenUrl, tokenBody, 1798181285276L),
+                new GraceIpaEngine.CapturedMsHttpRequest(reportUrl, reportBody, 1798181286725L)
+            ));
+
+        MssdkService svc = new MssdkService();
+        ReflectionTestUtils.setField(svc, "graceIpaEngine", engine);
+
+        Map<String, Object> all = svc.captureAll("12345", "67890", null);
+        assertEquals("ok", all.get("status"));
+        assertEquals(2, all.get("captured_count"));
+
+        @SuppressWarnings("unchecked")
+        Map<String, Object> tok = (Map<String, Object>) all.get("get_token");
+        assertEquals("ok", tok.get("status"));
+        assertEquals("native_captured_complete", tok.get("envelope_status"));
+        assertEquals(Boolean.TRUE, tok.get("sendable"));
+        assertEquals(720, tok.get("f4_length"));
+        assertEquals(tokenBody.length, tok.get("body_length"));
+        assertEquals(tokenUrl, tok.get("url"));
+        assertArrayEquals(tokenBody, Base64.getDecoder().decode((String) tok.get("body_base64")));
+
+        @SuppressWarnings("unchecked")
+        Map<String, Object> rep = (Map<String, Object>) all.get("report");
+        assertEquals("ok", rep.get("status"));
+        assertEquals("native_captured_complete", rep.get("envelope_status"));
+        assertEquals(Boolean.TRUE, rep.get("sendable"));
+        assertEquals(3200, rep.get("f4_length"));
+        assertEquals(reportBody.length, rep.get("body_length"));
+        assertEquals(reportUrl, rep.get("url"));
+        assertArrayEquals(reportBody, Base64.getDecoder().decode((String) rep.get("body_base64")));
+
+        MssdkController controller = new MssdkController();
+        ReflectionTestUtils.setField(controller, "mssdkService", svc);
+        MockMvc mockMvc = MockMvcBuilders.standaloneSetup(controller).build();
+
+        mockMvc.perform(post("/api/mssdk/capture")
+                .param("deviceId", "12345")
+                .param("installId", "67890"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.status").value("ok"))
+            .andExpect(jsonPath("$.get_token.sendable").value(true))
+            .andExpect(jsonPath("$.get_token.f4_length").value(720))
+            .andExpect(jsonPath("$.report.sendable").value(true))
+            .andExpect(jsonPath("$.report.f4_length").value(3200));
+
+        mockMvc.perform(post("/api/mssdk/report")
+                .param("deviceId", "12345")
+                .param("installId", "67890"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.sendable").value(true))
+            .andExpect(jsonPath("$.envelope_status").value("native_captured_complete"))
+            .andExpect(jsonPath("$.f4_length").value(3200));
+
+        mockMvc.perform(post("/api/mssdk/get-token")
+                .param("deviceId", "12345")
+                .param("installId", "67890"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.sendable").value(true))
+            .andExpect(jsonPath("$.envelope_status").value("native_captured_complete"))
+            .andExpect(jsonPath("$.f4_length").value(720));
+    }
+
 }

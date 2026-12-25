@@ -7,9 +7,12 @@ import org.springframework.stereotype.Service;
 
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.Base64;
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -60,6 +63,191 @@ public class MssdkService {
 
     public Map<String, Object> report(String reportRaw, String customInfo) {
         return callNative(MODE_REPORT, "/ri/report", reportRaw, customInfo);
+    }
+
+    /**
+     * 驱动原生 MetaSec 后台线程上报路径（Grace+0x134d5fbc HTTP POST 捕获钩子），
+     * 返回指定 mode（2=/sdi/get_token 或 3=/ri/report）的完整可发送 Protobuf 信封。
+     */
+    public Map<String, Object> captureNative(int mode, String deviceId, String installId, String scene) {
+        String endpoint = mode == MODE_GET_TOKEN ? "/sdi/get_token" : "/ri/report";
+        long t0 = System.currentTimeMillis();
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("endpoint", endpoint);
+        result.put("mode", mode);
+        result.put("expected_f4_length", expectedF4Length(mode));
+        if (mode != MODE_GET_TOKEN && mode != MODE_REPORT) {
+            result.put("status", "invalid_mode");
+            result.put("envelope_status", "invalid_mode");
+            result.put("sendable", Boolean.FALSE);
+            result.put("gap", "MSSDK mode must be 2 (/sdi/get_token) or 3 (/ri/report)");
+            return result;
+        }
+        boolean ipaAvailable = graceIpaEngine != null && graceIpaEngine.isIpaAvailable();
+        result.put("native", ipaAvailable);
+        if (!ipaAvailable) {
+            result.put("status", "ipa_unavailable");
+            result.put("envelope_status", "ipa_unavailable");
+            result.put("sendable", Boolean.FALSE);
+            result.put("headers", Collections.emptyMap());
+            result.put("gap", GAP_MISSING_F4);
+            return result;
+        }
+        try {
+            String effectiveScene = (scene != null && !scene.trim().isEmpty()) ? scene.trim() : "did-iid-update";
+            List<GraceIpaEngine.CapturedMsHttpRequest> captured =
+                graceIpaEngine.triggerMsReportAndCapture(deviceId, installId, effectiveScene, "");
+            GraceIpaEngine.CapturedMsHttpRequest matched = pickLatestMatching(captured, endpoint);
+            buildCapturedResult(result, mode, endpoint, matched);
+            log.info("[UNIDBG-TRACE][mssdk capture {}] mode={} status={} envelopeStatus={} bodyLen={} f4Len={} durationMs={}",
+                endpoint, mode, result.get("status"), result.get("envelope_status"),
+                result.get("body_length"), result.get("f4_length"), System.currentTimeMillis() - t0);
+        } catch (Exception e) {
+            result.put("status", "error");
+            result.put("message", e.getMessage());
+            result.put("envelope_status", "error");
+            result.put("sendable", Boolean.FALSE);
+            result.put("headers", Collections.emptyMap());
+            log.warn("[UNIDBG-TRACE][mssdk capture {}] failed: {}", endpoint, e.getMessage());
+        }
+        return result;
+    }
+
+    /**
+     * 单次驱动原生 MetaSec 上报路径并同时返回 /sdi/get_token (mode=2) 与 /ri/report (mode=3) 捕获结果。
+     */
+    public Map<String, Object> captureAll(String deviceId, String installId, String scene) {
+        long t0 = System.currentTimeMillis();
+        Map<String, Object> out = new LinkedHashMap<>();
+        boolean ipaAvailable = graceIpaEngine != null && graceIpaEngine.isIpaAvailable();
+        out.put("native", ipaAvailable);
+        if (!ipaAvailable) {
+            out.put("status", "ipa_unavailable");
+            out.put("get_token", captureNative(MODE_GET_TOKEN, deviceId, installId, scene));
+            out.put("report", captureNative(MODE_REPORT, deviceId, installId, scene));
+            return out;
+        }
+        try {
+            String effectiveScene = (scene != null && !scene.trim().isEmpty()) ? scene.trim() : "did-iid-update";
+            List<GraceIpaEngine.CapturedMsHttpRequest> captured =
+                graceIpaEngine.triggerMsReportAndCapture(deviceId, installId, effectiveScene, "");
+            Map<String, Object> tokenRes = new LinkedHashMap<>();
+            tokenRes.put("endpoint", "/sdi/get_token");
+            tokenRes.put("mode", MODE_GET_TOKEN);
+            tokenRes.put("expected_f4_length", expectedF4Length(MODE_GET_TOKEN));
+            tokenRes.put("native", Boolean.TRUE);
+            buildCapturedResult(tokenRes, MODE_GET_TOKEN, "/sdi/get_token", pickLatestMatching(captured, "/sdi/get_token"));
+
+            Map<String, Object> reportRes = new LinkedHashMap<>();
+            reportRes.put("endpoint", "/ri/report");
+            reportRes.put("mode", MODE_REPORT);
+            reportRes.put("expected_f4_length", expectedF4Length(MODE_REPORT));
+            reportRes.put("native", Boolean.TRUE);
+            buildCapturedResult(reportRes, MODE_REPORT, "/ri/report", pickLatestMatching(captured, "/ri/report"));
+
+            boolean anySendable = Boolean.TRUE.equals(tokenRes.get("sendable"))
+                || Boolean.TRUE.equals(reportRes.get("sendable"));
+            out.put("status", anySendable ? "ok" : "capture_empty");
+            out.put("captured_count", captured != null ? captured.size() : 0);
+            out.put("get_token", tokenRes);
+            out.put("report", reportRes);
+            out.put("duration_ms", System.currentTimeMillis() - t0);
+        } catch (Exception e) {
+            out.put("status", "error");
+            out.put("message", e.getMessage());
+            out.put("duration_ms", System.currentTimeMillis() - t0);
+        }
+        return out;
+    }
+
+    private static GraceIpaEngine.CapturedMsHttpRequest pickLatestMatching(
+        List<GraceIpaEngine.CapturedMsHttpRequest> list, String endpointPath
+    ) {
+        if (list == null || list.isEmpty()) {
+            return null;
+        }
+        for (int i = list.size() - 1; i >= 0; i--) {
+            GraceIpaEngine.CapturedMsHttpRequest item = list.get(i);
+            if (item != null && item.url != null && item.url.contains(endpointPath)
+                && item.body != null && item.body.length > 0) {
+                return item;
+            }
+        }
+        return null;
+    }
+
+    private static void buildCapturedResult(
+        Map<String, Object> result, int mode, String endpoint, GraceIpaEngine.CapturedMsHttpRequest req
+    ) {
+        if (req == null || req.body == null || req.body.length == 0) {
+            result.put("status", "capture_empty");
+            result.put("envelope_status", "capture_empty");
+            result.put("sendable", Boolean.FALSE);
+            result.put("headers", Collections.emptyMap());
+            result.put("gap", "Native MetaSec background capture did not emit a POST for " + endpoint);
+            return;
+        }
+        SecurityRequestWireBuilder.MssdkRequestEnvelope env;
+        try {
+            env = SecurityRequestWireBuilder.parseMssdkRequestEnvelope(req.body);
+        } catch (Exception e) {
+            result.put("status", "invalid_captured_envelope");
+            result.put("envelope_status", "invalid_captured_envelope");
+            result.put("sendable", Boolean.FALSE);
+            result.put("url", req.url);
+            result.put("body_length", req.body.length);
+            result.put("gap", "Captured body is not a valid MSSDK envelope: " + e.getMessage());
+            return;
+        }
+        int f4Len = env.getCipherBody() != null ? env.getCipherBody().length : 0;
+        long ts = env.getClientTsMs() != null ? env.getClientTsMs() : req.capturedAtMs;
+        result.put("x_khan_magic", env.getMagicVersion());
+        result.put("f4_length", f4Len);
+        result.put("body_length", req.body.length);
+        result.put("timestamp_millis", ts);
+        result.put("method", "POST");
+        result.put("url", req.url);
+        result.put("query", parseQuery(req.url));
+        if (env.getMagicVersion() != SecurityRequestWireBuilder.MSSDK_MAGIC || f4Len <= 48) {
+            result.put("status", "incomplete_truncated_f4");
+            result.put("envelope_status", "incomplete_truncated_f4");
+            result.put("sendable", Boolean.FALSE);
+            result.put("headers", Collections.emptyMap());
+            result.put("gap", GAP_MISSING_F4);
+            return;
+        }
+        Map<String, String> headers = new LinkedHashMap<>();
+        headers.put("content-type", "application/octet-stream");
+        headers.put("user-agent", "ByteDance-MSSDK");
+        headers.put("accept", "*/*");
+        headers.put("accept-encoding", "gzip, deflate");
+        headers.put("sdk-version", "2");
+        headers.put("sdk_aid", "3019");
+        headers.put("passport-sdk-version", "5.19.0");
+        headers.put("passport-sdk-settings", "device_transfer_s_0,device_transfer_ab_0");
+        headers.put("x-vc-bdturing-sdk-version", "4.0.2");
+        headers.put("x-tt-request-tag", "t=1;n=1;s=-1");
+        headers.put("tt-request-time", String.valueOf(ts));
+        headers.put("x-ss-stub", md5Upper(req.body));
+
+        result.put("status", "ok");
+        result.put("envelope_status", "native_captured_complete");
+        result.put("sendable", Boolean.TRUE);
+        result.put("headers", headers);
+        result.put("body_base64", Base64.getEncoder().encodeToString(req.body));
+    }
+
+    private static String md5Upper(byte[] data) {
+        try {
+            byte[] digest = MessageDigest.getInstance("MD5").digest(data);
+            StringBuilder sb = new StringBuilder(32);
+            for (byte b : digest) {
+                sb.append(String.format("%02X", b & 0xff));
+            }
+            return sb.toString();
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("MD5 unavailable", e);
+        }
     }
 
     /**
