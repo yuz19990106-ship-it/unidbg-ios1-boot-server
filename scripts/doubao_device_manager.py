@@ -991,18 +991,10 @@ class DouBaoDevice:
             cookie_header = self.build_cookie_header()
             logged_in = self.is_logged_in
             if is_chat_completion and not logged_in:
-                # 游客态对齐 HAR #14 /chat/completion：仅携带四件套
-                chat_cookie_parts = []
-                if self.odin_tt_v2:
-                    chat_cookie_parts.append(f"odin_tt_v2={self.odin_tt_v2}")
-                if self.install_id:
-                    chat_cookie_parts.append(f"install_id={self.install_id}")
-                if self.ttreq:
-                    chat_cookie_parts.append(f"ttreq={self.ttreq}")
+                # 游客态对齐 HAR #14 / #9 /chat/completion：Cookie 仅带 odin_tt（168B），
+                # 完整四件套（odin_tt; install_id; odin_tt_v2; ttreq）由 x-ss-cookie 承载。
                 if self.odin_tt:
-                    chat_cookie_parts.append(f"odin_tt={self.odin_tt}")
-                if len(chat_cookie_parts) == 4:
-                    cookie_header = "; ".join(chat_cookie_parts)
+                    cookie_header = f"odin_tt={self.odin_tt}"
             # 登录态保留完整 session Cookie（含 sessionid/sid_tt/uid_tt/sid_guard 等），不裁剪
             xss_cookie_header = (
                 cookie_header

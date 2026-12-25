@@ -101,4 +101,68 @@ class MssdkNativeCaptureTest {
             assertTrue(badgerRes.decodedLen >= 1000, "Badger decodedLen 应 >= 1000, 实测=" + badgerRes.decodedLen);
         }
     }
+
+    @Test
+    void captureWithLoopbackRelayAndFreshSeedInjectsResponseIntoX3() throws Exception {
+        File ipaFile = new File(System.getProperty("ipa.path", DEFAULT_IPA));
+        Assumptions.assumeTrue(ipaFile.isFile(), "缺少本地 IPA: " + ipaFile.getAbsolutePath());
+
+        // 真机抓包 HAR #67 (/sdi/get_token 76B) 与 HAR #70 (/ri/report 56B) 真实 Protobuf 响应样本
+        final String harGetTokenRespB64 =
+            "CKSMkIEEEAIoAjJAFp4qD+AgcEe/tq50ERJJ525tzW9nuJMefXkcnBcRD8FhdIs/botUfs5DXEjqArSEblSrVdwcVYFrRsBou8knsg==";
+        final String harReportRespB64 =
+            "CKSMkIEEEAIyIBMbIONWSASNUDhwVt7VrdX/+mqdTCBzsYbwqHDleIybOOCBopPLaEC8h9HJpTQ=";
+
+        java.util.List<String> relayedUrls = new java.util.concurrent.CopyOnWriteArrayList<>();
+        com.sun.net.httpserver.HttpServer server =
+            com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/relay", exchange -> {
+            byte[] reqBytes = exchange.getRequestBody().readAllBytes();
+            com.fasterxml.jackson.databind.ObjectMapper mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+            java.util.Map<String, Object> reqMap = mapper.readValue(
+                reqBytes, new com.fasterxml.jackson.core.type.TypeReference<java.util.Map<String, Object>>() {});
+            String targetUrl = String.valueOf(reqMap.getOrDefault("url", ""));
+            relayedUrls.add(targetUrl);
+            String respB64 = targetUrl.contains("/sdi/get_token") ? harGetTokenRespB64 : harReportRespB64;
+            java.util.Map<String, Object> outMap = new java.util.LinkedHashMap<>();
+            outMap.put("status", 200);
+            outMap.put("bodyBase64", respB64);
+            byte[] outBytes = mapper.writeValueAsBytes(outMap);
+            exchange.getResponseHeaders().add("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, outBytes.length);
+            try (java.io.OutputStream os = exchange.getResponseBody()) {
+                os.write(outBytes);
+            }
+        });
+        server.start();
+        java.nio.file.Path exportDir = java.nio.file.Files.createTempDirectory("test-iphonems-export-");
+        try {
+            String relayUrl = "http://127.0.0.1:" + server.getAddress().getPort() + "/relay";
+            UnidbgProperties props = new UnidbgProperties();
+            props.setIpaPath(ipaFile.getAbsolutePath());
+            props.setDynarmic(false);
+            props.setVerbose(false);
+            props.setAsync(false);
+            props.setOpTimeoutMs(45_000L);
+
+            try (GraceIpaEngine engine = new GraceIpaEngine(props)) {
+                GraceIpaEngine.MsCaptureOutcome outcome = engine.triggerMsReportAndCaptureWithOptions(
+                    "3656300820434215", "3656300820438311", "did-iid-update", "",
+                    relayUrl, true, exportDir.toAbsolutePath().toString());
+                System.out.println("[RELAY-CHECK] relayedUrls=" + relayedUrls.size()
+                    + " captured=" + outcome.requests.size()
+                    + " postMedusaChars=" + outcome.postMedusaChars
+                    + " iphonemsFiles=" + outcome.iphonemsFiles);
+                assertTrue(relayedUrls.size() >= 2, "应回灌至少 2 条 mssdk POST (/sdi/get_token + /ri/report)");
+                assertTrue(outcome.requests.stream().anyMatch(r -> r.url.contains("/sdi/get_token") && r.relayStatus == 200 && r.relayRespLen == 76),
+                    "应成功将 76B /sdi/get_token 响应写回 x3 并返回 200");
+                assertTrue(outcome.requests.stream().anyMatch(r -> r.url.contains("/ri/report") && r.relayStatus == 200 && r.relayRespLen == 56),
+                    "应成功将 56B /ri/report 响应写回 x3 并返回 200");
+                assertTrue(outcome.postMedusaChars > 0, "回灌后应能正常产签 x-medusa");
+            }
+        } finally {
+            server.stop(0);
+            org.apache.commons.io.FileUtils.deleteQuietly(exportDir.toFile());
+        }
+    }
 }

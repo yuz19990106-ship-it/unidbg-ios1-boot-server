@@ -186,11 +186,39 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         public final String url;
         public final byte[] body;
         public final long capturedAtMs;
+        public final int relayStatus;
+        public final int relayRespLen;
 
         public CapturedMsHttpRequest(String url, byte[] body, long capturedAtMs) {
+            this(url, body, capturedAtMs, 0, 0);
+        }
+
+        public CapturedMsHttpRequest(String url, byte[] body, long capturedAtMs, int relayStatus, int relayRespLen) {
             this.url = url;
             this.body = body;
             this.capturedAtMs = capturedAtMs;
+            this.relayStatus = relayStatus;
+            this.relayRespLen = relayRespLen;
+        }
+    }
+
+    /** 隔离捕获子进程完整输出（含可选回灌后的 .iphonems 文件清单与签名长度诊断）。 */
+    public static final class MsCaptureOutcome {
+        public final java.util.List<CapturedMsHttpRequest> requests;
+        public final Map<String, Integer> iphonemsFiles;
+        public final String exportedIphonemsDir;
+        public final int postMedusaChars;
+
+        public MsCaptureOutcome(
+            java.util.List<CapturedMsHttpRequest> requests,
+            Map<String, Integer> iphonemsFiles,
+            String exportedIphonemsDir,
+            int postMedusaChars
+        ) {
+            this.requests = requests != null ? requests : java.util.Collections.emptyList();
+            this.iphonemsFiles = iphonemsFiles != null ? iphonemsFiles : java.util.Collections.emptyMap();
+            this.exportedIphonemsDir = exportedIphonemsDir;
+            this.postMedusaChars = postMedusaChars;
         }
     }
 
@@ -216,19 +244,23 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
     private volatile String loadedBundleVersion;
 
     private final boolean msHttpCaptureMode;
+    private final boolean msSkipSeed;
+    private final String msRelayUrl;
     private final Object msCaptureLock = new Object();
 
     @Autowired
     public GraceIpaEngine(UnidbgProperties props) {
-        this(props, false);
+        this(props, false, false, null);
     }
 
-    private GraceIpaEngine(UnidbgProperties props, boolean msHttpCaptureMode) {
+    private GraceIpaEngine(UnidbgProperties props, boolean msHttpCaptureMode, boolean msSkipSeed, String msRelayUrl) {
         if (props == null) {
             throw new IllegalArgumentException("UnidbgProperties must not be null");
         }
         this.props = props.copy();
         this.msHttpCaptureMode = msHttpCaptureMode;
+        this.msSkipSeed = msSkipSeed;
+        this.msRelayUrl = (msRelayUrl != null && !msRelayUrl.trim().isEmpty()) ? msRelayUrl.trim() : null;
         this.engineId = ENGINE_SEQ.incrementAndGet();
         String ipaPath = props.getIpaPath();
         this.ipaFile = (ipaPath != null && !ipaPath.trim().isEmpty()) ? new File(ipaPath) : null;
@@ -289,13 +321,17 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
     }
 
     public static GraceIpaEngine forMsCapture(UnidbgProperties baseProps) {
+        return forMsCapture(baseProps, false, null);
+    }
+
+    public static GraceIpaEngine forMsCapture(UnidbgProperties baseProps, boolean skipSeed, String relayUrl) {
         UnidbgProperties capProps = baseProps.copy();
         capProps.setPreload(false);
         capProps.setAsync(false);
         if (capProps.getOpTimeoutMs() <= 0L || capProps.getOpTimeoutMs() < 45_000L) {
             capProps.setOpTimeoutMs(45_000L);
         }
-        return new GraceIpaEngine(capProps, true);
+        return new GraceIpaEngine(capProps, true, skipSeed, relayUrl);
     }
 
     public int getEngineId() {
@@ -3400,6 +3436,10 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
      * 带设备注册状态。预置真机导出的这批文件即可让引擎产出「已注册」形态的 medusa。
      */
     private void seedMsAppContainerFiles() {
+        if (msSkipSeed) {
+            log.info("[UNIDBG-TRACE][Engine#{}][MS-SEED] skipped (freshSeed=true, blank .iphonems container)", engineId);
+            return;
+        }
         String seedPath = System.getProperty("unidbg.ms.seedDir");
         if (seedPath == null || seedPath.trim().isEmpty()) {
             return;
@@ -4575,13 +4615,31 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                                 }
                             }
                         }
-                        capturedMsHttpRequests.add(new CapturedMsHttpRequest(url, body, System.currentTimeMillis()));
-                        log.info("[UNIDBG-TRACE][Engine#{}][MS-HTTP-CAP] captured POST url={} bodyLen={}",
-                            engineId, url, body.length);
+                        int relayStatus = 0;
+                        int relayRespLen = 0;
+                        long hookReturnStatus = 400L;
+                        if (msRelayUrl != null && !url.isEmpty() && body.length > 0) {
+                            byte[] relayedResp = relayMsHttpPost(msRelayUrl, url, body);
+                            if (relayedResp != null && relayedResp.length > 0) {
+                                UnidbgPointer outRespHolder = ctx.getPointerArg(3);
+                                if (outRespHolder != null && injectMsHttpResponse(emu, outRespHolder, relayedResp)) {
+                                    relayStatus = 200;
+                                    relayRespLen = relayedResp.length;
+                                    hookReturnStatus = 200L;
+                                    log.info("[UNIDBG-TRACE][Engine#{}][MS-HTTP-RELAY] injected status=200 respLen={} url={}",
+                                        engineId, relayedResp.length, url);
+                                }
+                            }
+                        }
+                        capturedMsHttpRequests.add(new CapturedMsHttpRequest(
+                            url, body, System.currentTimeMillis(), relayStatus, relayRespLen));
+                        log.info("[UNIDBG-TRACE][Engine#{}][MS-HTTP-CAP] captured POST url={} bodyLen={} relayStatus={} relayRespLen={}",
+                            engineId, url, body.length, relayStatus, relayRespLen);
+                        return HookStatus.LR(e, hookReturnStatus);
                     } catch (Throwable t) {
                         log.warn("[UNIDBG-TRACE][Engine#{}][MS-HTTP-CAP] capture failed: {}", engineId, t.toString());
                     }
-                    // 返回 400 让 0x1133c2a34 立即退出重试循环，不阻塞等待离线 socket
+                    // 无 relay 或回灌失败时返回 400 让 0x1133c2a34 立即退出重试循环，不阻塞等待离线 socket
                     return HookStatus.LR(e, 400L);
                 }
             });
@@ -4593,14 +4651,173 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
     }
 
     /**
+     * 将真实 HTTP 200 响应体（如 /sdi/get_token 76B、/ri/report 56B）按 Grace+0x1134ce8a0/0x1133a6140
+     * 精确内存布局写入 x3 (outRespBody Holder)，供 MetaSec 内部原生解密并持久化到 .iphonems。
+     */
+    private boolean injectMsHttpResponse(Emulator<DarwinFileIO> emu, UnidbgPointer outRespHolder, byte[] respBytes) {
+        if (emu == null || outRespHolder == null || respBytes == null || respBytes.length == 0 || graceModule == null) {
+            return false;
+        }
+        try {
+            int len = respBytes.length;
+            com.github.unidbg.memory.MemoryBlock dataBlk = emu.getMemory().malloc(len + 1, true);
+            dataBlk.getPointer().write(0, respBytes, 0, len);
+            dataBlk.getPointer().setByte(len, (byte) 0);
+
+            com.github.unidbg.memory.MemoryBlock bufBlk = emu.getMemory().malloc(24, true);
+            bufBlk.getPointer().setLong(0x00, graceModule.base + 0x1ce00c70L); // ByteBuf vtable (0x11ce00c70)
+            bufBlk.getPointer().setInt(0x08, len + 1);                         // capacity
+            bufBlk.getPointer().setInt(0x0c, len);                             // length
+            bufBlk.getPointer().setLong(0x10, dataBlk.getPointer().peer);      // dataPtr
+
+            // refCount 置 10：防止 MetaSec 析构递减归零时对 Unidbg malloc 块执行 operator delete
+            com.github.unidbg.memory.MemoryBlock refBlk = emu.getMemory().malloc(4, true);
+            refBlk.getPointer().setInt(0, 10);
+
+            outRespHolder.setLong(0x00, bufBlk.getPointer().peer);
+            outRespHolder.setLong(0x08, refBlk.getPointer().peer);
+            return true;
+        } catch (Throwable t) {
+            log.warn("[UNIDBG-TRACE][Engine#{}][MS-HTTP-RELAY] inject x3 failed: {}", engineId, t.toString());
+            return false;
+        }
+    }
+
+    private static boolean isLoopbackHttpUrl(String urlStr) {
+        if (urlStr == null || urlStr.trim().isEmpty()) {
+            return false;
+        }
+        try {
+            java.net.URI uri = java.net.URI.create(urlStr.trim());
+            String scheme = uri.getScheme();
+            String host = uri.getHost();
+            return ("http".equalsIgnoreCase(scheme))
+                && ("127.0.0.1".equals(host) || "localhost".equalsIgnoreCase(host));
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private byte[] relayMsHttpPost(String relayUrl, String targetUrl, byte[] reqBody) {
+        if (!isLoopbackHttpUrl(relayUrl)) {
+            log.warn("[UNIDBG-TRACE][Engine#{}][MS-HTTP-RELAY] rejected non-loopback relayUrl={}", engineId, relayUrl);
+            return null;
+        }
+        java.net.HttpURLConnection conn = null;
+        try {
+            com.fasterxml.jackson.databind.ObjectMapper mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+            Map<String, Object> payload = new LinkedHashMap<>();
+            payload.put("url", targetUrl);
+            payload.put("bodyBase64", java.util.Base64.getEncoder().encodeToString(reqBody));
+            byte[] jsonBytes = mapper.writeValueAsBytes(payload);
+
+            conn = (java.net.HttpURLConnection) new java.net.URL(relayUrl).openConnection();
+            conn.setRequestMethod("POST");
+            conn.setConnectTimeout(5_000);
+            conn.setReadTimeout(25_000);
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Content-Type", "application/json");
+            try (java.io.OutputStream os = conn.getOutputStream()) {
+                os.write(jsonBytes);
+            }
+            int code = conn.getResponseCode();
+            if (code != 200) {
+                log.warn("[UNIDBG-TRACE][Engine#{}][MS-HTTP-RELAY] relay HTTP {} for {}", engineId, code, targetUrl);
+                return null;
+            }
+            byte[] respRaw;
+            try (java.io.InputStream is = conn.getInputStream();
+                 java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream()) {
+                byte[] buf = new byte[4096];
+                int n;
+                while ((n = is.read(buf)) >= 0) {
+                    baos.write(buf, 0, n);
+                }
+                respRaw = baos.toByteArray();
+            }
+            Map<String, Object> parsed = mapper.readValue(
+                respRaw, new com.fasterxml.jackson.core.type.TypeReference<Map<String, Object>>() {});
+            int upstreamStatus = parsed.get("status") instanceof Number
+                ? ((Number) parsed.get("status")).intValue() : 0;
+            String respB64 = parsed.get("bodyBase64") != null ? String.valueOf(parsed.get("bodyBase64")) : "";
+            if (upstreamStatus != 200 || respB64.isEmpty()) {
+                log.warn("[UNIDBG-TRACE][Engine#{}][MS-HTTP-RELAY] upstreamStatus={} respB64Len={}",
+                    engineId, upstreamStatus, respB64.length());
+                return null;
+            }
+            return java.util.Base64.getDecoder().decode(respB64);
+        } catch (Throwable t) {
+            log.warn("[UNIDBG-TRACE][Engine#{}][MS-HTTP-RELAY] relay error: {}", engineId, t.getMessage());
+            return null;
+        } finally {
+            if (conn != null) {
+                conn.disconnect();
+            }
+        }
+    }
+
+    private Map<String, Integer> collectAndExportIphonems(String exportDir) {
+        Map<String, Integer> summary = new LinkedHashMap<>();
+        File appsDir = new File(workDir, workDirRelativeContainersPath());
+        if (!appsDir.isDirectory()) {
+            return summary;
+        }
+        File[] apps = appsDir.listFiles();
+        if (apps == null) {
+            return summary;
+        }
+        File exportRoot = (exportDir != null && !exportDir.trim().isEmpty()) ? new File(exportDir.trim()) : null;
+        for (File app : apps) {
+            File srcIphonems = new File(new File(app, "Library"), ".iphonems");
+            if (!srcIphonems.isDirectory()) {
+                continue;
+            }
+            java.nio.file.Path srcRoot = srcIphonems.toPath();
+            try (java.util.stream.Stream<java.nio.file.Path> walk = java.nio.file.Files.walk(srcRoot)) {
+                walk.filter(java.nio.file.Files::isRegularFile).sorted().forEach(p -> {
+                    String rel = srcRoot.relativize(p).toString().replace('\\', '/');
+                    long sz = p.toFile().length();
+                    summary.put(rel, (int) Math.min(Integer.MAX_VALUE, sz));
+                });
+            } catch (IOException e) {
+                log.warn("[UNIDBG-TRACE][Engine#{}][MS-IPHONE-EXPORT] walk failed: {}", engineId, e.getMessage());
+            }
+            if (exportRoot != null && !summary.isEmpty()) {
+                try {
+                    if (exportRoot.exists()) {
+                        FileUtils.deleteQuietly(exportRoot);
+                    }
+                    copyDirectory(srcIphonems, exportRoot);
+                    log.info("[UNIDBG-TRACE][Engine#{}][MS-IPHONE-EXPORT] exported {} files -> {}",
+                        engineId, summary.size(), exportRoot.getAbsolutePath());
+                } catch (Throwable t) {
+                    log.warn("[UNIDBG-TRACE][Engine#{}][MS-IPHONE-EXPORT] copy failed: {}", engineId, t.getMessage());
+                }
+            }
+            break;
+        }
+        return summary;
+    }
+
+    /**
      * 触发原生 MSManagerML 上报路径（初始化 + 身份注入 + reportForScene:/report:toHost: + 推进后台线程队列），
      * 返回捕获到的 MetaSec HTTP POST 请求列表。
      */
     public java.util.List<CapturedMsHttpRequest> triggerMsReportAndCapture(
         String deviceId, String installId, String scene, String host
     ) {
+        return triggerMsReportAndCaptureWithOptions(deviceId, installId, scene, host, null, false, null).requests;
+    }
+
+    /**
+     * 扩展版捕获入口：支持本机 loopback 回灌（relayUrl）、空白容器（freshSeed）与导出新设备 .iphonems 目录。
+     */
+    public MsCaptureOutcome triggerMsReportAndCaptureWithOptions(
+        String deviceId, String installId, String scene, String host,
+        String relayUrl, boolean freshSeed, String exportIphonemsDir
+    ) {
         if (!isIpaAvailable()) {
-            return java.util.Collections.emptyList();
+            return new MsCaptureOutcome(java.util.Collections.emptyList(), java.util.Collections.emptyMap(), null, -1);
         }
         // 在隔离的独立子进程中执行 MetaSec 后台线程捕获，避免：
         // 1. 后台上报线程将共享主引擎的 x-gorgon bytes 4~5 置位为 2000（DEGRADED）；
@@ -4609,10 +4826,11 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         // 4. macOS ARM64 下同进程并发创建/销毁第二个 Unicorn 实例触发 libunicorn TCG JIT SIGSEGV。
         if (!msHttpCaptureMode) {
             synchronized (msCaptureLock) {
-                return runMsCaptureInSubprocess(deviceId, installId, scene, host);
+                return runMsCaptureInSubprocess(
+                    deviceId, installId, scene, host, relayUrl, freshSeed, exportIphonemsDir);
             }
         }
-        return executeOnEmulatorThread("MSManagerML.triggerReportCapture", () -> {
+        java.util.List<CapturedMsHttpRequest> reqs = executeOnEmulatorThread("MSManagerML.triggerReportCapture", () -> {
             Emulator<DarwinFileIO> emu = ensureEmulatorLoaded();
             if (emu == null) {
                 return java.util.Collections.emptyList();
@@ -4645,8 +4863,9 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                 eventWaitLogCount.set(0);
                 virtualSteadyClockAdvanceBudgetMs = 60_000L;
                 suppressAutoreleasePopForBgThreads = true;
+                int maxRounds = (msRelayUrl != null) ? 4 : 2;
                 try {
-                    for (int round = 0; round < 2; round++) {
+                    for (int round = 0; round < maxRounds; round++) {
                         pumpDueDispatchAfterBlocks(emu);
                         int beforeTasks = emu.getThreadDispatcher().getTaskCount();
                         if (beforeTasks > 0) {
@@ -4663,6 +4882,10 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                             }
                         }
                         if (hasReport && (hasToken || startIdx > 0)) {
+                            if (msRelayUrl != null) {
+                                // 回灌 200 后额外推进后台线程，确保 MetaSec 完成 f6 解密与 .iphonems 落盘
+                                emu.getThreadDispatcher().runThreads(1500, java.util.concurrent.TimeUnit.MILLISECONDS);
+                            }
                             break;
                         }
                     }
@@ -4676,15 +4899,41 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                 }
             }
         });
+        int postMedusaChars = -1;
+        if (msRelayUrl != null || msSkipSeed) {
+            try {
+                String probeUrl = "https://api-normal.doubao.com/chat/completion?device_id="
+                    + (deviceId != null ? deviceId : "")
+                    + "&iid=" + (installId != null ? installId : "")
+                    + "&aid=482431";
+                Map<String, String> postSigns = generateNativeSecurityHeaders(probeUrl, new byte[]{1, 2, 3});
+                if (postSigns != null && postSigns.get("x-medusa") != null) {
+                    postMedusaChars = postSigns.get("x-medusa").length();
+                }
+                log.info("[UNIDBG-TRACE][Engine#{}][MS-POST-SIGN] freshSeed={} postMedusaChars={} gorgon={}",
+                    engineId, msSkipSeed, postMedusaChars,
+                    postSigns != null ? postSigns.get("x-gorgon") : "null");
+            } catch (Throwable t) {
+                log.warn("[UNIDBG-TRACE][Engine#{}][MS-POST-SIGN] probe failed: {}", engineId, t.getMessage());
+            }
+        }
+        Map<String, Integer> iphonemsFiles = collectAndExportIphonems(exportIphonemsDir);
+        String actualExport = (!iphonemsFiles.isEmpty() && exportIphonemsDir != null && !exportIphonemsDir.trim().isEmpty())
+            ? new File(exportIphonemsDir.trim()).getAbsolutePath() : null;
+        return new MsCaptureOutcome(reqs, iphonemsFiles, actualExport, postMedusaChars);
     }
 
-    private java.util.List<CapturedMsHttpRequest> runMsCaptureInSubprocess(
-        String deviceId, String installId, String scene, String host
+    private MsCaptureOutcome runMsCaptureInSubprocess(
+        String deviceId, String installId, String scene, String host,
+        String relayUrl, boolean freshSeed, String exportIphonemsDir
     ) {
         long t0 = System.currentTimeMillis();
         java.nio.file.Path outFile = null;
         java.nio.file.Path logFile = null;
         try {
+            if (relayUrl != null && !relayUrl.trim().isEmpty() && !isLoopbackHttpUrl(relayUrl)) {
+                throw new IllegalArgumentException("relayUrl must be http://127.0.0.1 or http://localhost");
+            }
             outFile = java.nio.file.Files.createTempFile("unidbg-ms-cap-out-", ".json");
             logFile = java.nio.file.Files.createTempFile("unidbg-ms-cap-log-", ".log");
             String javaBin = new File(System.getProperty("java.home"), "bin/java").getAbsolutePath();
@@ -4696,7 +4945,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             cmd.add(javaBin);
             cmd.add("-Xmx2g");
             String seedDir = System.getProperty("unidbg.ms.seedDir");
-            if (seedDir != null && !seedDir.trim().isEmpty()) {
+            if (!freshSeed && seedDir != null && !seedDir.trim().isEmpty()) {
                 cmd.add("-Dunidbg.ms.seedDir=" + seedDir.trim());
             }
             String traceFiles = System.getProperty("unidbg.ms.traceFiles");
@@ -4726,6 +4975,17 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             cmd.add(host != null ? host : "");
             cmd.add("--timeout-ms");
             cmd.add(String.valueOf(workerOpTimeoutMs));
+            if (freshSeed) {
+                cmd.add("--fresh-seed");
+            }
+            if (relayUrl != null && !relayUrl.trim().isEmpty()) {
+                cmd.add("--relay-url");
+                cmd.add(relayUrl.trim());
+            }
+            if (exportIphonemsDir != null && !exportIphonemsDir.trim().isEmpty()) {
+                cmd.add("--export-iphonems-dir");
+                cmd.add(exportIphonemsDir.trim());
+            }
 
             ProcessBuilder pb = new ProcessBuilder(cmd);
             pb.redirectErrorStream(true);
@@ -4736,22 +4996,22 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                 proc.destroyForcibly();
                 log.warn("[UNIDBG-TRACE][Engine#{}][MS-CAPTURE-WORKER] timed out after {}ms; tail:\n{}",
                     engineId, waitTimeoutMs, readTailSnippet(logFile, 25));
-                return java.util.Collections.emptyList();
+                return new MsCaptureOutcome(java.util.Collections.emptyList(), java.util.Collections.emptyMap(), null, -1);
             }
             int exitCode = proc.exitValue();
-            java.util.List<CapturedMsHttpRequest> parsed = readCapturedJsonFile(outFile);
+            MsCaptureOutcome parsed = readCapturedOutcomeJsonFile(outFile);
             long elapsedMs = System.currentTimeMillis() - t0;
-            if (exitCode != 0 || parsed.isEmpty()) {
+            if (exitCode != 0 || parsed.requests.isEmpty()) {
                 log.warn("[UNIDBG-TRACE][Engine#{}][MS-CAPTURE-WORKER] exitCode={} captured={} elapsedMs={}; tail:\n{}",
-                    engineId, exitCode, parsed.size(), elapsedMs, readTailSnippet(logFile, 25));
+                    engineId, exitCode, parsed.requests.size(), elapsedMs, readTailSnippet(logFile, 25));
             } else {
-                log.info("[UNIDBG-TRACE][Engine#{}][MS-CAPTURE-WORKER] exitCode={} captured={} elapsedMs={}",
-                    engineId, exitCode, parsed.size(), elapsedMs);
+                log.info("[UNIDBG-TRACE][Engine#{}][MS-CAPTURE-WORKER] exitCode={} captured={} iphonemsFiles={} postMedusaChars={} elapsedMs={}",
+                    engineId, exitCode, parsed.requests.size(), parsed.iphonemsFiles.size(), parsed.postMedusaChars, elapsedMs);
             }
             return parsed;
         } catch (Exception e) {
             log.warn("[UNIDBG-TRACE][Engine#{}][MS-CAPTURE-WORKER] failed: {}", engineId, e.getMessage());
-            return java.util.Collections.emptyList();
+            return new MsCaptureOutcome(java.util.Collections.emptyList(), java.util.Collections.emptyMap(), null, -1);
         } finally {
             if (outFile != null) {
                 try {
@@ -4788,40 +5048,54 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         }
     }
 
-    private static java.util.List<CapturedMsHttpRequest> readCapturedJsonFile(java.nio.file.Path outFile) {
+    @SuppressWarnings("unchecked")
+    private static MsCaptureOutcome readCapturedOutcomeJsonFile(java.nio.file.Path outFile) {
         if (outFile == null || !java.nio.file.Files.isRegularFile(outFile)) {
-            return java.util.Collections.emptyList();
+            return new MsCaptureOutcome(java.util.Collections.emptyList(), java.util.Collections.emptyMap(), null, -1);
         }
         try {
             byte[] raw = java.nio.file.Files.readAllBytes(outFile);
             if (raw.length == 0) {
-                return java.util.Collections.emptyList();
+                return new MsCaptureOutcome(java.util.Collections.emptyList(), java.util.Collections.emptyMap(), null, -1);
             }
             com.fasterxml.jackson.databind.ObjectMapper mapper = new com.fasterxml.jackson.databind.ObjectMapper();
-            java.util.List<Map<String, Object>> rows = mapper.readValue(
-                raw, new com.fasterxml.jackson.core.type.TypeReference<java.util.List<Map<String, Object>>>() {});
-            if (rows == null || rows.isEmpty()) {
-                return java.util.Collections.emptyList();
+            Map<String, Object> root = mapper.readValue(
+                raw, new com.fasterxml.jackson.core.type.TypeReference<Map<String, Object>>() {});
+            if (root == null) {
+                return new MsCaptureOutcome(java.util.Collections.emptyList(), java.util.Collections.emptyMap(), null, -1);
             }
-            java.util.List<CapturedMsHttpRequest> out = new java.util.ArrayList<>(rows.size());
-            for (Map<String, Object> row : rows) {
-                if (row == null) {
-                    continue;
+            java.util.List<CapturedMsHttpRequest> reqs = new java.util.ArrayList<>();
+            Object reqsObj = root.get("requests");
+            if (reqsObj instanceof java.util.List) {
+                for (Object elem : (java.util.List<?>) reqsObj) {
+                    if (!(elem instanceof Map)) {
+                        continue;
+                    }
+                    Map<String, Object> row = (Map<String, Object>) elem;
+                    String url = row.get("url") != null ? String.valueOf(row.get("url")) : null;
+                    String b64 = row.get("bodyBase64") != null ? String.valueOf(row.get("bodyBase64")) : "";
+                    byte[] body = !b64.isEmpty() ? java.util.Base64.getDecoder().decode(b64) : new byte[0];
+                    long ts = row.get("capturedAtMs") instanceof Number ? ((Number) row.get("capturedAtMs")).longValue() : 0L;
+                    int relayStatus = row.get("relayStatus") instanceof Number ? ((Number) row.get("relayStatus")).intValue() : 0;
+                    int relayRespLen = row.get("relayRespLen") instanceof Number ? ((Number) row.get("relayRespLen")).intValue() : 0;
+                    reqs.add(new CapturedMsHttpRequest(url, body, ts, relayStatus, relayRespLen));
                 }
-                String url = row.get("url") != null ? String.valueOf(row.get("url")) : null;
-                String b64 = row.get("bodyBase64") != null ? String.valueOf(row.get("bodyBase64")) : "";
-                byte[] body = !b64.isEmpty() ? java.util.Base64.getDecoder().decode(b64) : new byte[0];
-                long ts = 0L;
-                Object tsObj = row.get("capturedAtMs");
-                if (tsObj instanceof Number) {
-                    ts = ((Number) tsObj).longValue();
-                }
-                out.add(new CapturedMsHttpRequest(url, body, ts));
             }
-            return out;
+            Map<String, Integer> iphonemsFiles = new LinkedHashMap<>();
+            Object filesObj = root.get("iphonemsFiles");
+            if (filesObj instanceof Map) {
+                for (Map.Entry<?, ?> entry : ((Map<?, ?>) filesObj).entrySet()) {
+                    if (entry.getKey() != null && entry.getValue() instanceof Number) {
+                        iphonemsFiles.put(String.valueOf(entry.getKey()), ((Number) entry.getValue()).intValue());
+                    }
+                }
+            }
+            String exportedDir = root.get("exportedIphonemsDir") != null ? String.valueOf(root.get("exportedIphonemsDir")) : null;
+            int postMedusaChars = root.get("postMedusaChars") instanceof Number ? ((Number) root.get("postMedusaChars")).intValue() : -1;
+            return new MsCaptureOutcome(reqs, iphonemsFiles, exportedDir, postMedusaChars);
         } catch (Exception e) {
             log.warn("[UNIDBG-TRACE][MS-CAPTURE-WORKER] failed to parse output json: {}", e.getMessage());
-            return java.util.Collections.emptyList();
+            return new MsCaptureOutcome(java.util.Collections.emptyList(), java.util.Collections.emptyMap(), null, -1);
         }
     }
 
@@ -4850,6 +5124,9 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         String installId = "";
         String scene = "did-iid-update";
         String host = "";
+        String relayUrl = null;
+        String exportIphonemsDir = null;
+        boolean freshSeed = false;
         long timeoutMs = 45_000L;
         for (int i = 1; i < args.length; i++) {
             String key = args[i];
@@ -4872,6 +5149,14 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             } else if ("--host".equals(key) && val != null) {
                 host = val;
                 i++;
+            } else if ("--relay-url".equals(key) && val != null) {
+                relayUrl = val;
+                i++;
+            } else if ("--export-iphonems-dir".equals(key) && val != null) {
+                exportIphonemsDir = val;
+                i++;
+            } else if ("--fresh-seed".equals(key)) {
+                freshSeed = true;
             } else if ("--timeout-ms".equals(key) && val != null) {
                 try {
                     timeoutMs = Long.parseLong(val);
@@ -4889,25 +5174,30 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         workerProps.setPreload(false);
         workerProps.setAsync(false);
         workerProps.setOpTimeoutMs(Math.max(45_000L, timeoutMs));
-        try (GraceIpaEngine worker = GraceIpaEngine.forMsCapture(workerProps)) {
-            java.util.List<CapturedMsHttpRequest> captured =
-                worker.triggerMsReportAndCapture(deviceId, installId, scene, host);
+        try (GraceIpaEngine worker = GraceIpaEngine.forMsCapture(workerProps, freshSeed, relayUrl)) {
+            MsCaptureOutcome outcome = worker.triggerMsReportAndCaptureWithOptions(
+                deviceId, installId, scene, host, relayUrl, freshSeed, exportIphonemsDir);
             java.util.List<Map<String, Object>> rows = new java.util.ArrayList<>();
-            if (captured != null) {
-                for (CapturedMsHttpRequest req : captured) {
-                    if (req == null) {
-                        continue;
-                    }
-                    Map<String, Object> row = new LinkedHashMap<>();
-                    row.put("url", req.url);
-                    row.put("bodyBase64", req.body != null
-                        ? java.util.Base64.getEncoder().encodeToString(req.body) : "");
-                    row.put("capturedAtMs", req.capturedAtMs);
-                    rows.add(row);
+            for (CapturedMsHttpRequest req : outcome.requests) {
+                if (req == null) {
+                    continue;
                 }
+                Map<String, Object> row = new LinkedHashMap<>();
+                row.put("url", req.url);
+                row.put("bodyBase64", req.body != null
+                    ? java.util.Base64.getEncoder().encodeToString(req.body) : "");
+                row.put("capturedAtMs", req.capturedAtMs);
+                row.put("relayStatus", req.relayStatus);
+                row.put("relayRespLen", req.relayRespLen);
+                rows.add(row);
             }
+            Map<String, Object> root = new LinkedHashMap<>();
+            root.put("requests", rows);
+            root.put("iphonemsFiles", outcome.iphonemsFiles);
+            root.put("exportedIphonemsDir", outcome.exportedIphonemsDir);
+            root.put("postMedusaChars", outcome.postMedusaChars);
             com.fasterxml.jackson.databind.ObjectMapper mapper = new com.fasterxml.jackson.databind.ObjectMapper();
-            byte[] jsonBytes = mapper.writeValueAsBytes(rows);
+            byte[] jsonBytes = mapper.writeValueAsBytes(root);
             java.nio.file.Files.write(java.nio.file.Paths.get(outPath), jsonBytes);
             return 0;
         } catch (Throwable t) {

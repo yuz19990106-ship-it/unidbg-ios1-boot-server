@@ -93,17 +93,24 @@ public class MssdkController {
      *
      * 单次驱动 MetaSec 原生后台上报线程，同时捕获 /sdi/get_token (mode=2) 与 /ri/report (mode=3)
      * 完整 Protobuf 请求体及 HAR 对齐请求头。
+     * 可选传 relayUrl（仅限本机 loopback）、freshSeed=true（空白容器不灌旧种子）与 exportIphonemsDir，
+     * 将真实 76B/56B 响应回灌进 MetaSec 并导出新设备专属 .iphonems 目录。
      */
     @PostMapping("capture")
     public Map<String, Object> capture(
         @RequestParam(required = false) String deviceId,
         @RequestParam(required = false) String installId,
-        @RequestParam(required = false) String scene
+        @RequestParam(required = false) String scene,
+        @RequestParam(required = false) String relayUrl,
+        @RequestParam(required = false, defaultValue = "false") boolean freshSeed,
+        @RequestParam(required = false) String exportIphonemsDir
     ) {
         long t0 = System.currentTimeMillis();
-        Map<String, Object> result = mssdkService.captureAll(deviceId, installId, scene);
-        log.info("[HTTP-TRACE][POST /api/mssdk/capture] deviceId={} status={} capturedCount={} durationMs={}",
-            deviceId, result.get("status"), result.get("captured_count"),
+        Map<String, Object> result = mssdkService.captureAll(
+            deviceId, installId, scene, relayUrl, freshSeed, exportIphonemsDir);
+        log.info("[HTTP-TRACE][POST /api/mssdk/capture] deviceId={} freshSeed={} hasRelay={} status={} capturedCount={} durationMs={}",
+            deviceId, freshSeed, relayUrl != null && !relayUrl.isEmpty(),
+            result.get("status"), result.get("captured_count"),
             System.currentTimeMillis() - t0);
         return result;
     }

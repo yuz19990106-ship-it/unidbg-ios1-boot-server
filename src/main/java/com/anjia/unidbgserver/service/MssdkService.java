@@ -117,6 +117,16 @@ public class MssdkService {
      * 单次驱动原生 MetaSec 上报路径并同时返回 /sdi/get_token (mode=2) 与 /ri/report (mode=3) 捕获结果。
      */
     public Map<String, Object> captureAll(String deviceId, String installId, String scene) {
+        return captureAll(deviceId, installId, scene, null, false, null);
+    }
+
+    /**
+     * 支持可选本机回灌（relayUrl）、空白容器（freshSeed）与 .iphonems 导出目录的原生捕获入口。
+     */
+    public Map<String, Object> captureAll(
+        String deviceId, String installId, String scene,
+        String relayUrl, boolean freshSeed, String exportIphonemsDir
+    ) {
         long t0 = System.currentTimeMillis();
         Map<String, Object> out = new LinkedHashMap<>();
         boolean ipaAvailable = graceIpaEngine != null && graceIpaEngine.isIpaAvailable();
@@ -129,23 +139,41 @@ public class MssdkService {
         }
         try {
             String effectiveScene = (scene != null && !scene.trim().isEmpty()) ? scene.trim() : "did-iid-update";
-            List<GraceIpaEngine.CapturedMsHttpRequest> captured =
-                graceIpaEngine.triggerMsReportAndCapture(deviceId, installId, effectiveScene, "");
+            boolean useExtended = (relayUrl != null && !relayUrl.trim().isEmpty())
+                || freshSeed
+                || (exportIphonemsDir != null && !exportIphonemsDir.trim().isEmpty());
+            List<GraceIpaEngine.CapturedMsHttpRequest> captured;
+            GraceIpaEngine.MsCaptureOutcome outcome = null;
+            if (useExtended) {
+                outcome = graceIpaEngine.triggerMsReportAndCaptureWithOptions(
+                    deviceId, installId, effectiveScene, "", relayUrl, freshSeed, exportIphonemsDir);
+                captured = outcome != null ? outcome.requests : Collections.emptyList();
+            } else {
+                captured = graceIpaEngine.triggerMsReportAndCapture(deviceId, installId, effectiveScene, "");
+            }
             Map<String, Object> tokenRes = new LinkedHashMap<>();
             tokenRes.put("endpoint", "/sdi/get_token");
             tokenRes.put("mode", MODE_GET_TOKEN);
             tokenRes.put("expected_f4_length", expectedF4Length(MODE_GET_TOKEN));
             tokenRes.put("native", Boolean.TRUE);
-            buildCapturedResult(tokenRes, MODE_GET_TOKEN, "/sdi/get_token",
-                pickLatestMatching(captured, "/sdi/get_token", deviceId));
+            GraceIpaEngine.CapturedMsHttpRequest tokenReq = pickLatestMatching(captured, "/sdi/get_token", deviceId);
+            buildCapturedResult(tokenRes, MODE_GET_TOKEN, "/sdi/get_token", tokenReq);
+            if (tokenReq != null && tokenReq.relayStatus > 0) {
+                tokenRes.put("relay_status", tokenReq.relayStatus);
+                tokenRes.put("relay_resp_length", tokenReq.relayRespLen);
+            }
 
             Map<String, Object> reportRes = new LinkedHashMap<>();
             reportRes.put("endpoint", "/ri/report");
             reportRes.put("mode", MODE_REPORT);
             reportRes.put("expected_f4_length", expectedF4Length(MODE_REPORT));
             reportRes.put("native", Boolean.TRUE);
-            buildCapturedResult(reportRes, MODE_REPORT, "/ri/report",
-                pickLatestMatching(captured, "/ri/report", deviceId));
+            GraceIpaEngine.CapturedMsHttpRequest reportReq = pickLatestMatching(captured, "/ri/report", deviceId);
+            buildCapturedResult(reportRes, MODE_REPORT, "/ri/report", reportReq);
+            if (reportReq != null && reportReq.relayStatus > 0) {
+                reportRes.put("relay_status", reportReq.relayStatus);
+                reportRes.put("relay_resp_length", reportReq.relayRespLen);
+            }
 
             boolean anySendable = Boolean.TRUE.equals(tokenRes.get("sendable"))
                 || Boolean.TRUE.equals(reportRes.get("sendable"));
@@ -153,6 +181,15 @@ public class MssdkService {
             out.put("captured_count", captured != null ? captured.size() : 0);
             out.put("get_token", tokenRes);
             out.put("report", reportRes);
+            if (outcome != null) {
+                out.put("iphonems_files", outcome.iphonemsFiles);
+                if (outcome.exportedIphonemsDir != null) {
+                    out.put("exported_iphonems_dir", outcome.exportedIphonemsDir);
+                }
+                if (outcome.postMedusaChars >= 0) {
+                    out.put("post_medusa_chars", outcome.postMedusaChars);
+                }
+            }
             out.put("duration_ms", System.currentTimeMillis() - t0);
         } catch (Exception e) {
             out.put("status", "error");
