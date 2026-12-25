@@ -2627,7 +2627,15 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                 boolTypes.getPointer().setString(0, "B16@0:8");
                 int addedVoip = classAddMethod.call(emu, ctCarrierCls.getPointer(),
                     objc.registerName("allowsVOIP"), allowsVoipImp, boolTypes.getPointer()).intValue();
-                log.info("[UNIDBG-TRACE][Engine#{}][UIKIT-SHIM] CTCarrier allowsVOIP=YES added={}", engineId, addedVoip);
+                // 对齐无 SIM 卡设备基线（Query 中 carrier=&mcc_mnc=&sim_region= 且 fid=31 == 0）
+                Symbol ctReplace = libobjc.findSymbolByName("_class_replaceMethod");
+                if (ctReplace != null && !"false".equalsIgnoreCase(System.getProperty("dtrait.emptySim", "true"))) {
+                    ctReplace.call(emu, ctCarrierCls.getPointer(), objc.registerName("carrierName"), retZeroImp, zeroTypes.getPointer());
+                    ctReplace.call(emu, ctCarrierCls.getPointer(), objc.registerName("mobileCountryCode"), retZeroImp, zeroTypes.getPointer());
+                    ctReplace.call(emu, ctCarrierCls.getPointer(), objc.registerName("mobileNetworkCode"), retZeroImp, zeroTypes.getPointer());
+                    ctReplace.call(emu, ctCarrierCls.getPointer(), objc.registerName("isoCountryCode"), retZeroImp, zeroTypes.getPointer());
+                }
+                log.info("[UNIDBG-TRACE][Engine#{}][UIKIT-SHIM] CTCarrier allowsVOIP=YES added={} emptySim=true", engineId, addedVoip);
             }
             // -[UIDevice isMultitaskingSupported] 等设备属性：MetaSec /ri/report 采集线程查询，
             // class_addMethod 仅在缺失时补充，不会覆盖 unidbg 已有实现。
