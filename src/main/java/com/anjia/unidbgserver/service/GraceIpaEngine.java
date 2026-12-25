@@ -17,6 +17,7 @@ import unicorn.Arm64Const;
 import unicorn.UnicornConst;
 import com.github.unidbg.arm.context.EditableArm64RegisterContext;
 import com.github.unidbg.file.ios.DarwinFileIO;
+import com.github.unidbg.file.FileResult;
 import com.github.unidbg.hook.DispatchAsyncCallback;
 import com.github.unidbg.hook.HookListener;
 import com.github.unidbg.hook.HookLoader;
@@ -488,8 +489,15 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
 
                                 @Override
                                 protected int statfs64(Emulator<DarwinFileIO> emuRef) {
+                                    UnidbgPointer buf = emuRef.getContext().getPointerArg(1);
+                                    if (fillStatFsBuf(buf)) {
+                                        return 0;
+                                    }
+                                    return super.statfs64(emuRef);
+                                }
+
+                                private boolean fillStatFsBuf(UnidbgPointer buf) {
                                     try {
-                                        UnidbgPointer buf = emuRef.getContext().getPointerArg(1);
                                         if (buf != null) {
                                             StatFS statFS = new StatFS(buf);
                                             statFS.f_bsize = 4096;
@@ -505,35 +513,87 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                                             statFS.setMntOnName("/");
                                             statFS.setMntFromName("/dev/disk0s1s1");
                                             statFS.pack();
-                                            return 0;
+                                            return true;
                                         }
                                     } catch (Throwable ignored) {
                                     }
-                                    return super.statfs64(emuRef);
+                                    return false;
                                 }
 
                                 @Override
                                 public void hook(Backend backend, int intno, int swi, Object user) {
                                     if (intno == 2 && swi == 0x80) {
                                         EditableArm64RegisterContext ctx = getContext();
-                                        int nr = (int) ctx.getXLong(16);
+                                        int x16 = (int) ctx.getXLong(16);
+                                        int nr = x16;
+                                        int argBase = 0;
+                                        if (x16 == 0) {
+                                            // Indirect syscall ABI (syscall(2)): x16=0, x0=NR, args shifted by one (x1..)
+                                            nr = (int) ctx.getXLong(0);
+                                            argBase = 1;
+                                        }
                                         // Deny W_OK on read-only system paths outside app container so fid=1003.7 == "0"
                                         if (nr == 33) {
-                                            int mode = ctx.getIntArg(1);
-                                            if ((mode & 2) != 0) {
-                                                UnidbgPointer pathPtr = ctx.getPointerArg(0);
-                                                String path = pathPtr != null ? pathPtr.getString(0) : null;
-                                                if (path != null && !path.contains("/Containers/Data/Application/")) {
-                                                    getMemory().setErrno(13); // EACCES
-                                                    backend.reg_write(Arm64Const.UC_ARM64_REG_X0, 13);
-                                                    long nzcv = backend.reg_read(Arm64Const.UC_ARM64_REG_NZCV).longValue();
-                                                    backend.reg_write(Arm64Const.UC_ARM64_REG_NZCV, nzcv | (1L << 29)); // Set C flag
-                                                    return;
+                                            int mode = ctx.getIntArg(argBase + 1);
+                                            UnidbgPointer pathPtr = ctx.getPointerArg(argBase);
+                                            String path = pathPtr != null ? pathPtr.getString(0) : null;
+                                            if (path != null && (mode & 2) != 0 && !path.contains("/Containers/Data/Application/")) {
+                                                getMemory().setErrno(13); // EACCES
+                                                backend.reg_write(Arm64Const.UC_ARM64_REG_X0, 13);
+                                                long nzcv = backend.reg_read(Arm64Const.UC_ARM64_REG_NZCV).longValue();
+                                                backend.reg_write(Arm64Const.UC_ARM64_REG_NZCV, nzcv | (1L << 29)); // Set C flag
+                                                return;
+                                            }
+                                            if (argBase == 1) {
+                                                // unidbg ARM64SyscallHandler.handleIndirect() has no case 33 (SYS_access).
+                                                // Emulate access(path, mode); on error x0=errno + carry set (Darwin ABI).
+                                                int rc = -1;
+                                                int err = 2; // ENOENT
+                                                FileResult<DarwinFileIO> res = null;
+                                                try {
+                                                    @SuppressWarnings("unchecked")
+                                                    Emulator<DarwinFileIO> emuRef = (Emulator<DarwinFileIO>) user;
+                                                    if (path != null) {
+                                                        res = resolve(emuRef, path, 0);
+                                                    }
+                                                } catch (Throwable ignored) {
                                                 }
+                                                if (res != null && res.isSuccess()) {
+                                                    rc = 0;
+                                                } else if (res != null && res.errno > 0) {
+                                                    err = res.errno;
+                                                }
+                                                if (res != null && res.io != null) {
+                                                    try {
+                                                        res.io.close();
+                                                    } catch (Throwable ignored) {
+                                                    }
+                                                }
+                                                if (rc == 0) {
+                                                    backend.reg_write(Arm64Const.UC_ARM64_REG_X0, 0);
+                                                    long nzcv = backend.reg_read(Arm64Const.UC_ARM64_REG_NZCV).longValue();
+                                                    backend.reg_write(Arm64Const.UC_ARM64_REG_NZCV, nzcv & ~(1L << 29));
+                                                } else {
+                                                    getMemory().setErrno(err);
+                                                    backend.reg_write(Arm64Const.UC_ARM64_REG_X0, err);
+                                                    long nzcv = backend.reg_read(Arm64Const.UC_ARM64_REG_NZCV).longValue();
+                                                    backend.reg_write(Arm64Const.UC_ARM64_REG_NZCV, nzcv | (1L << 29));
+                                                }
+                                                return;
+                                            }
+                                        }
+                                        // indirect statfs64: x16=0, x0=345, x1=path, x2=buf
+                                        if (argBase == 1 && nr == 345) {
+                                            UnidbgPointer buf = ctx.getPointerArg(2);
+                                            if (fillStatFsBuf(buf)) {
+                                                backend.reg_write(Arm64Const.UC_ARM64_REG_X0, 0);
+                                                long nzcv = backend.reg_read(Arm64Const.UC_ARM64_REG_NZCV).longValue();
+                                                backend.reg_write(Arm64Const.UC_ARM64_REG_NZCV, nzcv & ~(1L << 29));
+                                                return;
                                             }
                                         }
                                         // Override sysctl hw.model, hw.memsize, and CTL_NET NET_RT_IFLIST cleanly without HookZz
-                                        if (nr == 202) {
+                                        if (argBase == 0 && nr == 202) {
                                             UnidbgPointer namePtr = ctx.getPointerArg(0);
                                             int namelen = ctx.getIntArg(1);
                                             UnidbgPointer oldp = ctx.getPointerArg(2);
@@ -662,6 +722,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             installTicketGuardSecurityShims(emulator, objc);
             installConstantFoundationShims(emulator, objc);
             installBtdCategoryShims(emulator, objc);
+            installUIKitScreenShims(emulator, objc);
             installDyldImageFilter(emulator);
             installBadgerProfileShims(emulator, objc);
             installDispatchTraceHooks(emulator);
@@ -795,6 +856,86 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         patchSecKeySlot(emu, 0x11dd27508L, "_SecKeyDecrypt");
         patchSecKeySlot(emu, 0x11dd27500L, "_SecKeyCreateWithData");
         patchSecKeySlot(emu, 0x11dd27568L, "_SecRandomCopyBytes");
+        // iOS 7.1 libSystem（unidbg 内置）不导出 _fstatat / _faccessat / _unlinkat，
+        // MetaSec setDeviceID / getReportRaw 路径通过 GOT 0x11dd28680 与 __data 表 0x120b3b580 调 _fstatat，
+        // 未绑定时直接 br 0 崩溃并锁死 __cxa_guard_acquire。用 ARM64 尾调用桩转给真实 _stat / _lstat。
+        installPosixAtShims(emu);
+    }
+
+    private void installPosixAtShims(Emulator<DarwinFileIO> emu) {
+        try {
+            Module libsys = emu.getMemory().findModule("libsystem_kernel.dylib");
+            if (libsys == null) {
+                libsys = emu.getMemory().findModule("libSystem.B.dylib");
+            }
+            if (libsys == null) {
+                return;
+            }
+            Symbol statSym = libsys.findSymbolByName("_stat");
+            Symbol lstatSym = libsys.findSymbolByName("_lstat");
+            if (statSym == null) {
+                statSym = libsys.findSymbolByName("_stat$INODE64");
+            }
+            if (lstatSym == null) {
+                lstatSym = libsys.findSymbolByName("_lstat$INODE64");
+            }
+            if (statSym != null) {
+                long statAddr = statSym.getAddress();
+                long lstatAddr = lstatSym != null ? lstatSym.getAddress() : statAddr;
+                UnidbgPointer tramp = emu.getSvcMemory().allocate(48, "posix_fstatat_tramp");
+                tramp.setInt(0x00, 0xaa0103e0); // mov x0, x1
+                tramp.setInt(0x04, 0xaa0203e1); // mov x1, x2
+                tramp.setInt(0x08, 0x37280063); // tbnz w3, #5, +12 (AT_SYMLINK_NOFOLLOW)
+                tramp.setInt(0x0c, 0x580000b0); // ldr x16, [pc, #0x14] -> 0x20
+                tramp.setInt(0x10, 0xd61f0200); // br x16
+                tramp.setInt(0x14, 0x580000b0); // ldr x16, [pc, #0x14] -> 0x28
+                tramp.setInt(0x18, 0xd61f0200); // br x16
+                tramp.setInt(0x1c, 0xd503201f); // nop
+                tramp.setLong(0x20, statAddr);
+                tramp.setLong(0x28, lstatAddr);
+                int patched = 0;
+                for (long slotAddr : new long[]{0x11dd28680L, 0x120b3b580L}) {
+                    UnidbgPointer slot = UnidbgPointer.pointer(emu, slotAddr);
+                    if (slot != null && slot.getLong(0) == 0L) {
+                        slot.setLong(0, tramp.peer);
+                        patched++;
+                    }
+                }
+                if (patched > 0) {
+                    log.info("[UNIDBG-TRACE][Engine#{}][SYM-STUB] patched _fstatat slots={} -> 0x{} (stat=0x{}, lstat=0x{})",
+                        engineId, patched, Long.toHexString(tramp.peer),
+                        Long.toHexString(statAddr), Long.toHexString(lstatAddr));
+                }
+            }
+            Symbol accessSym = libsys.findSymbolByName("_access");
+            if (accessSym != null) {
+                UnidbgPointer slot = UnidbgPointer.pointer(emu, 0x11dd28508L);
+                if (slot != null && slot.getLong(0) == 0L) {
+                    UnidbgPointer tramp = emu.getSvcMemory().allocate(24, "posix_faccessat_tramp");
+                    tramp.setInt(0x00, 0xaa0103e0); // mov x0, x1
+                    tramp.setInt(0x04, 0xaa0203e1); // mov x1, x2
+                    tramp.setInt(0x08, 0x58000050); // ldr x16, [pc, #8] -> 0x10
+                    tramp.setInt(0x0c, 0xd61f0200); // br x16
+                    tramp.setLong(0x10, accessSym.getAddress());
+                    slot.setLong(0, tramp.peer);
+                }
+            }
+            Symbol unlinkSym = libsys.findSymbolByName("_unlink");
+            if (unlinkSym != null) {
+                UnidbgPointer slot = UnidbgPointer.pointer(emu, 0x11dd292d8L);
+                if (slot != null && slot.getLong(0) == 0L) {
+                    UnidbgPointer tramp = emu.getSvcMemory().allocate(24, "posix_unlinkat_tramp");
+                    tramp.setInt(0x00, 0xaa0103e0); // mov x0, x1
+                    tramp.setInt(0x04, 0xd503201f); // nop
+                    tramp.setInt(0x08, 0x58000050); // ldr x16, [pc, #8] -> 0x10
+                    tramp.setInt(0x0c, 0xd61f0200); // br x16
+                    tramp.setLong(0x10, unlinkSym.getAddress());
+                    slot.setLong(0, tramp.peer);
+                }
+            }
+        } catch (Throwable t) {
+            log.warn("[UNIDBG-TRACE][Engine#{}][SYM-STUB] installPosixAtShims failed: {}", engineId, t.getMessage());
+        }
     }
 
     /**
@@ -2153,6 +2294,71 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
     }
 
     /**
+     * iOS 8+ UIScreen 属性：MetaSec 后台指纹采集线程会调用 -[UIScreen nativeBounds] / -[UIScreen nativeScale]，
+     * unidbg 内置 iOS 7.1 UIKit 没有这两个 selector，缺实现会抛 NSInvalidArgumentException → abort，
+     * 同时屏幕指纹采集残缺（到不了真机 x-medusa 稳态长度）。
+     * 返回值对齐真机 iPhone13,2：nativeBounds = CGRect(0,0,1170,2532)，nativeScale = 3.0。
+     * 注意 arm64 Apple ABI：CGRect 是 4 个 double 的 HFA，按 d0..d3 返回（不是 x8 间接返回）。
+     */
+    private void installUIKitScreenShims(Emulator<DarwinFileIO> emu, ObjC objc) {
+        try {
+            Module libobjc = emu.getMemory().findModule("libobjc.A.dylib");
+            Symbol classAddMethod = libobjc != null ? libobjc.findSymbolByName("_class_addMethod") : null;
+            ObjcClass uiScreenCls = objc.lookUpClass("UIScreen");
+            if (classAddMethod == null || uiScreenCls == null) {
+                log.warn("[UNIDBG-TRACE][Engine#{}][UIKIT-SHIM] UIScreen/class_addMethod unavailable (cls={}, addMethod={})",
+                    engineId, uiScreenCls != null, classAddMethod != null);
+                return;
+            }
+
+            // -[UIScreen nativeBounds] -> {0, 0, 1170, 2532} in d0..d3
+            UnidbgPointer nativeBoundsImp = emu.getSvcMemory().allocate(48, "uiscreen_nativeBounds");
+            nativeBoundsImp.setInt(0, 0x2f00e400);  // movi d0, #0        (origin.x)
+            nativeBoundsImp.setInt(4, 0x2f00e401);  // movi d1, #0        (origin.y)
+            nativeBoundsImp.setInt(8, 0x5c000082);  // ldr d2, [pc, #16]  (size.width  = 1170.0 @ +0x18)
+            nativeBoundsImp.setInt(12, 0x5c0000a3); // ldr d3, [pc, #20]  (size.height = 2532.0 @ +0x20)
+            nativeBoundsImp.setInt(16, 0xd65f03c0); // ret
+            nativeBoundsImp.setInt(20, 0xd503201f); // nop
+            nativeBoundsImp.setLong(24, Double.doubleToRawLongBits(1170.0));
+            nativeBoundsImp.setLong(32, Double.doubleToRawLongBits(2532.0));
+            com.github.unidbg.memory.MemoryBlock boundsTypes = emu.getMemory().malloc(48, true);
+            boundsTypes.getPointer().setString(0, "{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8");
+            int addedBounds = classAddMethod.call(emu, uiScreenCls.getPointer(),
+                objc.registerName("nativeBounds"), nativeBoundsImp, boundsTypes.getPointer()).intValue();
+
+            // -[UIScreen nativeScale] -> 3.0 in d0
+            UnidbgPointer nativeScaleImp = emu.getSvcMemory().allocate(24, "uiscreen_nativeScale");
+            nativeScaleImp.setInt(0, 0x5c000080);  // ldr d0, [pc, #16]  (3.0 @ +0x10)
+            nativeScaleImp.setInt(4, 0xd65f03c0);  // ret
+            nativeScaleImp.setInt(8, 0xd503201f);  // nop
+            nativeScaleImp.setInt(12, 0xd503201f); // nop
+            nativeScaleImp.setLong(16, Double.doubleToRawLongBits(3.0));
+            com.github.unidbg.memory.MemoryBlock scaleTypes = emu.getMemory().malloc(16, true);
+            scaleTypes.getPointer().setString(0, "d16@0:8");
+            int addedScale = classAddMethod.call(emu, uiScreenCls.getPointer(),
+                objc.registerName("nativeScale"), nativeScaleImp, scaleTypes.getPointer()).intValue();
+
+            // -[UIScreen brightness] -> 0.5 in d0（MetaSec 采集线程紧接着 nativeBounds 之后采集屏幕亮度，
+            // 缺失同样会 NSInvalidArgumentException -> abort；真机亮度范围 0..1，取中间值 0.5）
+            UnidbgPointer brightnessImp = emu.getSvcMemory().allocate(24, "uiscreen_brightness");
+            brightnessImp.setInt(0, 0x5c000080);  // ldr d0, [pc, #16]  (0.5 @ +0x10)
+            brightnessImp.setInt(4, 0xd65f03c0);  // ret
+            brightnessImp.setInt(8, 0xd503201f);  // nop
+            brightnessImp.setInt(12, 0xd503201f); // nop
+            brightnessImp.setLong(16, Double.doubleToRawLongBits(0.5));
+            com.github.unidbg.memory.MemoryBlock brightnessTypes = emu.getMemory().malloc(16, true);
+            brightnessTypes.getPointer().setString(0, "d16@0:8");
+            int addedBrightness = classAddMethod.call(emu, uiScreenCls.getPointer(),
+                objc.registerName("brightness"), brightnessImp, brightnessTypes.getPointer()).intValue();
+
+            log.info("[UNIDBG-TRACE][Engine#{}][UIKIT-SHIM] UIScreen nativeBounds={} nativeScale={} brightness={} added(bounds={}, scale={}, brightness={})",
+                engineId, "{0,0,1170,2532}", 3.0, 0.5, addedBounds, addedScale, addedBrightness);
+        } catch (Throwable e) {
+            log.warn("[UNIDBG-TRACE][Engine#{}][UIKIT-SHIM-WARN] {}", engineId, e.toString());
+        }
+    }
+
+    /**
      * dtrait 的 dispatch_async block 里用到字节内部的 btd_* 分类方法（实现不在 IPA 任何已加载模块中）。
      * 这里给 Foundation 集合类补上等价的实现：btd_xxx: → 原生 xxx:，nil 参数直接忽略。
      */
@@ -3401,37 +3607,38 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
     }
 
     /**
-     * trace：打印 SDK 打开的含 iphonems/Library 的路径，确认它到底读哪些落盘 keychain 文件。
+     * trace：通过 syscall IOResolver 记录 SDK 访问的含 iphonems/Library 的路径。
+     * 不再 HookZz.replace libsystem_kernel 的 svc 短桩（会触发 brk 进入交互式 debugger 挂死）。
      */
     private void installFilePathTraceHook(Emulator<DarwinFileIO> emu) {
         if (!Boolean.getBoolean("unidbg.ms.traceFiles")) return;
         try {
-            IHookZz hookZz = HookZz.getInstance(emu);
-            for (String modName : new String[]{"libsystem_c.dylib", "libsystem_kernel.dylib"}) {
-                Module mod = emu.getMemory().findModule(modName);
-                if (mod == null) continue;
-                for (String sym : new String[]{"_fopen", "_open", "_stat", "_access"}) {
-                    Symbol s = mod.findSymbolByName(sym);
-                    if (s == null) continue;
-                    hookZz.replace(s, new ReplaceCallback() {
-                        @Override
-                        public HookStatus onCall(Emulator<?> e, long originFunction) {
+            emu.getSyscallHandler().addIOResolver(new com.github.unidbg.file.IOResolver<DarwinFileIO>() {
+                @Override
+                public com.github.unidbg.file.FileResult<DarwinFileIO> resolve(
+                        Emulator<DarwinFileIO> e, String path, int oflags) {
+                    try {
+                        if (path != null && (path.contains("iphonems") || path.contains("mssdk")
+                                || path.contains("Library") || path.contains("Documents")
+                                || path.contains("msfs") || path.contains("msp_") || path.contains("mss_"))) {
+                            String caller = "?";
                             try {
-                                long p = e.getContext().getLongArg(0);
-                                if (p != 0) {
-                                    UnidbgPointer up = UnidbgPointer.pointer(e, p);
-                                    String path = up != null ? up.getString(0) : null;
-                                    if (path != null && (path.contains("iphonems") || path.contains("Library") || path.contains("Documents"))) {
-                                        log.info("[UNIDBG-TRACE][Engine#{}][FILE] {} {}", engineId, sym, path);
-                                    }
+                                UnidbgPointer lrPtr = e.getContext().getLRPointer();
+                                if (lrPtr != null) {
+                                    long lr = lrPtr.peer;
+                                    Module m = e.getMemory().findModuleByAddress(lr);
+                                    caller = m != null ? String.format("%s+0x%x", m.name, lr - m.base)
+                                        : String.format("0x%x", lr);
                                 }
                             } catch (Throwable ignore) {}
-                            return HookStatus.RET(e, originFunction);
+                            log.info("[UNIDBG-TRACE][Engine#{}][FILE] resolve flags=0x{} caller={} path={}",
+                                engineId, Integer.toHexString(oflags), caller, path);
                         }
-                    });
+                    } catch (Throwable ignore) {}
+                    return null;
                 }
-            }
-            log.info("[UNIDBG-TRACE][Engine#{}][FILE] path trace hooks installed", engineId);
+            });
+            log.info("[UNIDBG-TRACE][Engine#{}][FILE] syscall IOResolver trace installed", engineId);
         } catch (Throwable t) {
             log.warn("[UNIDBG-TRACE][Engine#{}][FILE-WARN] {}", engineId, t.getMessage());
         }
@@ -5457,9 +5664,9 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                     NSString sessionId = objc.newString(UUID.randomUUID().toString().replace("-", ""));
                     log.info("[UNIDBG-TRACE][Engine#{}][MS-INIT] appId ptr=0x{} channel ptr=0x{} sessionId ptr=0x{}",
                         engineId,
-                        appId != null ? Long.toHexString(Pointer.nativeValue(appId.getPointer())) : "null",
-                        channel != null ? Long.toHexString(Pointer.nativeValue(channel.getPointer())) : "null",
-                        sessionId != null ? Long.toHexString(Pointer.nativeValue(sessionId.getPointer())) : "null");
+                        appId != null ? Long.toHexString(UnidbgPointer.nativeValue(appId.getPointer())) : "null",
+                        channel != null ? Long.toHexString(UnidbgPointer.nativeValue(channel.getPointer())) : "null",
+                        sessionId != null ? Long.toHexString(UnidbgPointer.nativeValue(sessionId.getPointer())) : "null");
                     ObjcObject mgr = flowMsCls.callObjc(
                         "configWithAppId:channel:sessionId:", appId, channel, sessionId
                     );
@@ -5603,13 +5810,26 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         return null;
     }
 
+    private volatile String lastInjectedDeviceId = null;
+    private volatile String lastInjectedInstallId = null;
+    private volatile String lastInjectedSessionId = null;
+
+    private static long readU64FromBackend(Emulator<DarwinFileIO> emu, long addr) {
+        byte[] b = emu.getBackend().mem_read(addr, 8);
+        long v = 0L;
+        for (int i = 0; i < 8; i++) {
+            v |= ((long) (b[i] & 0xFF)) << (i * 8);
+        }
+        return v;
+    }
+
     /**
      * 通过 SDK 自带 setter block 注入设备身份（替代早前 HookZz 替换 MSConfigML getter 的崩溃方案）。
      *
-     * 实测（frida）: -[MSManagerML setDeviceID] / setInstallID / setSessionID / setChannel /
+     * 实测（frida + unidbg）: -[MSManagerML setDeviceID] / setInstallID / setSessionID / setChannel /
      * setBDDeviceID / setIDFA 都是无冒号方法，返回一个 block（类型编码 @?），block 才是真正的 setter。
-     * 调用 block 即可设置身份，无需 hook 任何 getter。
-     * block 布局 (arm64): isa@0(8) flags@8(4) reserved@12(4) invoke@16(8)。
+     * 注意：UnidbgPointer 必须用 UnidbgPointer.nativeValue(...) 取真实地址，且 ObjcObject.getPointer()
+     * 视图仅 8 字节，读 offset +16 的 invoke 函数指针必须直接读 backend 内存。
      */
     private boolean setMsIdentityViaBlock(Emulator<DarwinFileIO> emu, ObjC objc, ObjcObject mgr,
                                           String selector, String value) {
@@ -5622,18 +5842,22 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                 log.warn("[UNIDBG-TRACE][Engine#{}][MS-SET] -[MSManagerML {}] returned nil block", engineId, selector);
                 return false;
             }
-            long blockAddr = Pointer.nativeValue(block.getPointer());
+            long blockAddr = UnidbgPointer.nativeValue(block.getPointer());
             if (blockAddr == 0) {
                 log.warn("[UNIDBG-TRACE][Engine#{}][MS-SET] -[MSManagerML {}] block addr = 0", engineId, selector);
                 return false;
             }
-            long invokePtr = block.getPointer().getLong(16);
+            long invokePtr = readU64FromBackend(emu, blockAddr + 16L);
             if (invokePtr == 0) {
                 log.warn("[UNIDBG-TRACE][Engine#{}][MS-SET] -[MSManagerML {}] block invoke ptr = 0", engineId, selector);
                 return false;
             }
             NSString ns = objc.newString(value);
-            long nsAddr = Pointer.nativeValue(ns.getPointer());
+            long nsAddr = UnidbgPointer.nativeValue(ns.getPointer());
+            if (nsAddr == 0) {
+                log.warn("[UNIDBG-TRACE][Engine#{}][MS-SET] -[MSManagerML {}] nsString addr = 0", engineId, selector);
+                return false;
+            }
             emu.eFunc(invokePtr, blockAddr, nsAddr);
             log.info("[UNIDBG-TRACE][Engine#{}][MS-SET] -[MSManagerML {}] block invoked (len={})",
                 engineId, selector, value.length());
@@ -5645,16 +5869,29 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         }
     }
 
+    private static boolean isMsIdentityInjectionEnabled() {
+        String prop = System.getProperty("unidbg.ms.injectIdentity");
+        if (prop != null && !prop.trim().isEmpty()) {
+            return Boolean.parseBoolean(prop.trim());
+        }
+        String env = System.getenv("UNIDBG_MS_INJECT_IDENTITY");
+        if (env != null && !env.trim().isEmpty()) {
+            return Boolean.parseBoolean(env.trim());
+        }
+        return true;
+    }
+
     /**
-     * 把 URL query 里的设备身份注入 MSManagerML（真机 metasec 用设备身份派生 x-medusa/x-helios；
-     * 不注入则引擎恒产出「无身份」461B medusa，线上 chat 被 710022002 拒绝）。
-     * 仅当 -Dunidbg.ms.injectIdentity=true 时启用；device_id=0/空（新设备注册）跳过，保持注册链路不变。
+     * 把 URL query 里的设备身份注入 MSManagerML（真机 metasec 用设备身份派生 x-medusa/x-helios）。
+     * 默认开启（可通过 UNIDBG_MS_INJECT_IDENTITY=false 或 -Dunidbg.ms.injectIdentity=false 关闭）；
+     * device_id=0/空（新设备冷注册）自动跳过，保持注册链路不变；同一身份只注入一次避免重复调用。
      */
     private void applyMsIdentityFromUrl(Emulator<DarwinFileIO> emu, ObjC objc, ObjcObject mgr, String url) {
-        if (!Boolean.getBoolean("unidbg.ms.injectIdentity")) {
+        if (!isMsIdentityInjectionEnabled()) {
             return;
         }
         String deviceId = firstNonZero(extractQueryParam(url, "device_id"),
+            extractQueryParam(url, "did"),
             envOrProperty("UNIDBG_MS_DEVICE_ID"));
         String installId = firstNonZero(extractQueryParam(url, "iid"),
             extractQueryParam(url, "install_id"),
@@ -5663,15 +5900,22 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             extractQueryParam(url, "session_id"),
             envOrProperty("UNIDBG_MS_SESSION_ID"));
 
-        if (deviceId != null) {
-            setMsIdentityViaBlock(emu, objc, mgr, "setDeviceID", deviceId);
-            setMsIdentityViaBlock(emu, objc, mgr, "setBDDeviceID", deviceId);
+        if (deviceId != null && !deviceId.equals(lastInjectedDeviceId)) {
+            boolean ok1 = setMsIdentityViaBlock(emu, objc, mgr, "setDeviceID", deviceId);
+            boolean ok2 = setMsIdentityViaBlock(emu, objc, mgr, "setBDDeviceID", deviceId);
+            if (ok1 || ok2) {
+                lastInjectedDeviceId = deviceId;
+            }
         }
-        if (installId != null) {
-            setMsIdentityViaBlock(emu, objc, mgr, "setInstallID", installId);
+        if (installId != null && !installId.equals(lastInjectedInstallId)) {
+            if (setMsIdentityViaBlock(emu, objc, mgr, "setInstallID", installId)) {
+                lastInjectedInstallId = installId;
+            }
         }
-        if (sessionId != null) {
-            setMsIdentityViaBlock(emu, objc, mgr, "setSessionID", sessionId);
+        if (sessionId != null && !sessionId.equals(lastInjectedSessionId)) {
+            if (setMsIdentityViaBlock(emu, objc, mgr, "setSessionID", sessionId)) {
+                lastInjectedSessionId = sessionId;
+            }
         }
     }
 
