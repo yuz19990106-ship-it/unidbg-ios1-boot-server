@@ -541,6 +541,10 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                     final String hwModel = System.getProperty("dtrait.hwModel", "D53gAP");
                     final int hwNcpu = Integer.getInteger("dtrait.hwNcpu", 6);
                     final long hwMemSize = Long.getLong("dtrait.hwMemSize", 4L * 1024L * 1024L * 1024L);
+                    // 合理的历史系统激活时间与开机时间（避免暴露刚启动几秒的沙盒容器特征）
+                    final long nowSecInit = System.currentTimeMillis() / 1000L;
+                    final long bootTimeSec = Long.getLong("dtrait.bootTimeSec", nowSecInit - 5L * 86400L - 17321L);
+                    final long sysInstallSec = Long.getLong("dtrait.sysInstallSec", nowSecInit - 282L * 86400L - 8143L);
                     return new DarwinARM64Emulator(executableBundlePath, rootDir, backendFactories, getEnvs(rootDir)) {
                         @Override
                         protected UnixSyscallHandler<DarwinFileIO> createSyscallHandler(SvcMemory svcMemory) {
@@ -580,9 +584,9 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                                             StatFS statFS = new StatFS(buf);
                                             statFS.f_bsize = 4096;
                                             statFS.f_iosize = 1048576;
-                                            statFS.f_blocks = 31250000L; // ~128GB
-                                            statFS.f_bfree = 14500000L;
-                                            statFS.f_bavail = 14200000L;
+                                            statFS.f_blocks = 31218432L; // 121947 MB (matches real iPhone13,2 128GB APFS)
+                                            statFS.f_bfree = 22300000L;
+                                            statFS.f_bavail = 22270000L; // used ~34946 MB (matches real HAR fid=14.2)
                                             statFS.f_files = 125000000L;
                                             statFS.f_ffree = 124800000L;
                                             statFS.f_type = 22;
@@ -610,7 +614,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                                             nr = (int) ctx.getXLong(0);
                                             argBase = 1;
                                         }
-                                        // Deny W_OK on read-only system paths outside app container so fid=1003.7 == "0"
+                                        // Deny W_OK on read-only system paths outside app container so fid=1003.8 == "-1"
                                         if (nr == 33) {
                                             int mode = ctx.getIntArg(argBase + 1);
                                             UnidbgPointer pathPtr = ctx.getPointerArg(argBase);
@@ -741,6 +745,11 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                                                                 long tvNsec = st.st_birthtimespec != null && st.st_birthtimespec.tv_sec > 0
                                                                     ? st.st_birthtimespec.tv_nsec
                                                                     : (st.st_mtimespec != null ? st.st_mtimespec.tv_nsec : 0L);
+                                                                long[] histTs = resolveHistoricalSystemTimestamp(path, sysInstallSec);
+                                                                if (histTs != null) {
+                                                                    tvSec = histTs[0];
+                                                                    tvNsec = histTs[1];
+                                                                }
                                                                 if (tvSec > 0) {
                                                                     attrBuf.setInt(0, needLen);
                                                                     attrBuf.setLong(4, tvSec);
@@ -769,7 +778,30 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                                                 }
                                             }
                                         }
-                                        // Override sysctl hw.model, hw.memsize, and CTL_NET NET_RT_IFLIST cleanly without HookZz
+                                        // SYS_stat64(338): 对齐关键系统目录的历史创建时间（fid=11/3003/3004），避免暴露现造沙盒时间戳
+                                        if (argBase == 0 && nr == 338) {
+                                            UnidbgPointer stPathPtr = ctx.getPointerArg(0);
+                                            UnidbgPointer stBufPtr = ctx.getPointerArg(1);
+                                            String stPath = stPathPtr != null ? stPathPtr.getString(0) : null;
+                                            long[] histTs = resolveHistoricalSystemTimestamp(stPath, sysInstallSec);
+                                            if (histTs != null && stBufPtr != null) {
+                                                super.hook(backend, intno, swi, user);
+                                                long retX0 = backend.reg_read(Arm64Const.UC_ARM64_REG_X0).longValue();
+                                                long retC = (backend.reg_read(Arm64Const.UC_ARM64_REG_NZCV).longValue() >> 29) & 1L;
+                                                if (retX0 == 0L && retC == 0L) {
+                                                    com.github.unidbg.ios.struct.kernel.Stat64 st =
+                                                        new com.github.unidbg.ios.struct.kernel.Stat64(stBufPtr);
+                                                    st.unpack();
+                                                    if (st.st_atimespec != null) { st.st_atimespec.tv_sec = histTs[0]; st.st_atimespec.tv_nsec = histTs[1]; }
+                                                    if (st.st_mtimespec != null) { st.st_mtimespec.tv_sec = histTs[0]; st.st_mtimespec.tv_nsec = histTs[1]; }
+                                                    if (st.st_ctimespec != null) { st.st_ctimespec.tv_sec = histTs[0]; st.st_ctimespec.tv_nsec = histTs[1]; }
+                                                    if (st.st_birthtimespec != null) { st.st_birthtimespec.tv_sec = histTs[0]; st.st_birthtimespec.tv_nsec = histTs[1]; }
+                                                    st.pack();
+                                                }
+                                                return;
+                                            }
+                                        }
+                                        // Override sysctl KERN_BOOTTIME, hw.model, hw.memsize, and CTL_NET NET_RT_IFLIST cleanly without HookZz
                                         if (argBase == 0 && nr == 202) {
                                             UnidbgPointer namePtr = ctx.getPointerArg(0);
                                             int namelen = ctx.getIntArg(1);
@@ -778,6 +810,21 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                                             if (namePtr != null && namelen >= 2) {
                                                 int mib0 = namePtr.getInt(0);
                                                 int mib1 = namePtr.getInt(4);
+                                                // CTL_KERN(1), KERN_BOOTTIME(21) -> realistic historical boot time (fid=12)
+                                                if (mib0 == 1 && mib1 == 21) {
+                                                    if (oldlenp != null) {
+                                                        long cap = oldlenp.getLong(0);
+                                                        if (oldp != null && cap >= 16) {
+                                                            oldp.setLong(0, bootTimeSec);
+                                                            oldp.setLong(8, 314159L);
+                                                        }
+                                                        oldlenp.setLong(0, 16L);
+                                                    }
+                                                    backend.reg_write(Arm64Const.UC_ARM64_REG_X0, 0);
+                                                    long nzcv = backend.reg_read(Arm64Const.UC_ARM64_REG_NZCV).longValue();
+                                                    backend.reg_write(Arm64Const.UC_ARM64_REG_NZCV, nzcv & ~(1L << 29));
+                                                    return;
+                                                }
                                                 // CTL_HW(6), HW_MODEL(2) -> D53gAP (matches iPhone13,2)
                                                 if (mib0 == 6 && mib1 == 2) {
                                                     byte[] bytes = (hwModel + "\0").getBytes(StandardCharsets.UTF_8);
@@ -872,6 +919,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             seedMsAppContainerFiles();
             seedCarrierBundlesDirs();
             seedBadgerContainerDirs();
+            installSystemVersionPlistResolver(emulator);
 
             Module libobjc = emulator.getMemory().findModule("libobjc.A.dylib");
             if (libobjc != null) {
@@ -2609,7 +2657,125 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                     objc.registerName("setProximityMonitoringEnabled:"), noopImp, voidBoolTypes.getPointer());
                 classAddMethod.call(emu, uiDeviceCls.getPointer(),
                     objc.registerName("setBatteryMonitoringEnabled:"), noopImp, voidBoolTypes.getPointer());
+                // 对齐真机 iPhone 12 电池状态（UIDeviceBatteryStateFull=3，匹配 fid=17 {"1":3,"2":1.0}）
+                // 及真实 iOS 版本 16.1.1（避免 unidbg 默认返回 iOS 7.1.2）
+                UnidbgPointer batteryStateImp = emu.getSvcMemory().allocate(16, "uidevice_battery_state");
+                batteryStateImp.setInt(0, 0x52800060); // mov w0, #3
+                batteryStateImp.setInt(4, 0xd65f03c0); // ret
+                com.github.unidbg.memory.MemoryBlock longTypes = emu.getMemory().malloc(16, true);
+                longTypes.getPointer().setString(0, "q16@0:8");
+                Symbol classReplace = libobjc.findSymbolByName("_class_replaceMethod");
+                if (classReplace != null) {
+                    classReplace.call(emu, uiDeviceCls.getPointer(),
+                        objc.registerName("batteryState"), batteryStateImp, longTypes.getPointer());
+                    String targetOsVer = System.getProperty("dtrait.osVersion", "16.1.1");
+                    NSString osVerStr = objc.newString(targetOsVer);
+                    NSString sysNameStr = objc.newString("iOS");
+                    NSString modelStr = objc.newString("iPhone");
+                    if (osVerStr != null && sysNameStr != null && modelStr != null) {
+                        long osVerPeer = UnidbgPointer.nativeValue(osVerStr.getPointer());
+                        long sysNamePeer = UnidbgPointer.nativeValue(sysNameStr.getPointer());
+                        long modelPeer = UnidbgPointer.nativeValue(modelStr.getPointer());
+                        if (cfRetain != null) {
+                            for (int r = 0; r < 8; r++) {
+                                cfRetain.call(emu, osVerPeer);
+                                cfRetain.call(emu, sysNamePeer);
+                                cfRetain.call(emu, modelPeer);
+                            }
+                        }
+                        com.github.unidbg.memory.MemoryBlock objTypes = emu.getMemory().malloc(16, true);
+                        objTypes.getPointer().setString(0, "@16@0:8");
+                        UnidbgPointer osVerImp = emu.getSvcMemory().allocate(24, "uidevice_system_version");
+                        osVerImp.setInt(0, 0x58000040);
+                        osVerImp.setInt(4, 0xd65f03c0);
+                        osVerImp.setLong(8, osVerPeer);
+                        UnidbgPointer sysNameImp = emu.getSvcMemory().allocate(24, "uidevice_system_name");
+                        sysNameImp.setInt(0, 0x58000040);
+                        sysNameImp.setInt(4, 0xd65f03c0);
+                        sysNameImp.setLong(8, sysNamePeer);
+                        UnidbgPointer modelImp = emu.getSvcMemory().allocate(24, "uidevice_model");
+                        modelImp.setInt(0, 0x58000040);
+                        modelImp.setInt(4, 0xd65f03c0);
+                        modelImp.setLong(8, modelPeer);
+                        classReplace.call(emu, uiDeviceCls.getPointer(),
+                            objc.registerName("systemVersion"), osVerImp, objTypes.getPointer());
+                        classReplace.call(emu, uiDeviceCls.getPointer(),
+                            objc.registerName("systemName"), sysNameImp, objTypes.getPointer());
+                        classReplace.call(emu, uiDeviceCls.getPointer(),
+                            objc.registerName("model"), modelImp, objTypes.getPointer());
+                    }
+                }
                 log.info("[UNIDBG-TRACE][Engine#{}][UIKIT-SHIM] UIDevice isMultitaskingSupported=YES added={}", engineId, addedMulti);
+            }
+            // -[NSProcessInfo isiOSAppOnMac] 等 iOS 14+ 属性：覆写 SystemVersion.plist 为 16.1.1 后，
+            // MetaSec /ri/report 采集线程会进入真实 iOS 14+ 路径并查询这些属性；unidbg 内置 iOS 7.1 Foundation 缺失会导致崩溃。
+            ObjcClass procInfoCls = objc.lookUpClass("NSProcessInfo");
+            if (procInfoCls != null) {
+                UnidbgPointer piNoImp = emu.getSvcMemory().allocate(16, "procinfo_no");
+                piNoImp.setInt(0, 0x52800000); // mov w0, #0
+                piNoImp.setInt(4, 0xd65f03c0); // ret
+                UnidbgPointer piZeroLongImp = emu.getSvcMemory().allocate(16, "procinfo_zero_q");
+                piZeroLongImp.setInt(0, 0xd2800000); // mov x0, #0
+                piZeroLongImp.setInt(4, 0xd65f03c0); // ret
+                com.github.unidbg.memory.MemoryBlock piBoolTypes = emu.getMemory().malloc(16, true);
+                piBoolTypes.getPointer().setString(0, "B16@0:8");
+                com.github.unidbg.memory.MemoryBlock piLongTypes = emu.getMemory().malloc(16, true);
+                piLongTypes.getPointer().setString(0, "q16@0:8");
+                classAddMethod.call(emu, procInfoCls.getPointer(),
+                    objc.registerName("isiOSAppOnMac"), piNoImp, piBoolTypes.getPointer());
+                classAddMethod.call(emu, procInfoCls.getPointer(),
+                    objc.registerName("isMacCatalystApp"), piNoImp, piBoolTypes.getPointer());
+                classAddMethod.call(emu, procInfoCls.getPointer(),
+                    objc.registerName("isLowPowerModeEnabled"), piNoImp, piBoolTypes.getPointer());
+                classAddMethod.call(emu, procInfoCls.getPointer(),
+                    objc.registerName("thermalState"), piZeroLongImp, piLongTypes.getPointer());
+                // operatingSystemVersion -> {16, 1, 1} (ARM64 24B struct returned via x8)
+                UnidbgPointer osStructImp = emu.getSvcMemory().allocate(40, "procinfo_os_ver");
+                osStructImp.setInt(0x00, 0xb40000e8); // cbz x8, +0x1c (ret)
+                osStructImp.setInt(0x04, 0xd2800209); // mov x9, #16
+                osStructImp.setInt(0x08, 0xd280002a); // mov x10, #1
+                osStructImp.setInt(0x0c, 0xf9000109); // str x9, [x8]
+                osStructImp.setInt(0x10, 0xf900050a); // str x10, [x8, #8]
+                osStructImp.setInt(0x14, 0xf900090a); // str x10, [x8, #16]
+                osStructImp.setInt(0x18, 0xd65f03c0); // ret
+                com.github.unidbg.memory.MemoryBlock piStructTypes = emu.getMemory().malloc(24, true);
+                piStructTypes.getPointer().setString(0, "{?=qqq}16@0:8");
+                classAddMethod.call(emu, procInfoCls.getPointer(),
+                    objc.registerName("operatingSystemVersion"), osStructImp, piStructTypes.getPointer());
+                // isOperatingSystemAtLeastVersion: -> 兼容按值(x2=major)与按指针(x2=&struct)两种传递，避免非法解引用
+                UnidbgPointer atLeastImp = emu.getSvcMemory().allocate(40, "procinfo_os_at_least");
+                atLeastImp.setInt(0x00, 0xd2a00029); // mov x9, #0x10000
+                atLeastImp.setInt(0x04, 0xeb09005f); // cmp x2, x9
+                atLeastImp.setInt(0x08, 0x54000063); // b.lo +0x0c -> 0x14 (treat x2 as major directly)
+                atLeastImp.setInt(0x0c, 0xf9400049); // ldr x9, [x2]
+                atLeastImp.setInt(0x10, 0x14000002); // b +0x08 -> 0x18
+                atLeastImp.setInt(0x14, 0xaa0203e9); // mov x9, x2
+                atLeastImp.setInt(0x18, 0xf100413f); // cmp x9, #16
+                atLeastImp.setInt(0x1c, 0x9a9fc7e0); // cset x0, le
+                atLeastImp.setInt(0x20, 0xd65f03c0); // ret
+                com.github.unidbg.memory.MemoryBlock piAtLeastTypes = emu.getMemory().malloc(32, true);
+                piAtLeastTypes.getPointer().setString(0, "B40@0:8{?=qqq}16");
+                classAddMethod.call(emu, procInfoCls.getPointer(),
+                    objc.registerName("isOperatingSystemAtLeastVersion:"), atLeastImp, piAtLeastTypes.getPointer());
+                // operatingSystemVersionString -> "Version 16.1.1 (Build 20B101)"
+                NSString osVerDesc = objc.newString("Version " + System.getProperty("dtrait.osVersion", "16.1.1")
+                    + " (Build " + System.getProperty("dtrait.buildVersion", "20B101") + ")");
+                Symbol piReplace = libobjc.findSymbolByName("_class_replaceMethod");
+                if (osVerDesc != null && piReplace != null) {
+                    long descPeer = UnidbgPointer.nativeValue(osVerDesc.getPointer());
+                    if (cfRetain != null) {
+                        for (int r = 0; r < 8; r++) cfRetain.call(emu, descPeer);
+                    }
+                    UnidbgPointer descImp = emu.getSvcMemory().allocate(24, "procinfo_os_ver_str");
+                    descImp.setInt(0, 0x58000040);
+                    descImp.setInt(4, 0xd65f03c0);
+                    descImp.setLong(8, descPeer);
+                    com.github.unidbg.memory.MemoryBlock piObjTypes = emu.getMemory().malloc(16, true);
+                    piObjTypes.getPointer().setString(0, "@16@0:8");
+                    piReplace.call(emu, procInfoCls.getPointer(),
+                        objc.registerName("operatingSystemVersionString"), descImp, piObjTypes.getPointer());
+                }
+                log.info("[UNIDBG-TRACE][Engine#{}][UIKIT-SHIM] NSProcessInfo iOS 16.1.1 shims installed", engineId);
             }
 
             // _NXGetLocalArchInfo (GOT @ 0x11dd27d30): unidbg 默认返回 NULL，导致 MetaSec 后台线程
@@ -3472,6 +3638,30 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
     }
 
     /**
+     * 为关键系统只读目录与配置文件返回一致的合理历史创建时间（秒 + 纳秒），
+     * 对齐真机 iPhone 12 中 fid=11 / 3003 / 3004 以及 stats_collect d_c0 / d_o0 / d_m1 的时间结构。
+     */
+    private static long[] resolveHistoricalSystemTimestamp(String path, long sysInstallSec) {
+        if (path == null) {
+            return null;
+        }
+        String norm = path.endsWith("/") && path.length() > 1 ? path.substring(0, path.length() - 1) : path;
+        if (norm.startsWith("/private/")) {
+            norm = norm.substring("/private".length());
+        }
+        if ("/var/mobile/Library".equals(norm) || "/var/mobile/Library/Carrier Bundles".equals(norm)) {
+            return new long[]{sysInstallSec, 426448763L};
+        }
+        if ("/var/mobile/Library/Carrier Bundles/Overlay".equals(norm)) {
+            return new long[]{sysInstallSec + 26L, 987448333L};
+        }
+        if ("/var/mobile/Library/UserConfigurationProfiles/PublicInfo/MCMeta.plist".equals(norm)) {
+            return new long[]{sysInstallSec + 25L, 841990000L};
+        }
+        return null;
+    }
+
+    /**
      * 在 workDir 文件根下补齐真机必然存在的运营商目录 {@code var/mobile/Library/Carrier Bundles{,/Overlay}}。
      * GF 采集字段 d_c0/d_o0 读这两个目录，容器里此前整个 /var/mobile/Library 都不存在，采集恒为空。
      * 空目录即可让 contentsOfDirectoryAtPath: 返回空数组而非 nil；-Ddtrait.seedCarrierBundles=false 可关闭。
@@ -3482,6 +3672,11 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         }
         try {
             String rel = System.getProperty("unidbg.fsTopDir", "16000047");
+            // 真机 iOS 必存在只读 /Applications 目录；缺失会导致 fid=1003 access("/Applications", R_OK) 失败并触发 1003.7="1"
+            File appsDir = new File(workDir, rel + "/Applications");
+            if (!appsDir.exists()) {
+                appsDir.mkdirs();
+            }
             File base = new File(workDir, rel + "/var/mobile/Library/Carrier Bundles").toPath()
                 .toFile();
             File overlay = new File(base, "Overlay");
@@ -3539,6 +3734,48 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             }
         } catch (Throwable t) {
             log.warn("[UNIDBG-TRACE][Engine#{}][CARRIER] seed failed: {}", engineId, t.getMessage());
+        }
+    }
+
+    /**
+     * 通过高优先级内存 ByteArrayFileIO IOResolver 覆写 /System/Library/CoreServices/SystemVersion.plist
+     * 为真实 iOS 16.1.1 (20B101)，彻底替换 unidbg 内置的 iOS 7.1.2 (11D257) 占位文件，
+     * 且不依赖磁盘临时目录（避免并发引擎清理 workDir 导致 file not exists）。
+     */
+    private void installSystemVersionPlistResolver(Emulator<DarwinFileIO> emu) {
+        try {
+            String osVer = System.getProperty("dtrait.osVersion", "16.1.1");
+            String buildVer = System.getProperty("dtrait.buildVersion", "20B101");
+            String plistContent = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                + "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+                + "<plist version=\"1.0\">\n"
+                + "<dict>\n"
+                + "\t<key>ProductBuildVersion</key>\n"
+                + "\t<string>" + buildVer + "</string>\n"
+                + "\t<key>ProductCopyright</key>\n"
+                + "\t<string>1983-2022 Apple Inc.</string>\n"
+                + "\t<key>ProductName</key>\n"
+                + "\t<string>iPhone OS</string>\n"
+                + "\t<key>ProductVersion</key>\n"
+                + "\t<string>" + osVer + "</string>\n"
+                + "</dict>\n"
+                + "</plist>\n";
+            final byte[] plistBytes = plistContent.getBytes(StandardCharsets.UTF_8);
+            emu.getSyscallHandler().addIOResolver(new com.github.unidbg.file.IOResolver<DarwinFileIO>() {
+                @Override
+                public com.github.unidbg.file.FileResult<DarwinFileIO> resolve(
+                        Emulator<DarwinFileIO> e, String pathname, int oflags) {
+                    if ("/System/Library/CoreServices/SystemVersion.plist".equals(pathname)) {
+                        return com.github.unidbg.file.FileResult.success(
+                            new com.github.unidbg.ios.file.ByteArrayFileIO(oflags, pathname, plistBytes));
+                    }
+                    return null;
+                }
+            });
+            log.info("[UNIDBG-TRACE][Engine#{}][SYSVER] SystemVersion.plist overridden (in-memory) -> iOS {} ({})",
+                engineId, osVer, buildVer);
+        } catch (Throwable t) {
+            log.warn("[UNIDBG-TRACE][Engine#{}][SYSVER] override failed: {}", engineId, t.getMessage());
         }
     }
 
@@ -3771,10 +4008,15 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                 if (classRefSlot != null && classRefSlot.getLong(0) == 0L) {
                     classRefSlot.setLong(0, ttNetClsPeer);
                 }
-                String ipv4 = System.getProperty("dtrait.publicIpv4", "114.242.248.10");
-                String ipv6 = System.getProperty("dtrait.publicIpv6", "2409:8a00:8410:2b00:14c2:9a8f:6e11:3d04");
-                ObjcObject v4Arr = nsArrayCls.callObjc("arrayWithObject:", objc.newString(ipv4));
-                ObjcObject v6Arr = nsArrayCls.callObjc("arrayWithObject:", objc.newString(ipv6));
+                // 默认留空数组对齐三份真机 HAR fid=21 {"1":"","2":""}（不再写死固定公网 IP 导致与代理出口冲突）
+                String ipv4 = System.getProperty("dtrait.publicIpv4", "").trim();
+                String ipv6 = System.getProperty("dtrait.publicIpv6", "").trim();
+                ObjcObject v4Arr = ipv4.isEmpty()
+                    ? nsArrayCls.callObjc("array")
+                    : nsArrayCls.callObjc("arrayWithObject:", objc.newString(ipv4));
+                ObjcObject v6Arr = ipv6.isEmpty()
+                    ? nsArrayCls.callObjc("array")
+                    : nsArrayCls.callObjc("arrayWithObject:", objc.newString(ipv6));
                 if (v4Arr != null && v6Arr != null) {
                     long v4Peer = UnidbgPointer.nativeValue(v4Arr.getPointer());
                     long v6Peer = UnidbgPointer.nativeValue(v6Arr.getPointer());
