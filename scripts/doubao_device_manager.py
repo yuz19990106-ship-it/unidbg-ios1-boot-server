@@ -856,12 +856,169 @@ class DouBaoDevice:
             )
         return hdrs
 
+    _TG_V3_SERVER_CERT_FILE = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "doubao_ticket_guard_server_cert.pem"
+    )
+
+    def _tg_v3_server_cert_pem(self) -> str:
+        pem = str(self.device_info.get("bd_ticket_server_cert_pem") or "").strip()
+        if pem:
+            return pem
+        try:
+            with open(self._TG_V3_SERVER_CERT_FILE, "r", encoding="utf-8") as f:
+                return f.read()
+        except OSError:
+            return ""
+
+    def _ensure_local_ree_v3_state(self):
+        """v3 (iteration-version=3) 本地软件态 REE 密钥（同一把 P-256 做 client-cert 与 static-sign）。"""
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.hazmat.primitives import serialization
+
+        priv_pem = str(self.device_info.get("bd_ree_private_key_pem") or "").strip()
+        if priv_pem:
+            priv = serialization.load_pem_private_key(priv_pem.encode("utf-8"), password=None)
+        else:
+            priv = ec.generate_private_key(ec.SECP256R1())
+            self.device_info["bd_ree_private_key_pem"] = priv.private_bytes(
+                encoding=serialization.Encoding.PEM,
+                format=serialization.PrivateFormat.PKCS8,
+                encryption_algorithm=serialization.NoEncryption(),
+            ).decode("ascii")
+        pub_bytes = priv.public_key().public_bytes(
+            encoding=serialization.Encoding.X962,
+            format=serialization.PublicFormat.UncompressedPoint,
+        )
+        pub_b64 = base64.b64encode(pub_bytes).decode("ascii")
+        self.device_info["bd_ree_public_key"] = pub_b64
+        client_cert_b64 = base64.b64encode(("pub." + pub_b64).encode("ascii")).decode("ascii")
+        self.device_info["bd_ticket_client_cert"] = client_cert_b64
+        return priv, pub_b64, client_cert_b64
+
+    def _tg_v3_ecdh_key(self) -> bytes:
+        """v3: ECDH(REE priv, server_cert pub) → HKDF-SHA256(salt="", info="", L=32, offset=1)。"""
+        import hmac as _hmac
+        from cryptography import x509
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.hazmat.primitives import serialization
+
+        pem = self._tg_v3_server_cert_pem()
+        priv_pem = str(self.device_info.get("bd_ree_private_key_pem") or "")
+        if not pem or not priv_pem:
+            return b""
+        priv = serialization.load_pem_private_key(priv_pem.encode("utf-8"), password=None)
+        server_pub = x509.load_pem_x509_certificate(pem.encode("utf-8")).public_key()
+        shared = priv.exchange(ec.ECDH(), server_pub)
+        prk = _hmac.new(b"", shared, hashlib.sha256).digest()
+        return _hmac.new(prk, b"\x01", hashlib.sha256).digest()
+
+    def _build_local_ree_v3_headers(
+        self, path: str, include_cert: bool = True, ticket: str = ""
+    ) -> Dict[str, str]:
+        """bd-ticket-guard v3 头（已实网验收：static-sign 校验返回 0）。"""
+        import hmac as _hmac
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.hazmat.primitives import hashes
+
+        if not path:
+            return {}
+        priv, pub_b64, client_cert_b64 = self._ensure_local_ree_v3_state()
+        ecdh_key = self._tg_v3_ecdh_key()
+        ts = int(time.time())
+        content = f"ticket={ticket}&path={path}&timestamp={ts}"
+        sig = _hmac.new(ecdh_key, content.encode("utf-8"), hashlib.sha256).digest() if ecdh_key else b""
+        client_data = base64.b64encode(
+            json.dumps(
+                {
+                    "req_content": "ticket,path,timestamp",
+                    "req_sign_ree": base64.b64encode(sig).decode("ascii"),
+                    "timestamp": ts,
+                },
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).decode("ascii")
+        hdrs: Dict[str, str] = {
+            "bd-ticket-guard-version": "3",
+            "bd-ticket-guard-iteration-version": "3",
+            "bd-ticket-guard-ree-public-key": pub_b64,
+            "bd-ticket-guard-client-data": client_data,
+        }
+        if include_cert:
+            hdrs["bd-ticket-guard-client-cert"] = client_cert_b64
+            sn = str(self.device_info.get("bd_ticket_server_cert_sn") or "").strip()
+            if sn:
+                hdrs["bd-ticket-guard-server-cert-sn"] = sn
+        sec_ts = str(
+            getattr(self, "badger_sec_ts", "") or self.device_info.get("badger_sec_ts") or ""
+        ).strip()
+        if sec_ts:
+            hdrs["bd-ticket-guard-sec-ts"] = sec_ts
+            hdrs["bd-ticket-guard-static-sign"] = base64.b64encode(
+                priv.sign(
+                    hashlib.sha256(f"sec_ts={sec_ts}".encode("utf-8")).digest(),
+                    ec.ECDSA(hashes.SHA256()),
+                )
+            ).decode("ascii")
+        return hdrs
+
+    def fetch_ticket_guard_client_cert(self) -> bool:
+        """POST /passport/ticket_guard/get_client_cert/：CSR 换 server_cert / server_cert_sn。"""
+        try:
+            from cryptography import x509
+            from cryptography.hazmat.primitives import hashes, serialization
+            from cryptography.hazmat.primitives.asymmetric import ec
+            from cryptography.x509.oid import NameOID
+        except Exception as exc:
+            print(f"  ⚠️ ticket_guard 依赖缺失: {exc}")
+            return False
+        priv, _, _ = self._ensure_local_ree_v3_state()
+        csr = (
+            x509.CertificateSigningRequestBuilder()
+            .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "bd-ticket-guard")]))
+            .sign(priv, hashes.SHA256())
+        )
+        csr_b64 = base64.b64encode(csr.public_bytes(serialization.Encoding.PEM)).decode("ascii")
+        body = urllib.parse.urlencode({"csr": csr_b64, "server_data": "1"})
+        hdrs = self._build_local_ree_v3_headers("/passport/ticket_guard/get_client_cert/", include_cert=True)
+        try:
+            resp = self.call_api(
+                method="POST",
+                url="/passport/ticket_guard/get_client_cert/",
+                body=body,
+                content_type="application/x-www-form-urlencoded",
+                extra_headers=hdrs,
+            )
+        except Exception as exc:
+            print(f"  ⚠️ get_client_cert 请求异常: {exc}")
+            return False
+        if resp.status_code != 200:
+            print(f"  ⚠️ get_client_cert HTTP {resp.status_code}: {resp.text[:200]}")
+            return False
+        try:
+            data = (resp.json() or {}).get("data") or {}
+        except ValueError:
+            print(f"  ⚠️ get_client_cert 响应非 JSON: {resp.text[:200]}")
+            return False
+        server_cert = str(data.get("server_cert") or "")
+        server_sn = str(data.get("server_sn") or "")
+        client_cert = str(data.get("cert") or "")
+        if server_cert:
+            self.device_info["bd_ticket_server_cert_pem"] = server_cert
+        if server_sn:
+            self.device_info["bd_ticket_server_cert_sn"] = server_sn
+        if client_cert:
+            self.device_info["bd_ticket_client_cert_x509"] = client_cert
+        btg = {k.lower(): v for k, v in resp.headers.items() if "ticket-guard" in k.lower()}
+        print(f"  {'✓' if server_cert else '⚠️'} get_client_cert: server_sn={server_sn} btg_rsp={btg}")
+        return bool(server_cert and server_sn)
+
     def build_bd_ticket_guard_headers(
         self,
         path: Optional[str] = None,
         include_cert: bool = False,
         use_local_ree_v2: bool = False,
         ticket: str = "",
+        use_local_ree_v3: bool = False,
     ) -> Dict[str, str]:
         """生成 bd-ticket-guard-* 头（对齐 HAR device_register/#146、get_sec_ts/#99、sinr/#126）。
 
@@ -872,6 +1029,10 @@ class DouBaoDevice:
            已对照真机 HAR #126 验签吻合：ticket=&path=<path>&timestamp=<ts>，无需 App Attest）。
         """
         material: Dict[str, str] = {}
+        if use_local_ree_v3 and path:
+            return self._build_local_ree_v3_headers(
+                path=path, include_cert=include_cert, ticket=ticket
+            )
         has_device_material = any(
             str(self.device_info.get(field) or "") for field in self._BD_TICKET_FIELD_MAP
         )
@@ -1031,6 +1192,9 @@ class DouBaoDevice:
 
         if extra_headers:
             headers.update(extra_headers)
+        _btg_keys = sorted(k for k in headers if k.lower().startswith("bd-ticket-guard"))
+        if _btg_keys:
+            print(f"  [BTG] {urllib.parse.urlsplit(full_url).path} hdrs={_btg_keys} static_sign={'bd-ticket-guard-static-sign' in _btg_keys}")
 
         # GET/POST 后自动从 Set-Cookie 同步 odin_tt_v2/ttreq/install_id/odin_tt（HAR #146/#100）
         if upper_method == "GET":
@@ -1046,13 +1210,19 @@ class DouBaoDevice:
         # 自动捕获响应头中的 bd-ticket-guard-sec-ts / bd-ticket-guard-ts，供 Badger s_ts / s_ts_v2 注入
         try:
             resp_hdrs = {k.lower(): v for k, v in _resp.headers.items()}
+            _res_btg = {k: v for k, v in resp_hdrs.items()
+                        if "ticket-guard" in k and k not in ("bd-ticket-guard-sec-ts", "bd-ticket-guard-ts")}
+            if _res_btg:
+                print(f"  [BTG-RES] {urllib.parse.urlsplit(full_url).path} {_res_btg}")
             sec_ts_hdr = (resp_hdrs.get("bd-ticket-guard-sec-ts") or "").strip()
             ts_hdr = (resp_hdrs.get("bd-ticket-guard-ts") or "").strip()
             if sec_ts_hdr:
                 self.badger_sec_ts = sec_ts_hdr
+                self.device_info["badger_sec_ts"] = sec_ts_hdr
                 self._badger_sec_ts_at = time.time()
             if ts_hdr and ts_hdr.isdigit():
                 self.badger_sec_ts_v2 = int(ts_hdr)
+                self.device_info["badger_sec_ts_v2"] = int(ts_hdr)
                 self._badger_sec_ts_at = time.time()
         except Exception:
             pass

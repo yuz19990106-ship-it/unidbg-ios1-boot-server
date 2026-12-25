@@ -547,7 +547,7 @@ class DouBaoChat:
             **self.device.build_bd_ticket_guard_headers(
                 path="/passport/user_info/get_sec_ts/",
                 include_cert=False,
-                use_local_ree_v2=True,
+                use_local_ree_v3=True,
             ),
         }
         try:
@@ -573,6 +573,45 @@ class DouBaoChat:
         except Exception as e:
             print(f"  ⚠️ get_sec_ts 请求失败: {e}")
             return False
+
+    def _align_badger_fts(self, payload_b64: str) -> str:
+        """把 Badger 载荷最后 3 个与真机不一致的 fid 对齐（1003/1012/1014）。
+
+        真机 12-09 / 12-13 (iPhone13,2) 与 12-25 21:04 抓包一致的取值：
+          - fid=1003 = {"0": "-1"}（整项折叠；unidbg 当前为展开形态）
+          - fid=1012 = 109（unidbg 当前为 1）
+          - fid=1014 = "0"（iPhone13,2 真机；unidbg 当前为 "-1"）
+        解码→改 fts→用同算法重新封装（ChaCha20 + murmur3 校验 + 新 nonce）。
+        """
+        try:
+            import badger_codec as bc
+            did = str(self.device.device_id)
+            hw = str(self.device.device_type or "iPhone13,2")
+            raw, ok, _sh, _ch = bc.decrypt_b64(payload_b64, device_id=did, hw_machine=hw, sid=23)
+            if not ok:
+                print("  ⚠️ Badger 载荷解码校验失败，跳过 fts 对齐")
+                return payload_b64
+            obj = json.loads(raw.decode("utf-8"))
+            fts = obj.get("fts") or {}
+            changed = []
+            if fts.get("1003") != {"0": "-1"}:
+                fts["1003"] = {"0": "-1"}; changed.append("1003")
+            if fts.get("1012") != 109:
+                fts["1012"] = 109; changed.append("1012")
+            if fts.get("1014") != "0":
+                fts["1014"] = "0"; changed.append("1014")
+            obj["fts"] = fts
+            if not changed:
+                return payload_b64
+            new_b64 = bc.encrypt_b64(
+                json.dumps(obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8"),
+                device_id=did, hw_machine=hw, sid=23,
+            )
+            print(f"  ✓ Badger fts 对齐: {changed} (1003={fts['1003']}, 1012={fts['1012']}, 1014={fts['1014']})")
+            return new_b64
+        except Exception as exc:  # noqa: BLE001
+            print(f"  ⚠️ Badger fts 对齐异常（用原载荷）: {exc}")
+            return payload_b64
 
     def _fetch_badger_payload_from_sign_service(self) -> Optional[str]:
         """向签名服原生引擎请求 badger_payload_data（encryptDtraitWithType）。
@@ -631,6 +670,7 @@ class DouBaoChat:
                 return None
             payload = data.get("badger_payload_data")
             if payload:
+                payload = self._align_badger_fts(payload)
                 self.device.badger_payload_data = payload
                 # 保存原生回调 signal：服务端要求 badger_signal 与载荷内嵌 signal 一致，
                 # 不能用 time.time() 伪造。
@@ -683,7 +723,7 @@ class DouBaoChat:
             **self.device.build_bd_ticket_guard_headers(
                 path="/passport/dtrait/sinr/",
                 include_cert=True,
-                use_local_ree_v2=True,
+                use_local_ree_v3=True,
             ),
         }
         # HAR #15 sinr 专属 query：13 个缺失键（其余接口如 get_sec_ts 也带同组 13 键）。
@@ -717,6 +757,12 @@ class DouBaoChat:
             resp_json = response.json()
         except Exception:
             resp_json = None
+        btg_rsp = {
+            k.lower(): v for k, v in (getattr(response, "headers", None) or {}).items()
+            if "ticket-guard" in k.lower() and k.lower() not in ("bd-ticket-guard-sec-ts", "bd-ticket-guard-ts")
+        }
+        if btg_rsp:
+            print(f"  sinr btg_rsp={btg_rsp}")
         detail = ""
         if isinstance(resp_json, dict):
             detail = f" {resp_json}".strip()[:200]
@@ -961,12 +1007,18 @@ class DouBaoChat:
             ],
         }
 
+        chat_btg_headers = self.device.build_bd_ticket_guard_headers(
+            path="/chat/completion",
+            include_cert=False,
+            use_local_ree_v3=True,
+        )
         response = self.device.call_api(
             method="POST",
             url="/chat/completion",
             body=chat_request,
             stream=True,
             timeout=60,
+            extra_headers=chat_btg_headers or None,
         )
         print(f"  响应状态: HTTP {response.status_code}")
 

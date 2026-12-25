@@ -83,6 +83,17 @@ import java.util.concurrent.atomic.AtomicLong;
 public class GraceIpaEngine implements Closeable, DisposableBean {
     private static final Logger log = LoggerFactory.getLogger(GraceIpaEngine.class);
 
+    /** 当前 JVM 进程号（Java 8 兼容：RuntimeMXBean name 形如 "12345@host"）。 */
+    private static String currentProcessId() {
+        try {
+            String name = java.lang.management.ManagementFactory.getRuntimeMXBean().getName();
+            int at = name.indexOf('@');
+            return at > 0 ? name.substring(0, at) : name;
+        } catch (Throwable t) {
+            return "0";
+        }
+    }
+
     private static final AtomicInteger ENGINE_SEQ = new AtomicInteger(0);
     private static final String DEFAULT_APP_ID = "482431";
     private static final String DEFAULT_CHANNEL = "App Store";
@@ -264,7 +275,12 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         this.engineId = ENGINE_SEQ.incrementAndGet();
         String ipaPath = props.getIpaPath();
         this.ipaFile = (ipaPath != null && !ipaPath.trim().isEmpty()) ? new File(ipaPath) : null;
-        this.workDir = new File(System.getProperty("java.io.tmpdir"), "unidbg-grace16-engine-" + engineId);
+        // 必须把 JVM PID 拼进 workDir：主服务进程与 MetaSec 独立捕获子进程都会以 engineId=1 起引擎，
+        // 而 close() 会 deleteQuietly(workDir)；若目录同名，子进程退出时会把主进程正在用的沙盒
+        //（Applications / Carrier Bundles / MCMeta.plist / .iphonems）整个删空，导致 Badger fid 全毁。
+        this.workDir = new File(
+            System.getProperty("java.io.tmpdir"),
+            "unidbg-grace16-engine-" + engineId + "-" + currentProcessId());
         this.emulatorExecutor = Executors.newSingleThreadExecutor(r -> {
             Thread t = new Thread(r, "unidbg-grace16-" + engineId);
             t.setDaemon(true);

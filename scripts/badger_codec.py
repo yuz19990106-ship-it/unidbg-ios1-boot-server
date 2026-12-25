@@ -16,6 +16,8 @@ Cipher (sub_101027910 -> sub_100fddb88 / sub_10108fb7c / sub_101090340):
     Standard RFC 8439 ChaCha20 (20 rounds, sigma="expand 32-byte k", initial block counter=5).
 """
 
+from __future__ import annotations
+
 import argparse
 import base64
 import hashlib
