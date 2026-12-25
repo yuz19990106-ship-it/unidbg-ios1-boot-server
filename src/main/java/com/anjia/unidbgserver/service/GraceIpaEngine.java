@@ -4843,6 +4843,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
      * 在隔离进程中加载一次 IPA 并执行 MetaSec 上报捕获，结果写入 {@code --out} 指定 JSON 文件后退出。
      */
     public static int runMsCaptureWorkerCli(String[] args) {
+        configureWorkerLogging();
         String ipaPath = null;
         String outPath = null;
         String deviceId = "";
@@ -4912,6 +4913,22 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         } catch (Throwable t) {
             t.printStackTrace(System.err);
             return 1;
+        }
+    }
+
+    private static void configureWorkerLogging() {
+        // 独立子进程不走 Spring Boot，不会加载 logback-spring.xml；
+        // 显式收敛 Logback 日志级别，避免 com.github.unidbg 回落到 DEBUG 狂打系统调用日志导致加载超时。
+        try {
+            org.slf4j.ILoggerFactory factory = org.slf4j.LoggerFactory.getILoggerFactory();
+            if (factory instanceof ch.qos.logback.classic.LoggerContext) {
+                ch.qos.logback.classic.LoggerContext ctx = (ch.qos.logback.classic.LoggerContext) factory;
+                ctx.getLogger(org.slf4j.Logger.ROOT_LOGGER_NAME).setLevel(ch.qos.logback.classic.Level.INFO);
+                ctx.getLogger("com.github.unidbg").setLevel(ch.qos.logback.classic.Level.WARN);
+                ctx.getLogger("net.fornwall").setLevel(ch.qos.logback.classic.Level.ERROR);
+                ctx.getLogger("com.anjia.unidbgserver").setLevel(ch.qos.logback.classic.Level.INFO);
+            }
+        } catch (Throwable ignored) {
         }
     }
 
