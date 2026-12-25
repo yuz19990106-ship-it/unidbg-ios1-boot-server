@@ -544,7 +544,11 @@ class DouBaoChat:
             "passport-sdk-version": "5.19.0",
             "passport-sdk-settings": "device_transfer_s_0,device_transfer_ab_0",
             "scene": "0",
-            **self.device.build_bd_ticket_guard_headers(),
+            **self.device.build_bd_ticket_guard_headers(
+                path="/passport/user_info/get_sec_ts/",
+                include_cert=False,
+                use_local_ree_v2=True,
+            ),
         }
         try:
             resp = self.device.call_api(
@@ -557,10 +561,14 @@ class DouBaoChat:
                 extra_headers=extra_headers,
             )
             ok = resp.status_code == 200 and bool(getattr(self.device, "badger_sec_ts", ""))
+            btg_rsp = {
+                k.lower(): v for k, v in (getattr(resp, "headers", None) or {}).items()
+                if "ticket-guard" in k.lower() and k.lower() not in ("bd-ticket-guard-sec-ts", "bd-ticket-guard-ts")
+            }
             if ok:
-                print(f"  ✓ get_sec_ts: s_ts={self.device.badger_sec_ts[:18]}... s_ts_v2={self.device.badger_sec_ts_v2}")
+                print(f"  ✓ get_sec_ts: s_ts={self.device.badger_sec_ts[:18]}... s_ts_v2={self.device.badger_sec_ts_v2} btg_rsp={btg_rsp}")
             else:
-                print(f"  ⚠️ get_sec_ts: HTTP {resp.status_code} (no bd-ticket-guard-sec-ts header)")
+                print(f"  ⚠️ get_sec_ts: HTTP {resp.status_code} (no bd-ticket-guard-sec-ts header, btg_rsp={btg_rsp})")
             return ok
         except Exception as e:
             print(f"  ⚠️ get_sec_ts 请求失败: {e}")
@@ -668,11 +676,15 @@ class DouBaoChat:
         })
         extra_headers = {
             "x-tt-request-tag": "t=0;n=0;s=1",
-            # HAR #15 sinr 专属：passport-sdk-sign + passport-sdk-settings 带 x-tt-token 后缀
+            # HAR #15/#126 sinr 专属：passport-sdk-sign + passport-sdk-settings 带 x-tt-token 后缀
             # （其余接口的 passport-sdk-settings 只有前两项，因此此处覆写而非改全局常量）
             "passport-sdk-sign": "x-tt-token",
             "passport-sdk-settings": "device_transfer_s_0,device_transfer_ab_0,x-tt-token",
-            **self.device.build_bd_ticket_guard_headers(),
+            **self.device.build_bd_ticket_guard_headers(
+                path="/passport/dtrait/sinr/",
+                include_cert=True,
+                use_local_ree_v2=True,
+            ),
         }
         # HAR #15 sinr 专属 query：13 个缺失键（其余接口如 get_sec_ts 也带同组 13 键）。
         # 同时用 log_service=True 去掉 flow_im_arch/is_retry 与 x-omni-request/doubao_device_*
@@ -718,7 +730,12 @@ class DouBaoChat:
             and resp_json.get("message") == "success"
             and err_code == 0
         )
-        print(f"  {'✓' if ok else '⚠️'} dtrait/sinr: HTTP {response.status_code}{detail}")
+        btg_rsp = {
+            k.lower(): v for k, v in (getattr(response, "headers", None) or {}).items()
+            if "ticket-guard" in k.lower()
+        }
+        btg_note = f" btg_rsp={btg_rsp}" if btg_rsp else ""
+        print(f"  {'✓' if ok else '⚠️'} dtrait/sinr: HTTP {response.status_code}{detail}{btg_note}")
         return ok
 
     def report_thinkmode_memory(
@@ -1082,6 +1099,8 @@ class DouBaoChat:
         mode_id: Optional[str] = None,
         agent_mode: Optional[int] = None,
         skip_dtrait_sinr: bool = False,
+        sinr_wait_seconds: float = 0.0,
+        retry_on_710022002_delay: float = 0.0,
     ) -> SSEResult:
         """执行完整的 16.0.0 对话闭环（支持 fast / deep / expert 模式）。"""
         print("=" * 80)
@@ -1096,9 +1115,13 @@ class DouBaoChat:
             self.enter_conversation()
         # HAR 时序（entries 按 startedDateTime 升序）：#15 dtrait sinr 05:08:54.206
         # 在 #14 chat 05:08:55.247 之前约 1s，#13 thinkmode_memory_report 05:08:55.409 同期偏后。
-        # 故顺序：sinr -> chat -> thinkmode。
+        # 故顺序：sinr -> (可选等待异步放行窗口) -> chat -> thinkmode。
+        sinr_ok = False
         if not skip_dtrait_sinr:
-            self.report_dtrait_sinr()
+            sinr_ok = self.report_dtrait_sinr()
+            if sinr_ok and sinr_wait_seconds > 0:
+                print(f"  ⏳ sinr 上报成功，等待 {sinr_wait_seconds:.1f}s 异步放行窗口...")
+                time.sleep(sinr_wait_seconds)
 
         result = self.send_message(
             message,
@@ -1109,6 +1132,22 @@ class DouBaoChat:
             mode_id=mode_id,
             agent_mode=agent_mode,
         )
+        if (
+            retry_on_710022002_delay > 0
+            and result.error
+            and "710022002" in str(result.error)
+        ):
+            print(f"  ⏳ 首次对话命中 710022002，等待 {retry_on_710022002_delay:.1f}s 后重试一次...")
+            time.sleep(retry_on_710022002_delay)
+            result = self.send_message(
+                message,
+                mode=mode,
+                need_deep_think=need_deep_think,
+                reasoning_effort=reasoning_effort,
+                model_item_key=model_item_key,
+                mode_id=mode_id,
+                agent_mode=agent_mode,
+            )
         self.report_thinkmode_memory(
             mode=mode,
             reasoning_effort=reasoning_effort,

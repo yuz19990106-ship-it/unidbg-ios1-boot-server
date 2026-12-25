@@ -772,17 +772,104 @@ class DouBaoDevice:
                 out[device_field] = value
         return out
 
-    def build_bd_ticket_guard_headers(self) -> Dict[str, str]:
-        """生成 bd-ticket-guard-* 头（对齐 HAR log_settings/#141、app_alert_check/#120、sinr/#15）。
+    def _ensure_local_ree_v2_keys(self):
+        """确保当前设备拥有持久化的软件态 P-256 (SECP256R1) REE 密钥对与 client_cert。
 
-        version/iteration-version 恒为 3；client-data 的 timestamp 现取。
-        req_sign_ree、client-cert、server-cert-sn 需 TEE/App Attest 无法本地伪造：
-        取材优先级为设备文件显式字段（bd_ticket_client_cert / bd_ticket_server_cert_sn /
-        bd_ticket_req_sign_ree / bd_ree_public_key）> 签名服（需显式开启
-        bd_ticket_guard_from_sign_service 且签名服回 200 available 材料）；
-        仍无才缺项，绝不臆造占位值。注意：当前签名服恒 501 缺口（无 DCAppAttestService
-        原生实现、SecKey 仅空桩），无真实 req_sign_ree 材料时直接返回空 dict（整组头不发）；
-        且签名服返回 501 后本实例缓存不可用状态，避免重复探测。
+        对齐真机抓包 log.doubao.com_2026_12_13_21_48_42.har #126 (/passport/dtrait/sinr/):
+          - bd-ticket-guard-version = 3
+          - bd-ticket-guard-iteration-version = 2 (无需 server_cert_sn 与 App Attest TEE)
+          - bd-ticket-guard-ree-public-key = Base64(65B 未压缩 SECP256R1 公钥 0x04||X||Y)
+          - bd-ticket-guard-client-cert = Base64("pub." + Base64(65B 客户端 P-256 公钥))
+        """
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.hazmat.primitives import serialization
+
+        priv_pem = str(self.device_info.get("bd_ree_private_key_pem") or "").strip()
+        if priv_pem:
+            priv_key = serialization.load_pem_private_key(priv_pem.encode("utf-8"), password=None)
+        else:
+            priv_key = ec.generate_private_key(ec.SECP256R1())
+            priv_pem = priv_key.private_bytes(
+                encoding=serialization.Encoding.PEM,
+                format=serialization.PrivateFormat.PKCS8,
+                encryption_algorithm=serialization.NoEncryption(),
+            ).decode("ascii")
+            self.device_info["bd_ree_private_key_pem"] = priv_pem
+
+        ree_pub_b64 = str(self.device_info.get("bd_ree_public_key") or "").strip()
+        if not ree_pub_b64:
+            pub_bytes = priv_key.public_key().public_bytes(
+                encoding=serialization.Encoding.X962,
+                format=serialization.PublicFormat.UncompressedPoint,
+            )
+            ree_pub_b64 = base64.b64encode(pub_bytes).decode("ascii")
+            self.device_info["bd_ree_public_key"] = ree_pub_b64
+
+        client_cert_b64 = str(self.device_info.get("bd_ticket_client_cert") or "").strip()
+        if not client_cert_b64:
+            client_key = ec.generate_private_key(ec.SECP256R1())
+            client_pub_bytes = client_key.public_key().public_bytes(
+                encoding=serialization.Encoding.X962,
+                format=serialization.PublicFormat.UncompressedPoint,
+            )
+            client_cert_raw = "pub." + base64.b64encode(client_pub_bytes).decode("ascii")
+            client_cert_b64 = base64.b64encode(client_cert_raw.encode("ascii")).decode("ascii")
+            self.device_info["bd_ticket_client_cert"] = client_cert_b64
+
+        return priv_key, ree_pub_b64, client_cert_b64
+
+    def _build_local_ree_v2_headers(
+        self, path: str, include_cert: bool = False, ticket: str = ""
+    ) -> Dict[str, str]:
+        """按真机 HAR #126 (iteration-version=2) 规范生成标准 ECDSA-P256-SHA256 bd-ticket-guard 头。"""
+        try:
+            from cryptography.hazmat.primitives.asymmetric import ec
+            from cryptography.hazmat.primitives import hashes
+        except Exception:
+            return {}
+        if not path:
+            return {}
+        priv_key, ree_pub_b64, client_cert_b64 = self._ensure_local_ree_v2_keys()
+        ts = int(time.time())
+        sign_msg = f"ticket={ticket}&path={path}&timestamp={ts}"
+        sig_der = priv_key.sign(sign_msg.encode("utf-8"), ec.ECDSA(hashes.SHA256()))
+        req_sign_ree = base64.b64encode(sig_der).decode("ascii")
+        payload = json.dumps(
+            {
+                "req_content": "ticket,path,timestamp",
+                "req_sign_ree": req_sign_ree,
+                "timestamp": ts,
+            },
+            separators=(",", ":"),
+        )
+        client_data = base64.b64encode(payload.encode("utf-8")).decode("ascii")
+        hdrs: Dict[str, str] = {
+            "bd-ticket-guard-version": "3",
+            "bd-ticket-guard-iteration-version": "2",
+            "bd-ticket-guard-ree-public-key": ree_pub_b64,
+            "bd-ticket-guard-client-data": client_data,
+        }
+        if include_cert:
+            hdrs["bd-ticket-guard-client-cert"] = client_cert_b64
+            hdrs["bd-ticket-guard-server-cert-sn"] = str(
+                self.device_info.get("bd_ticket_server_cert_sn") or ""
+            )
+        return hdrs
+
+    def build_bd_ticket_guard_headers(
+        self,
+        path: Optional[str] = None,
+        include_cert: bool = False,
+        use_local_ree_v2: bool = False,
+        ticket: str = "",
+    ) -> Dict[str, str]:
+        """生成 bd-ticket-guard-* 头（对齐 HAR device_register/#146、get_sec_ts/#99、sinr/#126）。
+
+        优先级：
+        1. 设备文件显式静态材料（bd_ticket_req_sign_ree 等，沿用 version=3 / iteration=3）；
+        2. 签名服材料（需显式开启 bd_ticket_guard_from_sign_service 且回 200）；
+        3. 本地软件态 ECDSA P-256 REE v2 签名（需显式传入 path 且 use_local_ree_v2=True，
+           已对照真机 HAR #126 验签吻合：ticket=&path=<path>&timestamp=<ts>，无需 App Attest）。
         """
         material: Dict[str, str] = {}
         has_device_material = any(
@@ -797,6 +884,10 @@ class DouBaoDevice:
 
         req_sign = _pick("bd_ticket_req_sign_ree")
         if not req_sign:
+            if use_local_ree_v2 and path:
+                return self._build_local_ree_v2_headers(
+                    path=path, include_cert=include_cert, ticket=ticket
+                )
             # 无真实 req_sign_ree 材料：整组头不发，绝不用空串伪造 client-data
             return {}
         payload = json.dumps(
