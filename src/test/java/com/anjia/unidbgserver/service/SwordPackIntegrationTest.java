@@ -96,6 +96,9 @@ class SwordPackIntegrationTest {
                     assertNotNull(item, key + " 解密结果应为 JSON 对象");
                     assertTrue(item.containsKey("data") && item.containsKey("duration"),
                         key + " 解密结构异常: " + item.toJSONString());
+                    double ts = Double.parseDouble(item.getString("data"));
+                    assertTrue(ts > 1_000_000_000.0,
+                        key + " 时间戳应为有效 Unix 时间（非 0.000000）: " + item.toJSONString());
                 }
             }
         }

@@ -592,6 +592,73 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                                                 return;
                                             }
                                         }
+                                        // SYS_getattrlist(220): unidbg BaseDarwinFileIO.getattrlist 对 ATTR_CMN_CRTIME(0x200)
+                                        // 误用未填值的 TimeSpec32(8B) 导致 NSFileCreationDate 恒为 1970-01-01 (d_m1="0.000000")。
+                                        // Foundation -[NSFileManager attributesOfItemAtPath:error:] 固定以 common=0x4200
+                                        // (ATTR_CMN_CRTIME|ATTR_CMN_FNDRINFO, bufSize=52) 或 0x200(bufSize=20) 查询；
+                                        // 按 Darwin ARM64 ABI 写入 [uint32 len][int64 tv_sec][int64 tv_nsec][可选 32B FinderInfo=0]。
+                                        if (argBase == 0 && nr == 220) {
+                                            UnidbgPointer pathPtr = ctx.getPointerArg(0);
+                                            UnidbgPointer attrListPtr = ctx.getPointerArg(1);
+                                            UnidbgPointer attrBuf = ctx.getPointerArg(2);
+                                            int attrBufSize = ctx.getIntArg(3);
+                                            if (pathPtr != null && attrListPtr != null && attrBuf != null) {
+                                                short bitmapCount = attrListPtr.getShort(0);
+                                                int commonAttr = attrListPtr.getInt(4);
+                                                int volAttr = attrListPtr.getInt(8);
+                                                int dirAttr = attrListPtr.getInt(12);
+                                                int fileAttr = attrListPtr.getInt(16);
+                                                int forkAttr = attrListPtr.getInt(20);
+                                                int needLen = (commonAttr == 0x4200) ? 52 : (commonAttr == 0x200 ? 20 : -1);
+                                                if (bitmapCount == 5 && needLen > 0 && attrBufSize >= needLen
+                                                    && volAttr == 0 && dirAttr == 0 && fileAttr == 0 && forkAttr == 0) {
+                                                    String path = pathPtr.getString(0);
+                                                    FileResult<DarwinFileIO> res = null;
+                                                    try {
+                                                        @SuppressWarnings("unchecked")
+                                                        Emulator<DarwinFileIO> emuRef = (Emulator<DarwinFileIO>) user;
+                                                        if (path != null) {
+                                                            res = resolve(emuRef, path, 0);
+                                                        }
+                                                        if (res != null && res.isSuccess() && res.io != null) {
+                                                            com.github.unidbg.ios.struct.kernel.Stat64 st =
+                                                                new com.github.unidbg.ios.struct.kernel.Stat64(new byte[256]);
+                                                            st.unpack();
+                                                            if (res.io.fstat(emuRef, st) == 0) {
+                                                                long tvSec = st.st_birthtimespec != null && st.st_birthtimespec.tv_sec > 0
+                                                                    ? st.st_birthtimespec.tv_sec
+                                                                    : (st.st_mtimespec != null ? st.st_mtimespec.tv_sec : 0L);
+                                                                long tvNsec = st.st_birthtimespec != null && st.st_birthtimespec.tv_sec > 0
+                                                                    ? st.st_birthtimespec.tv_nsec
+                                                                    : (st.st_mtimespec != null ? st.st_mtimespec.tv_nsec : 0L);
+                                                                if (tvSec > 0) {
+                                                                    attrBuf.setInt(0, needLen);
+                                                                    attrBuf.setLong(4, tvSec);
+                                                                    attrBuf.setLong(12, tvNsec);
+                                                                    if (needLen == 52) {
+                                                                        attrBuf.write(20, new byte[32], 0, 32);
+                                                                    }
+                                                                    backend.reg_write(Arm64Const.UC_ARM64_REG_X0, 0);
+                                                                    long nzcv = backend.reg_read(Arm64Const.UC_ARM64_REG_NZCV).longValue();
+                                                                    backend.reg_write(Arm64Const.UC_ARM64_REG_NZCV, nzcv & ~(1L << 29));
+                                                                    return;
+                                                                }
+                                                            }
+                                                        }
+                                                    } catch (Throwable t) {
+                                                        log.warn("[UNIDBG-TRACE][Engine#{}][GETATTRLIST] fallback for path={}: {}",
+                                                            engineId, path, t.toString());
+                                                    } finally {
+                                                        if (res != null && res.io != null) {
+                                                            try {
+                                                                res.io.close();
+                                                            } catch (Throwable ignored) {
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
                                         // Override sysctl hw.model, hw.memsize, and CTL_NET NET_RT_IFLIST cleanly without HookZz
                                         if (argBase == 0 && nr == 202) {
                                             UnidbgPointer namePtr = ctx.getPointerArg(0);
