@@ -5587,26 +5587,43 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         return Math.floorMod(h, mod);
     }
 
-    /** 合成网卡条目（lo0/en0/pdp_ip0），用于 sysctl NET_RT_IFLIST 回包。 */
-    private static final class SyntheticIf {
+    /** 合成网卡条目（含可选 IPv6 link-local 条目），用于 sysctl NET_RT_IFLIST 回包。 */
+    static final class SyntheticIf {
         final String name;
         final int flags;
         final byte[] mac;
         final byte[] ipv4;
         final byte[] netmask;
         final byte[] broadcast;
+        /** 是否追加一条 RTM_NEWADDR(AF_INET6, fe80::/64) 地址消息（真机 f4 7.13 的 ipv6 键）。 */
+        final boolean ipv6LinkLocal;
 
         SyntheticIf(String name, int flags, byte[] mac, byte[] ipv4, byte[] netmask, byte[] broadcast) {
+            this(name, flags, mac, ipv4, netmask, broadcast, false);
+        }
+
+        SyntheticIf(String name, int flags, byte[] mac, byte[] ipv4, byte[] netmask, byte[] broadcast,
+                    boolean ipv6LinkLocal) {
             this.name = name;
             this.flags = flags;
             this.mac = mac;
             this.ipv4 = ipv4;
             this.netmask = netmask;
             this.broadcast = broadcast;
+            this.ipv6LinkLocal = ipv6LinkLocal;
+        }
+
+        /** 纯 IPv6 条目（无 IPv4 地址块）。 */
+        static SyntheticIf ipv6Only(String name, int flags) {
+            return new SyntheticIf(name, flags, new byte[0], null, null, null, true);
         }
     }
 
-    private static final SyntheticIf[] SYNTHETIC_IFS = new SyntheticIf[]{
+    /**
+     * 合成接口清单：对齐真机 f4 7.13 的干净接口集合。
+     * 红线：不合成 utun5(198.18.0.1 代理假网卡) 与 en3(USB 共享网口)；也不伪造越狱痕迹接口。
+     */
+    static final SyntheticIf[] SYNTHETIC_IFS = new SyntheticIf[]{
         // 真机 iOS 上 lo0（环回）与 pdp_ip0（蜂窝点对点）没有 6 字节以太网 MAC（sdl_alen=0）；
         // 且 SockAddrDL.sdl_data 固定 12B，pdp_ip0 名字 7B + MAC 6B = 13B 会越界，必须留空。
         new SyntheticIf("lo0", 0x1 | 0x8 | 0x40, new byte[0],
@@ -5614,11 +5631,65 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             new byte[]{127, (byte) 255, (byte) 255, (byte) 255}),
         new SyntheticIf("en0", 0x1 | 0x2 | 0x40 | 0x8000, new byte[0],
             new byte[]{(byte) 192, (byte) 168, 1, 100}, new byte[]{(byte) 255, (byte) 255, (byte) 255, 0},
-            new byte[]{(byte) 192, (byte) 168, 1, (byte) 255}),
+            new byte[]{(byte) 192, (byte) 168, 1, (byte) 255}, true),
         new SyntheticIf("pdp_ip0", 0x1 | 0x10 | 0x40 | 0x8000, new byte[0],
             new byte[]{10, 0, 0, 1}, new byte[]{(byte) 255, (byte) 255, (byte) 255, 0},
             new byte[]{10, 0, 0, (byte) 255}),
+        // 真机标准 IPv6 link-local 接口（f4 7.13 的 anpi0/awdl0/llw0/utun0..3 键）
+        SyntheticIf.ipv6Only("anpi0", 0x1 | 0x40 | 0x8000),
+        SyntheticIf.ipv6Only("awdl0", 0x1 | 0x2 | 0x40 | 0x8000),
+        SyntheticIf.ipv6Only("llw0", 0x1 | 0x2 | 0x40 | 0x8000),
+        SyntheticIf.ipv6Only("utun0", 0x1 | 0x40 | 0x8000),
+        SyntheticIf.ipv6Only("utun1", 0x1 | 0x40 | 0x8000),
+        SyntheticIf.ipv6Only("utun2", 0x1 | 0x40 | 0x8000),
+        SyntheticIf.ipv6Only("utun3", 0x1 | 0x40 | 0x8000),
     };
+
+    /** sockaddr_in6 固定 28B（len+family+port+flowinfo+16B addr+scope_id），unidbg 无对应结构，手写布局。 */
+    private static final int SA_IN6_SIZE = 28;
+
+    /** 每个合成接口占用的字节数（if_msghdr+sdl_dl，IPv4 地址块，IPv6 地址块按需）。 */
+    static int syntheticIfPerIfBytes(SyntheticIf sif) {
+        final int ifMsgSize = com.github.unidbg.pointer.UnidbgStructure.calculateSize(
+            com.github.unidbg.ios.struct.sysctl.IfMsgHeader.class);
+        final int sdlSize = com.github.unidbg.pointer.UnidbgStructure.calculateSize(
+            com.github.unidbg.ios.struct.sysctl.SockAddrDL.class);
+        final int ifaSize = com.github.unidbg.pointer.UnidbgStructure.calculateSize(
+            com.github.unidbg.ios.struct.sysctl.IfaMsgHeader.class);
+        final int saInSize = com.github.unidbg.pointer.UnidbgStructure.calculateSize(
+            com.github.unidbg.ios.struct.sysctl.SockAddrIN.class);
+        int n = ifMsgSize + sdlSize;
+        if (sif.ipv4 != null) {
+            n += ifaSize + 3 * saInSize;
+        }
+        if (sif.ipv6LinkLocal) {
+            n += ifaSize + SA_IN6_SIZE;
+        }
+        return n;
+    }
+
+    /** 由接口名 + 设备种子确定性派生 fe80::/64 的 8 字节接口标识（避开全零）。 */
+    static byte[] deriveIpv6InterfaceId(String ifName, String deviceSeed, byte[] en0Mac) {
+        if ("en0".equals(ifName) && en0Mac != null && en0Mac.length == 6) {
+            // 与真机一致：Wi-Fi 接口用 MAC 的 EUI-64（翻转 U/L 位 + ff:fe 中缀）
+            return new byte[]{
+                (byte) (en0Mac[0] ^ 0x02), en0Mac[1], en0Mac[2],
+                (byte) 0xff, (byte) 0xfe,
+                en0Mac[3], en0Mac[4], en0Mac[5],
+            };
+        }
+        String seed = (deviceSeed == null ? "" : deviceSeed) + ":v6:" + ifName;
+        long h = 1125899906842597L;
+        for (int i = 0; i < seed.length(); i++) {
+            h = 31L * h + seed.charAt(i);
+        }
+        byte[] out = new byte[8];
+        for (int i = 0; i < 8; i++) {
+            out[i] = (byte) ((h >>> (8 * (7 - i))) & 0xFF);
+        }
+        out[0] |= 0x02; // locally administered，避免与真实网卡冲突的全零
+        return out;
+    }
 
     /** 按设备派生 en0 的 locally-administered MAC（02:xx:xx:xx:xx:xx），避免跨设备同一哑值。 */
     static byte[] deriveEn0Mac(String deviceId) {
@@ -5646,23 +5717,18 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
 
     /** 合成 NET_RT_IFLIST 总字节数（3 个接口各一条 if_msghdr+sockaddr_dl + ifa_msghdr+3×sockaddr_in）。 */
     static int syntheticIfListTotalSize() {
-        final int ifMsgSize = com.github.unidbg.pointer.UnidbgStructure.calculateSize(
-            com.github.unidbg.ios.struct.sysctl.IfMsgHeader.class);
-        final int sdlSize = com.github.unidbg.pointer.UnidbgStructure.calculateSize(
-            com.github.unidbg.ios.struct.sysctl.SockAddrDL.class);
-        final int ifaSize = com.github.unidbg.pointer.UnidbgStructure.calculateSize(
-            com.github.unidbg.ios.struct.sysctl.IfaMsgHeader.class);
-        final int saInSize = com.github.unidbg.pointer.UnidbgStructure.calculateSize(
-            com.github.unidbg.ios.struct.sysctl.SockAddrIN.class);
-        return ((ifMsgSize + sdlSize) + (ifaSize + 3 * saInSize)) * SYNTHETIC_IFS.length;
+        int total = 0;
+        for (SyntheticIf sif : SYNTHETIC_IFS) {
+            total += syntheticIfPerIfBytes(sif);
+        }
+        return total;
     }
 
     /**
-     * 纯函数构造合成 NET_RT_IFLIST 字节（不依赖 emulator，便于单测布局）。
-     * 每条路由消息：if_msghdr + sockaddr_dl，随后 ifa_msghdr + 3×sockaddr_in
-     * （ifam_addrs=164 = RTA_NETMASK|RTA_IFA|RTA_BRD，按位升序依次 netmask、IP、broadcast）。
-     * 字节布局与 unidbg 的 IfMsgHeader / SockAddrDL / IfaMsgHeader / SockAddrIN 结构一致
-     * （小端、自然对齐；IfMsgHeader 内嵌 IfData，共 112B，ifi_type 位于 +16）。
+     * 纯函数构造合成 NET_RT_IFLIST 字节。
+     * 每条接口：if_msghdr+sockaddr_dl，然后按需 IPv4 地址块 (ifa_msghdr+3×sockaddr_in)
+     * 和/或 IPv6 link-local 地址块 (ifa_msghdr+sockaddr_in6)。
+     * （IfMsgHeader 内嵌 IfData，共 112B，ifi_type 位于 +16）。
      */
     static byte[] buildSyntheticIfListBytes(byte[] en0Mac) {
         final int ifMsgSize = com.github.unidbg.pointer.UnidbgStructure.calculateSize(
@@ -5673,12 +5739,13 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             com.github.unidbg.ios.struct.sysctl.IfaMsgHeader.class);
         final int saInSize = com.github.unidbg.pointer.UnidbgStructure.calculateSize(
             com.github.unidbg.ios.struct.sysctl.SockAddrIN.class);
-        final int perIf = (ifMsgSize + sdlSize) + (ifaSize + 3 * saInSize);
-        final int total = perIf * SYNTHETIC_IFS.length;
+        final int total = syntheticIfListTotalSize();
         java.nio.ByteBuffer buf = java.nio.ByteBuffer.allocate(total)
             .order(java.nio.ByteOrder.LITTLE_ENDIAN);
         int off = 0;
         int idx = 0;
+        // device seed for deterministic IPv6 interface IDs
+        String devSeed = "";
         for (SyntheticIf sif : SYNTHETIC_IFS) {
             idx++;
             byte[] mac = "en0".equals(sif.name) && en0Mac != null ? en0Mac : sif.mac;
@@ -5713,34 +5780,60 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             }
             off += sdlSize;
 
-            // ifa_msghdr
-            buf.putShort(off, (short) (ifaSize + 3 * saInSize)); // ifam_msglen
-            buf.put(off + 2, (byte) 5);                          // ifam_version
-            buf.put(off + 3, (byte) 12);                         // ifam_type = RTM_NEWADDR
-            buf.putInt(off + 4, 164);                            // ifam_addrs = NETMASK|IFA|BRD
-            buf.putInt(off + 8, sif.flags);                      // ifam_flags
-            buf.putShort(off + 12, (short) idx);                 // ifam_index
-            buf.putInt(off + 16, 0);                             // ifam_metric
-            off += ifaSize;
+            // IPv4 地址块：ifa_msghdr + 3×sockaddr_in (netmask/ifa/broadcast)
+            if (sif.ipv4 != null) {
+                buf.putShort(off, (short) (ifaSize + 3 * saInSize)); // ifam_msglen
+                buf.put(off + 2, (byte) 5);                          // ifam_version
+                buf.put(off + 3, (byte) 12);                         // ifam_type = RTM_NEWADDR
+                buf.putInt(off + 4, 164);                            // ifam_addrs = NETMASK|IFA|BRD
+                buf.putInt(off + 8, sif.flags);                      // ifam_flags
+                buf.putShort(off + 12, (short) idx);                 // ifam_index
+                buf.putInt(off + 16, 0);                             // ifam_metric
+                off += ifaSize;
 
-            // RTA_NETMASK(0x04) -> RTA_IFA(0x20) -> RTA_BRD(0x80) 的位序
-            byte[][] addrs = new byte[][]{sif.netmask, sif.ipv4, sif.broadcast};
-            for (int k = 0; k < 3; k++) {
-                buf.put(off, (byte) saInSize);  // sin_len
-                buf.put(off + 1, (byte) 2);     // sin_family = AF_INET
-                buf.putShort(off + 2, (short) 0); // sin_port
-                System.arraycopy(addrs[k], 0, buf.array(), off + 4, 4);
-                off += saInSize;
+                // RTA_NETMASK(0x04) -> RTA_IFA(0x20) -> RTA_BRD(0x80) 的位序
+                byte[][] addrs = new byte[][]{sif.netmask, sif.ipv4, sif.broadcast};
+                for (int k = 0; k < 3; k++) {
+                    buf.put(off, (byte) saInSize);    // sin_len
+                    buf.put(off + 1, (byte) 2);       // sin_family = AF_INET
+                    buf.putShort(off + 2, (short) 0); // sin_port
+                    System.arraycopy(addrs[k], 0, buf.array(), off + 4, 4);
+                    off += saInSize;
+                }
+            }
+
+            // IPv6 link-local 地址块：ifa_msghdr + sockaddr_in6 (fe80::EUI-64/scope)
+            if (sif.ipv6LinkLocal) {
+                buf.putShort(off, (short) (ifaSize + SA_IN6_SIZE)); // ifam_msglen
+                buf.put(off + 2, (byte) 5);                        // ifam_version
+                buf.put(off + 3, (byte) 12);                       // ifam_type = RTM_NEWADDR
+                buf.putInt(off + 4, 0x20);                         // ifam_addrs = RTA_IFA only
+                buf.putInt(off + 8, sif.flags);                    // ifam_flags
+                buf.putShort(off + 12, (short) idx);               // ifam_index
+                buf.putInt(off + 16, 0);                           // ifam_metric
+                off += ifaSize;
+
+                // sockaddr_in6: len(1) + family(1=AF_INET6=30) + port(2) + flowinfo(4) + addr(16) + scope_id(4)
+                byte[] ifid = deriveIpv6InterfaceId(sif.name, devSeed, en0Mac);
+                buf.put(off, (byte) SA_IN6_SIZE);  // sin6_len = 28
+                buf.put(off + 1, (byte) 30);        // sin6_family = AF_INET6
+                buf.putShort(off + 2, (short) 0);  // sin6_port
+                buf.putInt(off + 4, 0);            // sin6_flowinfo
+                // sin6_addr: fe80:: + 8B interface ID
+                buf.put(off + 8, (byte) 0xfe);
+                buf.put(off + 9, (byte) 0x80);
+                // bytes 10-15 = 0
+                System.arraycopy(ifid, 0, buf.array(), off + 16, 8);
+                buf.putInt(off + 24, idx);          // sin6_scope_id = interface index
+                off += SA_IN6_SIZE;
             }
         }
         return buf.array();
     }
 
     /**
-     * 写入合成的 Darwin NET_RT_IFLIST 路由消息（if_msghdr+sockaddr_dl + ifa_msghdr+3×sockaddr_in）。
-     * 结构与 unidbg ARM64SyscallHandler 的宿主桥接实现一致，但改用固定合成接口，避免宿主 bridge100 溢出。
-     * ifam_addrs = 164 (RTA_NETMASK|RTA_IFA|RTA_BRD) 按位升序依次写：netmask、ifa(IP)、broadcast。
-     * @return 需要的总字节数；oldp 非空且容量不足时把所需长度写回 *oldlenp 并返回 -1（调用方按 ENOMEM 回包）
+     * 写入合成的 Darwin NET_RT_IFLIST 路由消息（if_msghdr+sockaddr_dl + addr 块）。
+     * @return 需要的总字节数；oldp 非空且容量不足时把所需长度写回 *oldlenp 并返回 -1（ENOMEM）
      */
     private long writeSyntheticIfList(Emulator<DarwinFileIO> emu, UnidbgPointer oldp, UnidbgPointer oldlenp) {
         final long total = syntheticIfListTotalSize();
