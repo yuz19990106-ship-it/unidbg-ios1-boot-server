@@ -148,9 +148,9 @@
 | `session-tlb-tag` / `token-tlb-tag` / `x-tt-trace-id` / `x-tt-request-tag` | 链路追踪 |
 
 ### iOS 实测流量（16.0.0 HAR，`mssdk.bytedance.com`）
-> 来源：`src/main/resources/static/docs/har-analysis.json`（iOS 16.0.0 冷启动抓包 147 条）。**注意 iOS 域名是 `mssdk.bytedance.com`，Android 才是 `mssdk.doubao.com`。**
+> 来源：`src/main/resources/static/docs/har-analysis.json`（iOS 16.0.0 冷启动抓包 147 条）及 `2026-12-25 21:04` iOS `16.3.0` 真机新建容器抓包（`doubao163/records.jsonl`）。**勘误（2026-12-26）**：16.0.0 抓包中两个端点均发 `mssdk.bytedance.com`，但 **16.3.0 iOS 真机已拆分为 `/sdi/get_token` 走 `mssdk.bytedance.com`、`/ri/report` 走 `mssdk.doubao.com`**，且两端点均携带完整 `bd-ticket-guard` v3 请求头（不再是「无 ticket-guard」）。
 
-- 端点同 Android：`/ri/report`（5602B 请求体，428ms，200）与 `/sdi/get_token`（1092B 请求体，257ms，200），均 `sigs: 6/6`、带 Cookie、无 dtrait、无 ticket-guard。
+- 端点同 Android：`/ri/report`（16.0.0 5602B / 16.3.0 5330B，200）与 `/sdi/get_token`（16.0.0 1092B / 16.3.0 1076B，200），均 `sigs: 6/6`、带 Cookie；16.3.0 新增 `bd-ticket-guard` v3 头。
 - **请求体 = Protobuf 外层信封 + 内层密文**（内层 `f4` 熵 7.97/7.79，即加密；完整逐字节解析见 `docs/MSSDK_PROTOBUF_ANALYSIS.md`）：
   - 外层字段：`f1=0x40400844`（魔数/版本）、`f2=2`、`f3=2`（仅 sdi/get_token 出现 → 即 `mode=2`；ri/report 省略）、`f4_bytes`（内层密文：ri 5584B / sdi 1072B）、`f5`（`sint64` ZigZag 编码客户端毫秒时间戳，如 `3593585850924 >> 1 = 1796792925462`）。
   - 响应（原始 Protobuf，头标 `text/plain; charset=utf-8`）：`f1=0x40240624`、`f2=2`、`f5=2`（仅 sdi）、`f6_bytes`（16B 对齐密文/令牌块：ri 返回 32B 熵 4.75、sdi 返回 64B 熵 5.71）、`f7`（仅 ri，`sint64` ZigZag 服务端毫秒时间戳 `3593585852640 >> 1 = 1796792926320`，与响应头 `x-tt-timestamp` 仅差 3ms）、`f8`（仅 ri，原始 varint 毫秒时间戳 `1796792927164`）。
@@ -330,3 +330,61 @@ mssdk 共 3 个 API 端点 + 1 个 HTTPDNS，均在 `mssdk.doubao.com`：
    - `odin_tt`（双端均为 160 hex / 80B，按 `doubao.com` / `snssdk.com` 域独立颁发）：既可由业务网关下发（如 iOS HAR `#100` `www.doubao.com/model/api/arithmetics`、`#140` `effect.snssdk.com/effect/api/checkUpdate`），也可由 Passport 链路刷新。
 3. **双端 Passport / TicketGuard 刷新链（镜像对称）**：
    - `POST https://security.snssdk.com/passport/ticket_guard/get_client_cert/`（证书/CSRF 节点）→ 客户端读取 `passport_csrf_token` / `passport_csrf_token_default` 并注入 CSRF 头（iOS：`+[TTAccountCookie csrfTokenInCookie]` `0x1005366e4` + `+[TTAccountNetworkManager addPassportNetRequestFilter]` `0x100682b98`；Android：`il7/k.getCsrfTokenFromCookie()` + `com.bytedance.sdk.account.impl.y.java:761` 注入 `x-tt-passport-csrf-token`）→ `GET /passport/account/info/v2/`（iOS `TTAccountTicketGuard` `0x10034ec24` / `TTAccountSessionXTTToken` `0x101223900`；Android `TokenFactory.java:1036`）触发服务端刷新会话级 `odin_tt` 与 `x-tt-token`。
+
+---
+
+## 9. iOS 16.3.0 新增与全链路实解加密机制补充（2026-12-26 `guest2104` 真机未脱敏实证）
+
+> 基于 `2026-12-25 21:04` 真机新建 Crane 容器完整冷启抓包（`device_id=2319294798814256`、`install_id=2319294798818352`、`uid=1474869868368512`、`user_type=12`）。
+
+### 9.1 勘误：`dtrait` vs `Badger/sinr` 完整分离与精确算法
+
+- **`/service/2/dtrait/`（`a0_...` / `b0_...`）** 与 `CJPayISecEngimaImpl` 无关，实为 `BDInstallDtraitGenerator.m`：`sub_1004D0ACC` 采集 4 个时间特征（`d_m1[8]`、`d_c0[5]`、`d_o0[6]`、`d_b0[2]`），由 `sub_1004D131C` 用标准 `MurmurHash3_x86_32(seed=0)`（高危二次哈希、低危单次哈希）拼成 20B，再在 `sub_1004D2894` 组装为 `[1B ver|type][20B 4×(idx+be32)][1B 0x5F '_'][8B be64 ts]`（共 30B）后用 `dtrait_pk1`/`dtrait_pk2` 做 RSA-2048 PKCS#1 加密（256B）。详见证伪与完整字节表见 `docs/DTRAIT_SINR_ANALYSIS.md` 第 5 节。
+- **`/passport/dtrait/sinr/`（`badger_payload_data`）** 实为 **Badger v3.0**（`HKDF-SHA256 + ChaCha20 (counter=5) + MurmurHash3_x86_32(seed=0x1313abcd)`），并非“红点角标”。真机 `id=839` 已完整解出 1364B JSON 明文，其 `fts["11"]`/`fts["12"]`/`fts["3003"]`/`fts["3004"]`/`fts["3012"]` 与 `device_register` (`mb_time`)、`stats_collect #2` (`d_m1`/`d_c0`/`d_o0`) 纳秒级一致；且真机新容器首次 `sinr` 同样携带 `err.3013="dtrait risk cache empty"`。
+
+### 9.2 Keyhub v2 应用层 Body 端到端加密（位于 `FlowBasicDynamic.framework`，已 100% 逆向并现场实解 `id=875`）
+
+1. **二进制归属（勘误修正）**：此前仅扫描 `16.0.0` 主二进制 `Grace` 得出 0 命中，现已核实 **Keyhub v2（`../../net/tt_net/encrypt/tt_encrypt_key_manager.cc`）与 Heimdallr 均编译在动态库 `Payload/Grace.app/Frameworks/FlowBasicDynamic.framework/FlowBasicDynamic`（179MB）内**（早在 `16.0.0` 即已内嵌，并非 `16.3.0` 才引入，但 `16.3.0` 默认开启对 `/im/chain/*` 与 `/chat/completion` 的 Body 加密）。
+2. **精确加密算法（`cipher_suite = 4097 / 0x1001` 实锤为纯流密码 `ChaCha20`，零 MAC Tag）**：
+   - 密钥对象构造函数 `0x243934` 绑定虚表 `0x9d217f0`：
+     - `vtable[+0x0]`（`0x662df9c`）：整段加解密，直接调用 BoringSSL **`_CRYPTO_chacha_20(out, in, len, key32, nonce12, counter=0)`**；
+     - `vtable[+0x8]`（`0x42bd9c`）：分段流式加解密（加载 `0x848a380` 处标准 IETF 常量 `"expand 32-byte k"`，按字节偏移 `w5 / 64` 算块计数器、`w5 % 64` 对齐块内偏移），用于支持 `/chat/completion` 的 `text/event-stream` SSE 流式分片解密；
+     - 请求头 `x-tt-e-p` 为 12B 随机 Nonce 的 Base64；探针模式（`0x42b0c8..0x42b138`）还会把 5B 字面量 `"hello"` 用 `vtable[+0x0]` 加密后放入 `x-tt-e-h`。
+3. **三级密钥来源与握手参数（`FlowBasicDynamic` 反汇编实锤）**：
+   - **兜底预共享密钥（`type=3`，内部 ID `"504273700a3d721f"`，`0x149fc8`）**：由 `GET tnc3-bjlgy.zijieapi.com/get_domains/v5/`（`id=636`）在 `data.encrypt_config_v1` 中以明文直接下发：
+     - `url`: `"https://keyhub.zijieapi.com/handshake"`、`ver=3`、`enabled=1`、`s_exp=600`、`l_exp=900`、`wildchar_hosts=["api-normal.doubao.com"]`
+     - `bk_k`: `"vcqSP1f9cE+jekl4+a6OghVX2yHJyYuTfHcDLOBXxLI="`（32B Base64 密钥）
+     - `bk_t`: `"MIGOEwdkZWZhdWx0AgUAoTaX0RMQZmFsbGJhY2tmNzY4ZDQ2YQQMPTc7sO+1wUhwrxZkAgIQAQQwLTfB7Z8EGwalfaa9mHPkcjsAvtM890fKuoqI085mSFM7S4Ac52KNiFJb11k6kdazBCBgh3YtBBFZCIqlZd+rmIs/ncfLd9OVIGPfJjBGxEjWzgIEaNKO0Q=="`（`domain="default"`, `key_id="fallbackf768d46a"`）
+   - **握手短期/长期密钥（`type=1` / `type=2`，内部 ID `"6a15c5844fffc436"`，`0x46eb98`）**：
+     - `POST https://keyhub.zijieapi.com/handshake`（`id=872`/`884`/`1025`），请求头带 `x-tt-s-sign`（ECDSA 签名），请求体提交 `version=2`、`app_id="482431"`、`did="2319294798814256"`、`cipher_suites=[4097]`（`0x46e560` 硬编码 `0x1001`）、临时 `secp256r1` 公钥与 32B `random`；服务端返回 `keyhub-server-cert`（`CN=keyhub_root` 签发）、服务端 `secp256r1` 公钥、`random`、`ticket`（`ticket_exp=10800`）、`ticket_long`（`ticket_long_exp=259200`）及 `x-tt-s-cert-sign` / `x-tt-s-sign`。
+     - 响应解析（`0x46f0bc..0x46f300`）：强校验 `cipher_suite == 0x1001 (4097)` 与 `curve == "secp256r1"`，验签后调 `_ECDH_compute_key`（`0x46f214`）算 32B 共享密钥，再用 `_HKDF`（`0x662ea9c → 0x75eddfc`，`EVP_sha256`，`salt = client_random || server_random` 64B）派生两把 32B ChaCha20 密钥：
+       - `info = "4e30514609050cd3"`（`0x46f274`）→ 短期密钥（绑定 `ticket`，`type=1`）
+       - `info = "cab4ac74f61b5835"`（`0x46f2c8`）→ 长期密钥（绑定 `ticket_long`，`type=2`，用于 `id=886`/`899`/`984`/`1022`）
+4. **真机 `id=875`（`/im/chain/recent_conv`）现场双向实解验证（未脱敏）**：
+   - `id=875` 在首次 `/handshake` 生效前触发，请求头 `x-tt-e-t` 与 `id=636` 下发的 `bk_t` 逐字节一致，请求 `x-tt-e-p="Rno3j3e+FJ/ZaUyG"`、响应 `x-tt-e-p="+dKHn22jxy7RaJIV"`；
+   - 使用 `key = Base64Decode("vcqSP1f9cE+jekl4+a6OghVX2yHJyYuTfHcDLOBXxLI=")` + `ChaCha20(counter=0)` 现场双向 100% 解出明文：
+     - **上行 512B 密文 → 512B 明文 JSON**：`{"uplink_body":{"pull_recent_conv_chain_uplink_body":{"option":{"exclude_archive":false,"lazy_load_strategy":0,"only_archive":false},"coco_only":false,"limit_conv_version":0,"api_version":1,"limit":10,"direction":3,"conv_version":0,"message_count_per_conv":5,"need_bot":true}},"cmd":3200,"version":"1","sequence_id":"b5dce359-b241-4a4f-bbcd-38f71b13e0e2"}`
+     - **下行 242B 密文 → 242B GZIP → 338B 明文 JSON**：`{"cmd":3200,"sequence_id":"b5dce359-b241-4a4f-bbcd-38f71b13e0e2","downlink_body":{"pull_recent_conv_chain_downlink_body":{"messages":[],"next_conv_version":"0","first_conv_version":"0","has_more":false,"cells":[],"user_id":"1474869868368512","extra":{"extra":{}}}},"version":"1","status_code":0,"status_desc":"OK","ext":{"tt_stable":"1"}}`
+   - （对照：冷启早期 `id=577` 在 `id=636` 下发 `encrypt_config_v1` 之前发起 `/im/chain/recent_conv`，上行与下行均为明文 JSON，仅响应头带 `x-tt-e-b: 1` 提示支持加密；后续 `id=886`/`899`/`984`/`1022` 切换为 `id=872`/`884` 握手协商的 `ticket_long` 密钥——静态核验 `FlowBasicDynamic` 于 `0x46e100` 调 `_EC_KEY_new_by_curve_name(secp256r1)`、`0x46e114` 调 BoringSSL CSPRNG `_EC_KEY_generate_key` 生成一次性临时私钥并仅驻留内存，服务端封装 `x-tt-e-t[5]`（48B `wrapped_session_key`）的主密钥 `a3e3317d633bf9b4` 亦仅存于后端，故对离线抓包 `id=886`/`899`/`984`/`1022` 具备完整 **NIST P-256 ECDH 前向保密（PFS）**，密码学上不可离线解密，仅可在运行时 Hook `_HKDF`（`0x46f27c`/`0x46f2d0`）或 `_CRYPTO_chacha_20`（`0x662e038`）取得明文。）
+5. **业务加密头与 `x-tt-e-t` 结构**：覆盖 `/im/chain/recent_conv`（`id=875`/`984`）、`/im/chain/single`（`id=886`/`899`）与 `/chat/completion`（`id=1022`，请求体 `4730B` 熵 `7.96` → SSE 响应流 `9406B` 熵 `7.98`）：
+   - `x-tt-e-b: 1`：开启 Body 加密标记（请求与响应均带）；
+   - `x-tt-e-p`：12B Base64 ChaCha20 Nonce（请求与响应各自独立，如 `id=1022` 请求 `pNJPZzL3nz45Ifzs`、响应 `oGinHxLM5JVULk66`）；
+   - `x-tt-e-t`：143–145B Base64 编码的 **ASN.1 DER `SEQUENCE`** Ticket，包含 8 字段：`[0] PrintableString domain ("doubao"/"default")`、`[1] INTEGER expire_ts (issued+259200s)`、`[2] PrintableString key_id ("a3e3317d633bf9b4"/"fallbackf768d46a")`、`[3] OCTET_STRING(12B) ticket_nonce`、`[4] INTEGER cipher_suite (4097)`、`[5] OCTET_STRING(48B) wrapped_session_key`、`[6] OCTET_STRING(32B) binding_digest`、`[7] INTEGER issued_ts`。
+
+### 9.3 其他全链路加密报文实解汇总
+
+- **`BDTuring` 验证码配置（`id=542` `POST vcs.zijieapi.com/vc/setting`，`tt-data=g`）——已 100% 逆向并现场解出 8726B 明文**：
+  - 静态定位到 `-[BDTuringSettings aes256gcmDecryptedResponse:withKeySeed:andIvSeed:]`（`0x100a339c4`）、`keyFromSeed:`（`0x100a33cb8`，调 `btd_sha256String` → `dataWithHexString:`）与 `ivFromSeed:`（`0x100a33dbc`，调 `btd_md5String` → `dataWithHexString:` → `subdataWithRange:{0,12}`）。
+  - 精确解密算法：`AES-256-GCM(key=SHA256(req.key), iv=MD5(req.iv)[:12], tag=tail16, aad=empty)` + `GZIP` 解压。
+  - `id=542` 未脱敏实解参数：`req.key="88358E8F-820B-4493-AAC9-306209B4"` → `key=837f575484599da5e6acd0f873f320783d07402a2d87bdd8f5491792d713a2ea`；`req.iv="F8CBE83E-A38"` → `iv=72d61333b4a23ea7ffacd9fa`；2459B 密文 → 8726B JSON 明文（`common.host.cn="https://vcs.zijieapi.com/"`、`popup_url.cn="https://rmc.bytedance.com/verifycenter/normal-popup"`、`h5_verify_acc_switch=1`、`h5_verify_gyro_switch=1`、`sensor_update_interval=0.05`、`sec_mode=1` 等验证码策略）。
+- **`Heimdallr` 监控批量上报（`id=616`/`710`/`737`/`879`/`1073` `POST mon.{zijieapi,doubao}.com/monitor/collect/batch/`）——已 100% 逆向并全解双向明文**：
+  - 上行：`TTEncrypt v16 (tc) + gzip` 封装的 Hermas JSON（`settings_params` + `list[]`）。
+  - 下行：`FlowBasicDynamic` 内 `+[HeimdallrUtilities payloadWithDecryptData:withKey:iv:]`（`0x3668f0`）+ `-[NSData HMDAES128Operation:key:iv:]`（`0x37b048`）+ `+[HeimdallrUtilities removeDollarPadding:]`（`0x2fb6fc`）：取 **HTTP 响应头 `ran`**（16B ASCII，本次 5 条均为 `yuNttCSojTyxZods`）作密钥，对响应 JSON `data`（Base64 → 400B）做 **`AES-128-ECB` 无标准填充解密**并剥离尾部 `'$'`（`0x24`，12~16B）即得完整 JSON 明文（`id=616/710/879/1073` 为 `message="success"` + `downgrade_rule`，`id=737` 为 `message="drop data", is_crash=1, success_count=-1`，详录见 `docs/APPLOG_PROTOCOL_ANALYSIS.md` 第 9.3 节）。
+- **`stats_collect`（`id=544`/`768`）三层嵌套**：外层 `TTEncrypt v16 (74 63 05 10 00 00)` → `gzip` → `Base64(Sword 外层 ac 00 14 00)` → 内层 `header` 与 `data.{d_m1, d_c0, d_o0}` 各自再包一层 `Sword`；响应 `data` 为 `Sword(RESPONSE)`。
+- **`log_settings`（`id=605`）与全部 29 批 `app_log`（`id=621..1147`）响应加密**：请求明文自带 32B `key`（`31976E04-3F5E-4A64-9A86-8A9F188E`）与 16B `iv`（`B725EF3A-F778-40`），响应体为 `AES-256-CBC(PKCS7(gzip(json)))`；28 条非空 `app_log` 响应均已 100% 解出游客匿名档案 `{"magic_tag":"ss_app_log","message":"success","server_time":...,"uid":1474869868368512,"user_is_auth":0,"user_is_login":0,"user_type":12}`。
+- **`location/info/`（`id=709`/`869`/`1004`）**：请求 `locinfo` 与响应 `data` 均为 `Base64 + 全字节 XOR 0x9d`；真机抓包中如实上报 `is_vpn=true, is_proxy=true` 仍正常通过游客对话。
+- **关键凭据原始字节核验（未脱敏）**：
+  - `device_token`（`id=556`，125 字符 Base32 → 78B）：`000152171e3c5558a9f7290f4129e93afb8bfe4fe818067361aefa8a62af83b57c15217fdbec1d8e966d4fce8ba2923e899cd3ad6e557f47a157fc1ddf43b2f297739df47f7bab92e3bc2e792d83`（前 2B 版本头 `00 01` + 76B 载荷）；
+  - `klink_egdi`（`id=556`，56 字符 Base64URL → 42B）：`00024872d7ee2b3e79eb0338617ce94812d72b7f15f993afad92e98ecf0cf42a268bdd675d7bdc0d51da`（前 2B `00 02`）；
+  - `bd-ticket-guard-sec-ts`（`id=589`，去 `#` 后 Base64 → 45B）：`4945d704cbeecbab5d141b4c22b323d1e32d29ebb0165ae83d4ee2fdbb63619bf51b6c39fd76abb8f6336c667a`；
+- **AppAttest 在新容器游客冷启中的实态**：`-[TTAccountTicketGuard requestAttestKeyTsSign:]`（`0x11259e4cc`）对应的 `/passport/ticket_guard/get_attestkey/` 在整个新建容器游客会话中调用 **0 次**；`get_client_cert`（`id=574`）提交的 502B 请求体为纯标准 P-256 X.509 v1 CSR（`Attributes: (none)`，无 AppAttest 扩展）；且全部 29 批 `app_log` 实锤本地 5 次 App Attest 均以 `com.apple.devicecheck.error错误3` 失败告终。

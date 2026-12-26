@@ -1,0 +1,2003 @@
+#!/usr/bin/env python3
+"""
+豆包 16.0.0 完整端到端流程（首次打开 -> 对话结束）
+
+对齐真机抓包 api-normal.doubao.com_2026_12_09_13_09_33.har：
+1. 设备注册 (/service/2/device_register/, tt_data=a + ttEncrypt + 原始字节签名；或加载已有有效设备文件)
+2. 日志配置与埋点上报 (/service/2/log_settings/, /service/2/app_alert_check/, /service/2/app_log/,
+   /service/3/device_sdk/stats_collect/ @ log.snssdk.com)
+3. 配置与风控策略拉取 (settings-api.doubao.com, abtest-ch.snssdk.com, security.snssdk.com)
+4. 16.0.0 核心启动模块 (/alice/user/launch/core, /alice/basic/launch, /alice/im/launch, /alice/audio/launch)
+5. 创意与用户配置预热 (/alice/user/config/pull, /creativity/new_user_landing)
+6. 完整会话闭环 (via DouBaoChat: bot_list -> conversation/main -> info -> chain/single -> in_out进房
+   -> /chat/completion SSE 流式解析 -> thinkmode_memory_report -> in_out离场 -> mark_conv_read -> recent_conv)
+"""
+
+import argparse
+import base64
+import gzip
+import json
+import os
+import random
+import requests
+import secrets
+import string
+import time
+import urllib.parse
+import uuid
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+from doubao_chat_complete import DouBaoChat, SSEResult
+from doubao_device_manager import DEFAULT_BASE_URL, V16_BUILD_META, DouBaoDevice, resolve_proxy
+
+APP_LOG_BASE_URL = "https://log.doubao.com"
+STATS_COLLECT_BASE_URL = "https://log.snssdk.com"
+# stats_collect 在 app_log 49 个通用 Query 参数基础上额外携带的 10 个参数（对齐 HAR #43）
+STATS_COLLECT_EXTRA_PARAMS = {
+    "ecom_sdk_version": "45500",
+    "gamecp_sdk_version": "3730",
+    "live_request_from_jsb": "1",
+    "live_sdk_version": "12010001",
+    "need_personal_recommend": "1",
+    "webcast_app_id": "482431",
+    "webcast_appid": "482431",
+    "webcast_gps_access": "2",
+    "webcast_language": "zh",
+    "webcast_sdk_version": "3731",
+}
+APP_LOG_APP_VERSION = "16.0.0.47"
+APP_LOG_VERSION_MINOR = "16000047"
+DEFAULT_IDFA = "00000000-0000-0000-0000-000000000000"
+
+# stats_collect 的请求体并不是 JSON：真机发送 gzip(base64(BDInstall dtrait 二进制帧))。
+# 在本工程尚未实现原生 dtrait 帧生成前，用 HAR #43 导出的帧作为引导（服务端只校验帧格式，
+# 不校验帧内设备身份，返回的 response.data 是加密的 GF 采集配置）。
+STATS_COLLECT_DTRAIT_FRAME_FILE = Path(__file__).resolve().parent.parent / "data/captured/stats_collect_dtrait_b64.txt"
+# HAR #46 fetch_config=true 阶段的 Sword 帧（836B 原二进制帧的 base64）。帧内不含
+# device_id 等明文标识（swordData 加密信封），与 #43 静态帧相比无老设备明文指纹，
+# 故两段式第一段可直接复用作 fetch_config 引导；第二段仍无原生 Sword 生成器。
+STATS_COLLECT_FETCH_CONFIG_FILE = (
+    Path(__file__).resolve().parent.parent / "data/captured/stats_collect_fetch_config_b64.txt"
+)
+
+
+def load_stats_collect_dtrait_body() -> Optional[str]:
+    """读取 stats_collect 引导用 dtrait 帧（base64 文本），可用环境变量覆盖路径。"""
+    path = Path(os.environ.get("STATS_COLLECT_DTRAIT_FILE") or STATS_COLLECT_DTRAIT_FRAME_FILE)
+    try:
+        text = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return text or None
+
+
+def load_stats_collect_fetch_config_body() -> Optional[str]:
+    """读取 stats_collect 第一段 fetch_config=true 的 Sword 帧（HAR #46 导出）。"""
+    path = Path(
+        os.environ.get("STATS_COLLECT_FETCH_CONFIG_FILE") or STATS_COLLECT_FETCH_CONFIG_FILE
+    )
+    try:
+        text = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return text or None
+
+
+def random_ascii(length: int) -> str:
+    """生成指定长度的 ASCII 随机串。"""
+    alphabet = string.ascii_letters + string.digits
+    return "".join(secrets.choice(alphabet) for _ in range(length))
+
+
+def new_tracker_key_iv() -> Tuple[str, str]:
+    """按 iOS BDTrackerConfigHolder init (0x1001d09f4-0x1001d0a80) 生成进程级 key/iv。
+
+    Grace 16.0.0 实际调用 [[NSUUID UUID] UUIDString] 分别截取前 32 位与前 16 位
+    （带连字符大写 UUID），并在单次进程生命周期内由 log_settings 与全部 app_log 复用。
+    """
+    return str(uuid.uuid4()).upper()[:32], str(uuid.uuid4()).upper()[:16]
+
+
+def decrypt_app_log_response(resp: Any, key: str, iv: str) -> Dict[str, Any]:
+    """解密 log_settings / app_log 响应：AES-256-CBC(PKCS#7) + 可选 GZIP + JSON。"""
+    raw = resp.content or b""
+    if not raw:
+        raise ValueError("响应体为空")
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        pass
+
+    try:
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    except ImportError as exc:  # pragma: no cover - 环境依赖
+        raise RuntimeError("响应解密需要 cryptography：pip install cryptography") from exc
+
+    key_bytes, iv_bytes = key.encode("ascii"), iv.encode("ascii")
+    if len(key_bytes) != 32 or len(iv_bytes) != 16:
+        raise ValueError(f"非法 key/iv 长度: key={len(key_bytes)}, iv={len(iv_bytes)}")
+    decryptor = Cipher(algorithms.AES(key_bytes), modes.CBC(iv_bytes)).decryptor()
+    plain = decryptor.update(raw) + decryptor.finalize()
+    pad = plain[-1]
+    if 1 <= pad <= 16 and plain.endswith(bytes([pad]) * pad):
+        plain = plain[:-pad]
+    if plain[:2] == b"\x1f\x8b":
+        plain = gzip.decompress(plain)
+    return json.loads(plain.decode("utf-8"))
+
+
+class DouBaoFullFlow:
+    """豆包 16.0.0 从首次打开到对话结束的完整流程。"""
+
+    def __init__(
+        self,
+        sign_service: str = "http://127.0.0.1:9999",
+        device_file: Optional[str] = None,
+        base_url: str = DEFAULT_BASE_URL,
+        proxy: Optional[str] = None,
+        allow_static_stats_collect_frame: bool = False,
+        stats_collect_delay_seconds: Optional[float] = None,
+    ):
+        self.sign_service = sign_service
+        self.device_file = device_file
+        self.base_url = base_url.rstrip("/")
+        self._proxy = proxy
+        # stats_collect 下发的加密 GF 采集配置（base64），供 dtrait 生成使用
+        self._stats_collect_gf_config: Optional[str] = None
+        # 是否允许在缺少原生 Sword 帧时回退 HAR #43 静态引导帧（注意：静态帧内含老设备指纹）
+        # P1-7：默认关闭，仅在显式开启时才允许老设备静态帧回退。
+        self.allow_static_stats_collect_frame = allow_static_stats_collect_frame
+        # stats_collect 第一段响应 data 里的 delay_sec（第二段前等待秒数，默认 10）
+        self._stats_collect_delay_sec: float = 10.0
+        # 构造参数显式传入时覆盖服务端 delay_sec（便于测试/提速；None 表示使用服务端值）
+        self.stats_collect_delay_seconds = stats_collect_delay_seconds
+        # 最近一次 run_full_flow / step5 的会话结果（供分享步骤复用，避免重复对话）
+        self.last_sse_result: Optional[SSEResult] = None
+        self.last_chat: Optional[DouBaoChat] = None
+        self.last_mssdk_result: Optional[Dict[str, Any]] = None
+        # 单一编排入口各步骤结果（test_new_device_full_chain 写报告用）
+        self.step_results: Dict[str, bool] = {}
+
+        if device_file:
+            self.device = DouBaoDevice(device_file=device_file, sign_service=sign_service, base_url=base_url, proxy=proxy)
+        else:
+            # 对齐 iOS BDInstall registerDeviceWithCompletionHandler (0x1003889a8-0x100388a2c)：
+            # 全新设备注册前 device_id / install_id 为空串，绝不预造随机假 ID。
+            self.device = DouBaoDevice(
+                sign_service=sign_service,
+                base_url=base_url,
+                proxy=proxy,
+                device_info={},
+            )
+        # 本进程是否为全新设备冷启动：无设备文件或设备文件内无 device_id（见 step1_device_register）。
+        # 决定 /alice/user/launch/core 的 is_first_*_cold_start 与首包事件数。
+        self._is_fresh_device: bool = not bool(device_file and self.device.device_id)
+        # 提前固定本设备的 vendor_id / cdid / mb_time，保证 device_register 与后续日志一致
+        if not self.device.device_info.get("vendor_id"):
+            if self.device.device_id:
+                self.device.device_info["vendor_id"] = str(
+                    uuid.uuid5(uuid.NAMESPACE_URL, f"doubao-vendor-{self.device.device_id}")
+                ).upper()
+            else:
+                self.device.device_info["vendor_id"] = str(uuid.uuid4()).upper()
+        if not self.device.device_info.get("cdid"):
+            if self.device.device_id:
+                self.device.device_info["cdid"] = str(
+                    uuid.uuid5(uuid.NAMESPACE_URL, f"doubao-cdid-{self.device.device_id}")
+                ).upper()
+            else:
+                self.device.device_info["cdid"] = str(uuid.uuid4()).upper()
+        if not self.device.device_info.get("mb_time"):
+            # 对齐 +[BDInstallAxtraLT getMB0] (0x10038a468)：读取 MCMeta.plist 的固定历史时间戳
+            past_offset = random.uniform(30 * 86400, 300 * 86400)
+            self.device.device_info["mb_time"] = f"{time.time() - past_offset:.6f}"
+        # 进程级 BDTracker AES-256-CBC key/iv（HAR 17/17 复用同一对 UUID 截断串）
+        self._tracker_key, self._tracker_iv = new_tracker_key_iv()
+        self._session_id: str = str(uuid.uuid4()).upper()
+        self._server_time: int = int(time.time())
+        self._app_log_batch_count: int = 0
+        self._launch_monotonic: float = time.monotonic()
+        # 对齐 iOS -[BDTrackerConfigHolder globalIncreaseIdentifier] (0x1001e30f4, 模 1_000_000)：
+        # tea_event_index = sessionIndex + inSessionIdx * 1_000_000 + persistedGlobalIdx
+        self._session_event_idx: int = 0
+        self._persisted_event_idx: int = int(self.device.device_info.get("tea_persisted_event_index") or 0)
+        self._session_index: int = int(self.device.device_info.get("tea_session_index") or 0)
+
+    def _next_tea_event_index(self) -> int:
+        in_session = self._session_event_idx
+        self._session_event_idx = (in_session + 1) % 1_000_000
+        persisted = (self._persisted_event_idx + 1) % 1_000_000
+        self._persisted_event_idx = persisted
+        self.device.device_info["tea_persisted_event_index"] = persisted
+        return self._session_index + in_session * 1_000_000 + persisted
+
+    def app_log_mb_time(self) -> str:
+        """设备级固定 mb_time（MCMeta.plist 时间戳，注册/配置/埋点全程不变）。"""
+        return str(self.device.device_info["mb_time"])
+
+    def _sync_device_timing(self, force: bool = False) -> None:
+        """把设备时间上下文同步到签名服（device_manager 契约，缺失时静默兜底）。"""
+        ensure = getattr(self.device, "ensure_timing_context", None)
+        if callable(ensure):
+            try:
+                ensure()
+            except Exception as exc:
+                print(f"  ⚠️ ensure_timing_context 异常（继续流程）: {exc}")
+        sync = getattr(self.device, "sync_timing_to_sign_service", None)
+        if callable(sync):
+            try:
+                sync(force=force)
+            except TypeError:
+                try:
+                    sync()
+                except Exception:
+                    pass
+            except Exception as exc:
+                print(f"  ⚠️ sync_timing_to_sign_service 异常（继续流程）: {exc}")
+
+    def _remember_encrypted_dtrait(self, encrypted_dtrait: str) -> None:
+        """持久化 encrypted_dtrait（优先 device.remember_encrypted_dtrait，缺失则写 device_info）。"""
+        remember = getattr(self.device, "remember_encrypted_dtrait", None)
+        if callable(remember):
+            try:
+                remember(encrypted_dtrait)
+                return
+            except Exception as exc:
+                print(f"     ⚠️ remember_encrypted_dtrait 异常（回退写 device_info）: {exc}")
+        try:
+            setattr(self.device, "encrypted_dtrait", encrypted_dtrait)
+        except Exception:
+            pass
+        try:
+            self.device.device_info["encrypted_dtrait"] = encrypted_dtrait
+        except Exception:
+            pass
+
+    def step1_device_register(self) -> bool:
+        """步骤 1/5: 设备注册（16.0.0 api-normal.doubao.com + tt_data=a + 原始密文字节签名）。"""
+        print("\n" + "=" * 80)
+        print("[步骤 1/5] 设备注册 (/service/2/device_register/)")
+        print("=" * 80)
+
+        if self.device_file and self.device.device_id and self.device.device_token:
+            print(f"✓ 复用已有设备文件: device_id={self.device.device_id}, install_id={self.device.install_id}")
+            self._is_fresh_device = False
+            return True
+
+        # 全新冷注册：标记 x-ss-cookie 早期阶段（注册响应即下发 odin_tt 时，
+        # log_settings/app_alert_check/batch#1 仍走 install_id; odin_tt_v2; ttreq）。
+        self.device.xss_early_stage = True
+        self.device.device_info["xss_early_stage"] = True
+        self._is_fresh_device = True
+
+        info = self.device.device_info
+        user_agent = (
+            f"Grace {V16_BUILD_META['app_version']} rv:{V16_BUILD_META['build_number']} "
+            f"(iPhone; iOS {self.device.os_version}; zh_CN) Cronet"
+        )
+        register_open_method = str(info.get("open_method") or "app_icon")
+        register_header: Dict[str, Any] = {
+            "sdk_version": "1.12.8-alpha.22-doubao",
+            "aid": V16_BUILD_META["aid"],
+            "tz_offset": 28800,
+            "os_version": self.device.os_version,
+            "app_region": "CNY",
+            "timezone": 8,
+            "app_version": APP_LOG_APP_VERSION,
+            "device_model": self.device.device_type,
+            "appName": V16_BUILD_META["app_name"],
+            "custom": self.app_log_custom(
+                open_method=register_open_method,
+                network_quality=5,
+                with_country=False,
+                bool_flags=True,
+            ),
+            "access": "WIFI",
+            "local_tz_name": "Asia/Shanghai",
+            "os": "iOS",
+            "resolution": self.app_log_resolution(),
+            "app_language": "zh",
+            "package": "com.bot.doubao",
+            "tz_name": "Asia/Shanghai",
+            "region": "CN",
+            "channel": V16_BUILD_META["channel"],
+            "display_name": "豆包",
+            "vendor_id": self.app_log_vendor_id(),
+            "cdid": self.app_log_cdid(),
+            "device_token": self.device.device_token or "",
+            "is_upgrade_user": False,
+            "idfa": str(info.get("idfa") or DEFAULT_IDFA),
+            "hardware_model": str(info.get("hardware_model") or "D53gAP"),
+            "device_platform": "iphone",
+            "user_agent": user_agent,
+            "mb_time": self.app_log_mb_time(),
+            "model_display_name": str(info.get("model_display_name") or self.device.device_type),
+        }
+        # 对齐 +[BDInstallNetworkUtility onTheFlyParameter] (0x100389764-0x100389878)：
+        # device_id / install_id / klink_egdi / old_did 仅在非空时写入（全新设备均省略）；
+        # device_token 必传（为空时传 ""）。
+        if self.device.device_id:
+            register_header["device_id"] = self.device.device_id
+        if self.device.install_id:
+            register_header["install_id"] = self.device.install_id
+        if info.get("old_did"):
+            register_header["old_did"] = str(info["old_did"])
+        if self.device.klink_egdi:
+            register_header["klink_egdi"] = self.device.klink_egdi
+        body = {
+            "magic_tag": "ss_app_log",
+            "header": register_header,
+        }
+
+        reg_btg_headers = self.device.build_bd_ticket_guard_headers(
+            path="/service/2/device_register/",
+            include_cert=False,
+            use_local_ree_v3=True,
+        )
+        resp = self.device.call_api(
+            method="POST",
+            url="/service/2/device_register/",
+            params={"tt_data": "a", "is_activated": "0"},
+            body=body,
+            need_tc_encrypt=True,
+            device_register=True,
+            extra_headers=reg_btg_headers or None,
+        )
+
+        if resp.status_code != 200:
+            print(f"❌ device_register 失败: HTTP {resp.status_code}")
+            return False
+
+        data = resp.json()
+        new_did = str(data.get("device_id", 0) or 0)
+        new_iid = str(data.get("install_id", 0) or 0)
+        new_token = str(data.get("device_token", "") or "")
+        new_klink_egdi = str(data.get("klink_egdi", "") or "")
+        if new_did != "0":
+            self.device.device_id = new_did
+            self.device.device_info["device_id"] = new_did
+        if new_iid != "0":
+            self.device.install_id = new_iid
+            self.device.device_info["install_id"] = new_iid
+        if new_token:
+            self.device.device_token = new_token
+            self.device.device_info["device_token"] = new_token
+        if new_klink_egdi:
+            self.device.klink_egdi = new_klink_egdi
+            self.device.device_info["klink_egdi"] = new_klink_egdi
+        if data.get("dtrait_pk1"):
+            self.device.dtrait_pk1 = str(data["dtrait_pk1"])
+            self.device.device_info["dtrait_pk1"] = self.device.dtrait_pk1
+        if data.get("dtrait_pk2"):
+            self.device.dtrait_pk2 = str(data["dtrait_pk2"])
+            self.device.device_info["dtrait_pk2"] = self.device.dtrait_pk2
+        for meta_key in ("new_user", "bind_dtrait", "dtrait_version", "dtrait_pk1_version", "dtrait_pk2_version"):
+            if meta_key in data:
+                self.device.device_info[meta_key] = data[meta_key]
+
+        print(
+            f"  device_id={new_did}, install_id={new_iid}, has_token={bool(new_token)}, "
+            f"has_klink_egdi={bool(new_klink_egdi)}, has_dtrait_pk={bool(self.device.dtrait_pk1)}, "
+            f"new_user={data.get('new_user')}, bind_dtrait={data.get('bind_dtrait')}, "
+            f"dtrait_version={data.get('dtrait_version')}"
+        )
+        if new_did == "0":
+            print("  ⚠️ 服务端返回 device_id=0（16.0.0 冷注册需 tc 协议帧；建议通过 --device-file 传入有效设备态）")
+        # 设备注册成功后立即走 bd-ticket-guard v3 证书签发（get_client_cert）：
+        # 拿到 server_cert / server_cert_sn（十进制），后续 get_sec_ts / sinr 的 v3 头才可用。
+        try:
+            self.device.fetch_ticket_guard_client_cert()
+        except Exception as exc:
+            print(f"  ⚠️ get_client_cert 异常（继续流程）: {exc}")
+        # 紧接 get_client_cert 立刻取 sec-ts（真机时序 +8.0s），后续请求即可带 static-sign
+        try:
+            if not getattr(self.device, "badger_sec_ts", ""):
+                from doubao_chat_complete import DouBaoChat
+                DouBaoChat(self.device).fetch_sec_ts()
+        except Exception as exc:
+            print(f"  ⚠️ 前置 get_sec_ts 异常（继续流程）: {exc}")
+        # 真机时序：get_sec_ts 之后紧接 GET /passport/account/info/v2/（游客态回 error_code=13 属正常）
+        try:
+            acc_hdrs = self.device.build_bd_ticket_guard_headers(
+                path="/passport/account/info/v2/",
+                include_cert=True,
+                use_local_ree_v3=True,
+            )
+            r_acc = self.device.call_api(
+                method="GET",
+                url="/passport/account/info/v2/",
+                log_service=True,
+                extra_headers=acc_hdrs or None,
+            )
+            print(f"  {'✓' if r_acc.status_code == 200 else '⚠️'} GET /passport/account/info/v2/ -> HTTP {r_acc.status_code}")
+        except Exception as exc:
+            print(f"  ⚠️ account/info/v2 异常（继续流程）: {exc}")
+        return True
+
+    def app_log_vendor_id(self) -> str:
+        """vendor_id：设备文件/注册前固定值优先，否则按 device_id 稳定派生。"""
+        info = self.device.device_info
+        return str(
+            info.get("vendor_id")
+            or uuid.uuid5(uuid.NAMESPACE_URL, f"doubao-vendor-{self.device.device_id}")
+        ).upper()
+
+    def app_log_cdid(self) -> str:
+        """cdid：设备文件/注册前固定值优先，否则按 device_id 稳定派生。"""
+        info = self.device.device_info
+        return str(
+            info.get("cdid")
+            or uuid.uuid5(uuid.NAMESPACE_URL, f"doubao-cdid-{self.device.device_id}")
+        ).upper()
+
+    def app_log_resolution(self) -> str:
+        """物理分辨率（像素），对齐 HAR header.resolution；默认按 3x 从点坐标换算。"""
+        info = self.device.device_info
+        if info.get("resolution"):
+            return str(info["resolution"])
+        try:
+            width = int(round(float(self.device.screen_width) * 3))
+            height = int(round(float(self.device.screen_height) * 3))
+            return f"{width}*{height}"
+        except (TypeError, ValueError):
+            return "1170*2532"
+
+    def app_log_custom(
+        self,
+        open_method: str,
+        network_quality: int,
+        with_country: bool,
+        bool_flags: bool = False,
+    ) -> Dict[str, Any]:
+        """构建 header.custom（对齐 HAR #146 布尔字段与 #141/#114 整数字段差异）。"""
+        flag_zero: Any = False if bool_flags else 0
+        custom = {
+            "aid": V16_BUILD_META["aid"],
+            "dora_series_no": "none",
+            "update_version_code": int(V16_BUILD_META["update_version_code"]),
+            "open_method": open_method,
+            "group_id": "0",
+            "tenant_id": "",
+            "is_minor_mode": flag_zero,
+            "app_version_minor": V16_BUILD_META["app_version"],
+            "app_language": "zh",
+            "is_push": 0,
+            "flow_app_variant": V16_BUILD_META["flow_app_variant"],
+            "system_language_detail": "zh-CN",
+            "network_quality": network_quality,
+            "dora_e_FW_version": "none",
+            "is_screen_reader_enabled": flag_zero,
+            "dora_g_proprietary_protocol": "none",
+            "dora_g_series_no": "none",
+            "subs_status": "free",
+            "mcc_mnc": "",
+            "rule_id": "0",
+            "dora_e_series_no": "none",
+            "carrier_region": "",
+            "dora_FW_version": "none",
+            "dora_proprietary_protocol": "none",
+            "push_content_type": "default",
+            "if_subscribed": "0",
+            "sim_region": "",
+            "dora_g_FW_version": "none",
+            "dora_e_proprietary_protocol": "none",
+        }
+        if with_country:
+            custom["country"] = "CN"
+        return custom
+
+    def app_log_header(
+        self,
+        open_method: str,
+        network_quality: int,
+        request_from: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """构建 log_settings / app_log 的 header（对齐 16.0.0 HAR #141 / #114）。"""
+        info = self.device.device_info
+        user_agent = (
+            f"Grace {V16_BUILD_META['app_version']} rv:{V16_BUILD_META['build_number']} "
+            f"(iPhone; iOS {self.device.os_version}; zh_CN) Cronet"
+        )
+        header = {
+            "sdk_version": 21400,
+            "aid": V16_BUILD_META["aid"],
+            "tz_offset": 28800,
+            "app_name": V16_BUILD_META["app_name"],
+            "os_version": self.device.os_version,
+            "app_region": "CNY",
+            "timezone": 8,
+            "app_version": APP_LOG_APP_VERSION,
+            "device_model": self.device.device_type,
+            "appName": V16_BUILD_META["app_name"],
+            "custom": self.app_log_custom(open_method, network_quality, with_country=request_from is not None),
+            "klink_egdi": self.device.klink_egdi,
+            "app_version_minor": APP_LOG_VERSION_MINOR,
+            "device_token": self.device.device_token,
+            "access": "WIFI",
+            "local_tz_name": "Asia/Shanghai",
+            "os": "iOS",
+            "resolution": self.app_log_resolution(),
+            "device_id": self.device.device_id,
+            "app_language": "zh",
+            "package": "com.bot.doubao",
+            "tz_name": "Asia/Shanghai",
+            "region": "CN",
+            "channel": V16_BUILD_META["channel"],
+            "display_name": "豆包",
+            "vendor_id": self.app_log_vendor_id(),
+            "install_id": self.device.install_id,
+            "cdid": self.app_log_cdid(),
+            "is_upgrade_user": 0,
+            "idfa": str(info.get("idfa") or DEFAULT_IDFA),
+            "hardware_model": str(info.get("hardware_model") or "D53gAP"),
+            "device_platform": "iphone",
+            "user_agent": user_agent,
+            "mb_time": self.app_log_mb_time(),
+            "model_display_name": str(info.get("model_display_name") or self.device.device_type),
+        }
+        # 对齐 APK ona/v.java:707 与 IPA kBDInstallOldDidKeychainService：仅存在历史 old_did 时才写入
+        if info.get("old_did"):
+            header["old_did"] = str(info["old_did"])
+        if request_from is not None:
+            header["request_from"] = request_from
+        return header
+
+    def _current_tracker_uid(self) -> int:
+        """当前埋点 uid：已登录用 device.uid，否则优先回填 app_log 响应下发的游客 uid。"""
+        if self.device.uid.isdigit():
+            return int(self.device.uid)
+        guest_uid = self.device.device_info.get("tracker_guest_uid")
+        if guest_uid and str(guest_uid).isdigit() and int(guest_uid) > 0:
+            return int(guest_uid)
+        return 0
+
+    def _build_event_v3(
+        self,
+        event_name: str,
+        extra_params: Dict[str, Any],
+        now: float,
+        open_method: str,
+    ) -> Dict[str, Any]:
+        """构建对齐 HAR 16.0.0 的 event_v3 单条事件（复用进程 session_id 与游客 uid）。"""
+        local_time_ms = int(now * 1000)
+        event_index = self._next_tea_event_index()
+        user_is_login = int(self.device.user_is_login or 0)
+        uid_value = self._current_tracker_uid()
+        is_tourist_mode = 0 if user_is_login else 1
+        ab_sdk_version = str(self.device.device_info.get("ab_sdk_version") or "")
+        datetime_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now))
+        params: Dict[str, Any] = {
+            "tea_event_index": event_index,
+            "group_id": "0",
+            "open_method": open_method,
+            "is_background": 0,
+            "is_tourist_mode": is_tourist_mode,
+            "is_push": 0,
+            "dark_mode": "0",
+            "push_content_type": "default",
+            "rule_id": "0",
+            "local_time_ms": local_time_ms,
+            "env": "online",
+            "text_size": "standard",
+            "nt": 4,
+        }
+        params.update(extra_params)
+        return {
+            "tea_event_index": event_index,
+            "session_id": self._session_id,
+            "flow_process_id": int(V16_BUILD_META["flow_process_id"]),
+            "params": params,
+            "user_id": uid_value if user_is_login else 0,
+            "nt": 4,
+            "flow_git_commit_id": V16_BUILD_META["flow_git_commit_id"],
+            "enterprise_mode": "0",
+            "flow_build_job_id": V16_BUILD_META["flow_build_job_id"],
+            "flow_process_name": V16_BUILD_META["flow_process_name"],
+            "network_quality": 6,
+            "datetime": datetime_str,
+            "event": event_name,
+            "is_minor_mode": 0,
+            "user_is_login": user_is_login,
+            "update_version_code": int(V16_BUILD_META["update_version_code"]),
+            "uid": uid_value,
+            "user_type": 12,
+            "user_is_auth": 1 if user_is_login else 0,
+            "local_time_ms": local_time_ms,
+            "ab_sdk_version": ab_sdk_version,
+            "tenant_id": "",
+        }
+
+    def send_app_log_batch(
+        self,
+        events: Optional[List[Dict[str, Any]]] = None,
+        include_launch: bool = False,
+        request_from: int = 7,
+        request_tag: Optional[str] = None,
+    ) -> bool:
+        """发送单批 /service/2/app_log/ 并自动回填响应中的游客 uid 与 server_time。
+
+        首包默认固定 x-tt-request-tag=s=-1（对齐 HAR #114~#64，不受注册 Set-Cookie 携带 odin_tt 干扰）；
+        后续批次默认 s=1（对齐 HAR #54~#26）并自动回传首包下发的游客 uid。
+        """
+        key = self._tracker_key
+        iv = self._tracker_iv
+        now = time.time()
+        local_time_ms = int(now * 1000)
+        open_method = str(self.device.device_info.get("open_method") or "app_icon")
+        user_is_login = int(self.device.user_is_login or 0)
+        uid_value = self._current_tracker_uid()
+        ab_sdk_version = str(self.device.device_info.get("ab_sdk_version") or "")
+        datetime_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now))
+        app_duration = round(max(0.05, time.monotonic() - self._launch_monotonic), 6)
+
+        log_body: Dict[str, Any] = {
+            "magic_tag": "ss_app_log",
+            "header": self.app_log_header(open_method=open_method, network_quality=6, request_from=request_from),
+            "key": key,
+            "iv": iv,
+            "uid_enable": 1,
+            "local_time": now,
+            "time_sync": {"local_time": int(now), "server_time": self._server_time},
+        }
+        if include_launch:
+            launch_event_index = self._next_tea_event_index()
+            log_body["launch"] = [
+                {
+                    "uid": uid_value,
+                    "datetime": datetime_str,
+                    "tea_event_index": launch_event_index,
+                    "ab_sdk_version": ab_sdk_version,
+                    "session_id": self._session_id,
+                    "user_type": 12,
+                    "user_id": uid_value if user_is_login else 0,
+                    "user_is_login": user_is_login,
+                    "local_time_ms": local_time_ms,
+                    "is_background": False,
+                    "user_is_auth": 1 if user_is_login else 0,
+                }
+            ]
+        if events is None:
+            default_events: List[Dict[str, Any]] = [
+                self._build_event_v3(
+                    "launch_trace",
+                    {
+                        "status": "start",
+                        "is_cold_launch": 1,
+                        "step": "launch",
+                        "app_duration": app_duration,
+                        "agree_privacy": 1,
+                        "is_login": user_is_login,
+                        "trace_id": str(uuid.uuid4()).upper(),
+                    },
+                    now=now,
+                    open_method=open_method,
+                )
+            ]
+            if self._is_fresh_device:
+                # 对齐 HAR #114 冷启动事件序：install_register_device_params →
+                # privacy_window_show → first_launch_tracker → app_did_become_active →
+                # sdk_session_launch（bd_ticket_guard SDK 4.0.2-alpha.64-anr-fix）。
+                default_events.extend([
+                    self._build_event_v3(
+                        "install_register_device_params",
+                        {
+                            "has_install_id": 1 if self.device.install_id else 0,
+                            "has_device_id": 1 if self.device.device_id else 0,
+                            "klink_egdi_enable": 1,
+                            "has_disk_total": 0,
+                            "has_klink_egdi": 1 if self.device.klink_egdi else 0,
+                            "has_ct_uuid": 0,
+                            "has_mb_time": 1,
+                            "has_device_init_time": 0,
+                            "params_for_special": "uc_login",
+                        },
+                        now=now,
+                        open_method=open_method,
+                    ),
+                    self._build_event_v3("privacy_window_show", {}, now=now, open_method=open_method),
+                    self._build_event_v3(
+                        "first_launch_tracker",
+                        {"fst_feed_dur": round(app_duration * 1000, 3)},
+                        now=now,
+                        open_method=open_method,
+                    ),
+                    self._build_event_v3(
+                        "app_did_become_active",
+                        {
+                            "state": 1,
+                            "applicationState": "__C.UIApplicationState(rawValue: 1)",
+                        },
+                        now=now,
+                        open_method=open_method,
+                    ),
+                    self._build_event_v3(
+                        "sdk_session_launch",
+                        {
+                            "bd_ticket_sdk_version": "4.0.2-alpha.64-anr-fix",
+                            "sdk_aid": "31749",
+                            "sdk_version": "4.0.2-alpha.64-anr-fix",
+                            "params_for_special": "uc_login",
+                        },
+                        now=now,
+                        open_method=open_method,
+                    ),
+                ])
+            events = default_events
+        log_body["event_v3"] = events
+
+        batch_idx = self._app_log_batch_count
+        self._app_log_batch_count += 1
+        app_log_req_tag = request_tag if request_tag is not None else ("s=-1" if batch_idx == 0 else "s=1")
+        try:
+            resp = self.device.call_api(
+                method="POST",
+                url=f"{APP_LOG_BASE_URL}/service/2/app_log/",
+                body=log_body,
+                need_tc_encrypt=True,
+                log_service=True,
+                extra_headers={
+                    "aid": V16_BUILD_META["aid"],
+                    "x-tt-request-tag": app_log_req_tag,
+                },
+            )
+            ok = resp.status_code == 200
+            print(
+                f"  {'✓' if ok else '⚠️'} POST /service/2/app_log/ (batch#{batch_idx + 1}, {app_log_req_tag}) "
+                f"-> HTTP {resp.status_code} ({len(resp.content)}B)"
+            )
+            if ok:
+                result = decrypt_app_log_response(resp, key, iv)
+                resp_uid = result.get("uid")
+                if resp_uid and str(resp_uid).isdigit() and int(resp_uid) > 0:
+                    self.device.device_info["tracker_guest_uid"] = int(resp_uid)
+                if result.get("server_time"):
+                    self._server_time = int(result["server_time"])
+                print(
+                    f"     message={result.get('message')}, uid={resp_uid}, "
+                    f"server_time={result.get('server_time')}"
+                )
+            return ok
+        except Exception as exc:
+            print(f"  ⚠️ app_log 异常（可跳过）: {exc}")
+            return False
+
+    def step_post_launch_app_log_batch(self) -> bool:
+        """在 settings / abtest / alice/launch 之后补发第 2 批 app_log（携带首包游客 uid 与 s=1）。"""
+        now = time.time()
+        open_method = str(self.device.device_info.get("open_method") or "app_icon")
+        user_is_login = int(self.device.user_is_login or 0)
+        app_duration = round(max(0.5, time.monotonic() - self._launch_monotonic), 6)
+        events = [
+            self._build_event_v3(
+                "open_grace",
+                {
+                    "enter_method": "cold_start",
+                    "login_status": user_is_login,
+                    "enter_url": "",
+                },
+                now=now,
+                open_method=open_method,
+            ),
+            self._build_event_v3(
+                "launch_trace",
+                {
+                    "status": "start",
+                    "is_cold_launch": 1,
+                    "step": "enter_chat",
+                    "app_duration": app_duration,
+                    "agree_privacy": 1,
+                    "is_login": user_is_login,
+                    "trace_id": str(uuid.uuid4()).upper(),
+                },
+                now=now,
+                open_method=open_method,
+            ),
+        ]
+        return self.send_app_log_batch(events=events, include_launch=False, request_from=7, request_tag="s=1")
+
+    def _stats_collect_headers(self) -> Dict[str, str]:
+        """stats_collect 请求头：x-tt-request-tag + bd-ticket-guard-*（path 对齐 stats_collect）。"""
+        stats_headers: Dict[str, str] = {"x-tt-request-tag": "t=0;n=0;s=1"}
+        try:
+            btg = self.device.build_bd_ticket_guard_headers(
+                path="/service/3/device_sdk/stats_collect/",
+                include_cert=False,
+                use_local_ree_v3=True,
+            )
+            if btg:
+                stats_headers.update(btg)
+        except Exception as exc:
+            print(f"     ⚠️ stats_collect bd-ticket-guard 头生成异常（继续）: {exc}")
+        return stats_headers
+
+    def _post_stats_collect(self, body: Any, label: str) -> Any:
+        """POST /service/3/device_sdk/stats_collect/ 并打印结果。"""
+        stats_url = f"{STATS_COLLECT_BASE_URL}/service/3/device_sdk/stats_collect/"
+        resp = self.device.call_api(
+            method="POST",
+            url=stats_url,
+            params=STATS_COLLECT_EXTRA_PARAMS,
+            body=body,
+            need_tc_encrypt=True,
+            log_service=True,
+            extra_headers=self._stats_collect_headers(),
+        )
+        print(
+            f"  {'✓' if resp.status_code == 200 else '⚠️'} POST /service/3/device_sdk/stats_collect/ "
+            f"({label}) -> HTTP {resp.status_code} ({len(resp.content)}B)"
+        )
+        return resp
+
+    def _inject_gf_config(self, resp: Any) -> None:
+        """解析 stats_collect 响应 data（GF 采集配置），注入签名服并解析 delay_sec。"""
+        try:
+            sc_result = resp.json()
+            raw_data = sc_result.get("data") or ""
+            gf_config = raw_data if isinstance(raw_data, str) else ""
+            if raw_data and not gf_config:
+                gf_config = json.dumps(raw_data, ensure_ascii=False)
+            self._stats_collect_gf_config = gf_config
+            print(f"     message={sc_result.get('message')}, gf_config_len={len(gf_config)}")
+            self._update_stats_collect_delay_from(raw_data)
+            if sc_result.get("delay_sec") is not None:
+                self._update_stats_collect_delay_from({"delay_sec": sc_result.get("delay_sec")})
+            if gf_config:
+                try:
+                    inject_resp = requests.post(
+                        f"{self.sign_service}/api/enhanced/gf-config",
+                        params={"config": gf_config},
+                        timeout=10,
+                    )
+                    if inject_resp.status_code == 200:
+                        ir = inject_resp.json()
+                        print(f"     ✓ GF config 注入 sign 服务: config_len={ir.get('config_len')} engine_ready={ir.get('engine_ready')}")
+                    else:
+                        print(f"     ⚠️ GF config 注入失败: HTTP {inject_resp.status_code}")
+                except Exception as inject_exc:
+                    print(f"     ⚠️ GF config 注入异常（后续 dtrait/generate 将直传 gfConfig）: {inject_exc}")
+        except Exception as parse_exc:
+            print(f"     ⚠️ stats_collect 响应解析异常: {parse_exc}")
+
+    def _update_stats_collect_delay_from(self, gf_config: Any) -> None:
+        """从第一段响应 data（加密/明文 GF 配置）尽力解出 delay_sec 整数，默认 10。"""
+        delay: Optional[int] = None
+        if isinstance(gf_config, dict):
+            raw = gf_config.get("delay_sec")
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+                delay = int(raw)
+            elif isinstance(raw, str) and raw.strip().lstrip("-").isdigit():
+                delay = int(raw.strip())
+        elif isinstance(gf_config, str) and gf_config.strip():
+            text = gf_config.strip()
+            try:
+                obj = json.loads(text)
+                if isinstance(obj, dict):
+                    raw = obj.get("delay_sec")
+                    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+                        delay = int(raw)
+                    elif isinstance(raw, str) and raw.strip().lstrip("-").isdigit():
+                        delay = int(raw.strip())
+            except (ValueError, TypeError):
+                import re as _re
+                m = _re.search(r'"delay_sec"\s*:\s*(-?\d+)', text)
+                if m:
+                    delay = int(m.group(1))
+        if delay is not None:
+            self._stats_collect_delay_sec = float(delay)
+            print(f"     ✓ stats_collect delay_sec={delay}（第二段前等待秒数）")
+
+    def step_stats_collect_fetch_config(self) -> bool:
+        """stats_collect 第一段：fetch_config=true（优先动态 Sword 帧）。
+
+        动态封装不可用时，仅在显式 allow_static_stats_collect_frame=True 时回退 HAR #46 静态帧。
+        解析响应 data 里的 delay_sec（若能解出整数，默认 10）保存到 self._stats_collect_delay_sec。
+        """
+        print("\n" + "=" * 80)
+        print("[步骤 stats_collect #1] fetch_config（拉取 GF 采集配置）")
+        print("=" * 80)
+        try:
+            fetch_body = self._build_dynamic_stats_collect_fetch_config_body()
+            fetch_label = "动态fetch_config"
+            if not fetch_body and self.allow_static_stats_collect_frame:
+                fetch_body = load_stats_collect_fetch_config_body()
+                fetch_label = "静态#46回退"
+                if fetch_body:
+                    print(
+                        f"     stats_collect 第一段回退使用 HAR #46 静态 Sword 帧（{len(fetch_body)} 字符 base64；"
+                        "注意：帧内含样本老设备采集数据，非当前新设备动态 Sword 封装）"
+                    )
+            if not fetch_body:
+                print("     ⚠️ 动态 fetch_config Sword 封装未就绪（静态帧回退已禁用），跳过第一段")
+                return False
+            resp1 = self._post_stats_collect(fetch_body, fetch_label)
+            if resp1.status_code == 200:
+                self._inject_gf_config(resp1)
+                return True
+            return False
+        except Exception as exc:
+            print(f"  ⚠️ stats_collect 第一段异常（可跳过）: {exc}")
+            return False
+
+    def step_dtrait_generate_and_bind(self) -> Optional[str]:
+        """生成原生 BDInstallDtrait 并（bind_dtrait=true 时）绑定 /service/2/dtrait/。
+
+        成功后把 encrypted_dtrait 持久化到设备（remember_encrypted_dtrait / device_info），
+        返回 encrypted_dtrait 供第二段 stats_collect 复用。
+        """
+        print("\n" + "=" * 80)
+        print("[步骤 dtrait] 生成 BDInstallDtrait 并绑定 (/service/2/dtrait/)")
+        print("=" * 80)
+        try:
+            encrypted_dtrait = self._generate_bdinstall_dtrait_payload()
+            if encrypted_dtrait:
+                self._remember_encrypted_dtrait(encrypted_dtrait)
+                if self.device.device_info.get("bind_dtrait") is True or str(
+                    self.device.device_info.get("bind_dtrait")
+                ).lower() == "true":
+                    self._bind_dtrait_service(encrypted_dtrait)
+                else:
+                    print(
+                        f"     bind_dtrait={self.device.device_info.get('bind_dtrait')!r}（非 true），跳过 /service/2/dtrait/ 绑定"
+                    )
+                return encrypted_dtrait
+            print("     ⚠️ 未生成动态 BDInstallDtrait 载荷（缺 pk/GF 配置或引擎未就绪）")
+            return None
+        except Exception as exc:
+            print(f"  ⚠️ dtrait 生成/绑定异常（可跳过）: {exc}")
+            return None
+
+    def step_stats_collect_second(self, encrypted_dtrait: Optional[str]) -> bool:
+        """stats_collect 第二段：动态构建采集帧并上报。
+
+        静态老设备帧回退仅在显式 allow_static_stats_collect_frame=True 时启用（默认关闭）。
+        """
+        print("\n" + "=" * 80)
+        print("[步骤 stats_collect #2] 采集上报（第二段）")
+        print("=" * 80)
+        try:
+            stats_body = self._build_dynamic_stats_collect_second_body(encrypted_dtrait)
+            stats_label = "动态原生第二段"
+            if not stats_body and self.allow_static_stats_collect_frame:
+                stats_body = load_stats_collect_dtrait_body()
+                stats_label = "静态#43回退"
+                if stats_body:
+                    print(
+                        f"     stats_collect 第二段回退使用 HAR #43 静态 Sword 帧（{len(stats_body)} 字符 base64；"
+                        "注意：帧内含样本老设备采集数据，非当前新设备动态 Sword 封装）"
+                    )
+            if stats_body:
+                time.sleep(0.3)
+                resp2 = self._post_stats_collect(stats_body, stats_label)
+                if resp2.status_code == 200:
+                    self._inject_gf_config(resp2)
+                    return True
+                return False
+            if not self.allow_static_stats_collect_frame:
+                print("     ⚠️ 动态 stats_collect 第二段未就绪且已禁用老设备静态帧回退，跳过第二段")
+            else:
+                print("     ⚠️ 未能生成动态第二段帧且未找到 HAR #43 静态帧，跳过第二段")
+            return False
+        except Exception as exc:
+            print(f"  ⚠️ stats_collect 第二段异常（可跳过）: {exc}")
+            return False
+
+    def step_stats_collect(self) -> bool:
+        """stats_collect 两段式（HAR #46 fetch_config → #43 静态 Sword 回退）+ /service/2/dtrait/ 绑定。
+
+        真机时序：
+        1. 第一段（无本地 GF 配置）：POST /service/3/device_sdk/stats_collect/ 发送
+           Sword.clientPackedBase64({fetch_config:true, ...})（HAR #46）拉取 gf_config；
+        2. 本地生成 BDInstallDtrait（a0_<RSA-2048 base64>）：通过签名服 /api/enhanced/dtrait/generate
+           直传 gfConfig + dtrait_pk1/pk2 生成原始 encrypted_dtrait 字符串；
+        3. 若注册返回 bind_dtrait=true，向 POST /service/2/dtrait/ 提交 {device_id, encrypted_dtrait}
+           （注意必须是解开后的原始 a0_... 字符串，不得传双层 base64）；
+        4. stats_collect 第二段要求完整的 Sword.clientPackedBase64({header: swordData({...+encrypted_dtrait}),
+           client_time, data, version}) 采集帧，不能直接把 a0_... 原串当成 Sword 帧发给 stats_collect；
+           离线无动态 Sword 封装时，仅在 allow_static_stats_collect_frame=True 时可选回退 HAR #43 静态帧。
+
+        兼容包装：等价于 step_stats_collect_fetch_config + step_dtrait_generate_and_bind +
+        step_stats_collect_second（保留原打印与返回值语义）。
+        """
+        any_ok = False
+        try:
+            if self.step_stats_collect_fetch_config():
+                any_ok = True
+            encrypted_dtrait = self.step_dtrait_generate_and_bind()
+            if self.step_stats_collect_second(encrypted_dtrait):
+                any_ok = True
+            return any_ok
+        except Exception as exc:
+            print(f"  ⚠️ stats_collect 异常（可跳过）: {exc}")
+            return False
+
+    def _sword_pack(self, payload: Dict[str, Any]) -> Optional[str]:
+        """调用签名服原生 -[BDInstallGFManager swordData:] 将 JSON 打包为 Sword Base64 帧。"""
+        try:
+            raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            resp = requests.post(
+                f"{self.sign_service}/api/enhanced/sword-pack",
+                data=raw,
+                headers={"Content-Type": "application/json"},
+                timeout=30,
+            )
+            if resp.status_code != 200:
+                print(f"     ⚠️ sword-pack HTTP {resp.status_code}: {resp.text[:160]}")
+                return None
+            data = resp.json() or {}
+            sword_b64 = data.get("sword_b64")
+            return str(sword_b64) if sword_b64 else None
+        except Exception as exc:
+            print(f"     ⚠️ sword-pack 请求失败: {exc}")
+            return None
+
+    @staticmethod
+    def _apple_marketing_name(device_model: str) -> str:
+        mapping = {
+            "iPhone13,1": "iPhone 12 mini",
+            "iPhone13,2": "iPhone 12",
+            "iPhone13,3": "iPhone 12 Pro",
+            "iPhone13,4": "iPhone 12 Pro Max",
+            "iPhone14,2": "iPhone 13 Pro",
+            "iPhone14,3": "iPhone 13 Pro Max",
+            "iPhone14,4": "iPhone 13 mini",
+            "iPhone14,5": "iPhone 13",
+            "iPhone14,7": "iPhone 14",
+            "iPhone14,8": "iPhone 14 Plus",
+            "iPhone15,2": "iPhone 14 Pro",
+            "iPhone15,3": "iPhone 14 Pro Max",
+            "iPhone15,4": "iPhone 15",
+            "iPhone15,5": "iPhone 15 Plus",
+            "iPhone16,1": "iPhone 15 Pro",
+            "iPhone16,2": "iPhone 15 Pro Max",
+        }
+        return mapping.get(device_model, device_model or "iPhone 12")
+
+    def _build_dynamic_stats_collect_fetch_config_body(self) -> Optional[str]:
+        """按当前新设备信息与实时 client_time 动态生成 stats_collect 第一段 fetch_config Sword 帧。
+
+        对齐真机 HAR #46 与 IPA BDInstallGFManager（startStatusCollectWithFetchConfig:）：
+        outer = {fetch_config: true, client_time: <unix_sec>, header: swordData(inner_header)}
+        inner_header 对齐 HAR #46 字段集（aid 为整型 482431，附带 device_id/install_id 等）
+        body  = swordData(outer)
+        """
+        device_model = self.device.device_type or "iPhone13,2"
+        os_version = self.device.os_version or "16.1.1"
+        platform = "ipad" if device_model.lower().startswith("ipad") else "iphone"
+        ua_device = "iPad" if platform == "ipad" else "iPhone"
+        inner_header: Dict[str, Any] = {
+            "aid": int(V16_BUILD_META["aid"]),
+            "app_name": V16_BUILD_META["app_name"],
+            "app_version": "16.0.0.47",
+            "version_code": "16.0.0.47",
+            "channel": V16_BUILD_META["channel"],
+            "display_name": "豆包",
+            "package": "com.bot.doubao",
+            "os": "iOS",
+            "os_version": os_version,
+            "device_brand": "Apple",
+            "device_model": device_model,
+            "device_type": self._apple_marketing_name(device_model),
+            "device_platform": platform,
+            "user_agent": f"Grace {V16_BUILD_META['app_version']} rv:{V16_BUILD_META['build_number']} ({ua_device}; iOS {os_version}; zh_CN) Cronet",
+        }
+        if self.device.device_id:
+            inner_header["device_id"] = str(self.device.device_id)
+        if self.device.install_id:
+            inner_header["install_id"] = str(self.device.install_id)
+        packed_header = self._sword_pack(inner_header)
+        if not packed_header:
+            return None
+        outer = {
+            "fetch_config": True,
+            "client_time": int(time.time()),
+            "header": packed_header,
+        }
+        packed_outer = self._sword_pack(outer)
+        if packed_outer:
+            print(
+                f"     ✓ 动态 fetch_config Sword 帧已生成 (len={len(packed_outer)}, "
+                f"prefix={packed_outer[:12]}..., device={device_model}/iOS {os_version})"
+            )
+        return packed_outer
+
+    def _build_dynamic_stats_collect_second_body(self, encrypted_dtrait: Optional[str]) -> Optional[str]:
+        """调用签名服 /api/enhanced/stats-collect/second 动态拼装第二段 Sword Base64 帧。
+
+        由签名服原生直调 generateGFCollectHeader: + generateGFCollectBody + BDInstallGFConfig.version
+        并经双层 swordData: 封装，返回可直接交 call_api(..., need_tc_encrypt=True) 发送的 sword_b64。
+        """
+        if not encrypted_dtrait or not self._stats_collect_gf_config:
+            return None
+        try:
+            form = {
+                "gfConfig": self._stats_collect_gf_config,
+                "encryptedDtrait": encrypted_dtrait,
+                "clientTime": str(int(time.time())),
+            }
+            if self.device.device_id:
+                form["deviceId"] = str(self.device.device_id)
+            if self.device.install_id:
+                form["installId"] = str(self.device.install_id)
+            if self.device.device_type:
+                form["deviceModel"] = str(self.device.device_type)
+            if self.device.os_version:
+                form["osVersion"] = str(self.device.os_version)
+            resp = requests.post(
+                f"{self.sign_service}/api/enhanced/stats-collect/second",
+                data=form,
+                timeout=30,
+            )
+            if resp.status_code != 200:
+                print(f"     ⚠️ stats-collect/second HTTP {resp.status_code}: {resp.text[:160]}")
+                return None
+            payload = resp.json() or {}
+            sword_b64 = payload.get("sword_b64")
+            if sword_b64:
+                print(
+                    f"     ✓ 动态原生 stats_collect 第二段生成成功: sword_len={len(sword_b64)} "
+                    f"header_src={payload.get('header_source')} data_src={payload.get('data_source')} "
+                    f"ver_src={payload.get('version_source')}"
+                )
+                return str(sword_b64)
+            return None
+        except Exception as exc:
+            print(f"     ⚠️ stats-collect/second 请求失败: {exc}")
+            return None
+
+    def _generate_bdinstall_dtrait_payload(self) -> Optional[str]:
+        """调签名服原生引擎生成 BDInstallDtrait type=0 原始加密串（形如 a0_<base64>）。
+
+        前置：设备含 dtrait_pk1/pk2 且已取得 gf_config（本次随请求直传 gfConfig，避免多副本串台）。
+        自动优先读响应的 encrypted_dtrait，若仅返回 bdinstall_payload_data 则做一次 base64 解码，
+        确保返回给 /service/2/dtrait/ 的是原始 a0_... 字符串而非双层 base64。
+        """
+        pk1 = self.device.dtrait_pk1 or self.device.device_info.get("dtrait_pk1")
+        pk2 = self.device.dtrait_pk2 or self.device.device_info.get("dtrait_pk2")
+        pk1_ver = self.device.device_info.get("dtrait_pk1_version")
+        pk2_ver = self.device.device_info.get("dtrait_pk2_version")
+        params: Dict[str, Any] = {
+            "deviceId": self.device.device_id,
+            "timeoutMs": 15000,
+            "type": 0,
+            "bindDtrait": "true",
+        }
+        if pk1:
+            params["pk1Override"] = pk1
+        if pk2:
+            params["pk2Override"] = pk2
+        if pk1_ver:
+            params["pk1Version"] = str(pk1_ver)
+        if pk2_ver:
+            params["pk2Version"] = str(pk2_ver)
+        if self._stats_collect_gf_config:
+            params["gfConfig"] = self._stats_collect_gf_config
+        try:
+            resp = requests.post(
+                f"{self.sign_service}/api/enhanced/dtrait/generate",
+                params=params,
+                timeout=30,
+            )
+            if resp.status_code != 200:
+                print(f"     ⚠️ dtrait/generate HTTP {resp.status_code}: {resp.text[:200]}")
+                return None
+            data = resp.json() or {}
+            plain_dtrait = data.get("encrypted_dtrait")
+            if not plain_dtrait and data.get("bdinstall_payload_data"):
+                raw_b64 = str(data["bdinstall_payload_data"])
+                try:
+                    decoded = base64.b64decode(raw_b64).decode("utf-8")
+                    plain_dtrait = decoded
+                except Exception:
+                    plain_dtrait = raw_b64
+            if plain_dtrait:
+                print(
+                    f"     ✓ 原生 BDInstallDtrait 已生成 (len={len(plain_dtrait)}, "
+                    f"prefix={plain_dtrait[:12]}..., chain={data.get('chain')})"
+                )
+                return str(plain_dtrait)
+            print(f"     ⚠️ dtrait/generate 未返回有效载荷: {str(data)[:200]}")
+            return None
+        except Exception as exc:
+            print(f"     ⚠️ dtrait/generate 请求失败: {exc}")
+            return None
+
+    def _bind_dtrait_service(self, encrypted_dtrait: str) -> bool:
+        """注册 bind_dtrait=true 时 POST /service/2/dtrait/ 提交绑定（log.snssdk.com）。
+
+        对齐 requestBindDtrait（Grace 0x112cd8cd4）：{device_id, encrypted_dtrait}。
+        仅当注册响应 bind_dtrait 为真时调用；调用方已保证。
+        """
+        try:
+            dtrait_btg = self.device.build_bd_ticket_guard_headers(
+                path="/service/2/dtrait/",
+                include_cert=False,
+                use_local_ree_v3=True,
+            )
+            resp = self.device.call_api(
+                method="POST",
+                url=f"{STATS_COLLECT_BASE_URL}/service/2/dtrait/",
+                body={"device_id": self.device.device_id, "encrypted_dtrait": encrypted_dtrait},
+                need_tc_encrypt=False,
+                log_service=True,
+                extra_headers=dtrait_btg or None,
+            )
+            ok = resp.status_code == 200
+            print(f"  {'✓' if ok else '⚠️'} POST /service/2/dtrait/ (bind_dtrait) -> HTTP {resp.status_code} {resp.text[:160]}")
+            return ok
+        except Exception as exc:
+            print(f"  ⚠️ /service/2/dtrait/ 绑定异常（可跳过）: {exc}")
+            return False
+
+    def step_mssdk_report_and_token(
+        self,
+        scene: str = "did-iid-update",
+        live_relay: bool = False,
+        fresh_seed: bool = False,
+        export_iphonems_dir: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """步骤 1.5: 调用签名服原生 MetaSec 捕获通道上报 /sdi/get_token 与 /ri/report（对齐 HAR #66/#69）。
+
+        默认模式：从签名服 POST /api/mssdk/capture 获取原生后台线程生成的完整 Protobuf 信封，
+        签名并发送到 mssdk.bytedance.com。
+        live_relay=True 模式：在本地 127.0.0.1 临时监听回灌回调，worker 捕获到请求时同步由本机
+        签名并经当前设备代理实发 mssdk.bytedance.com，再将服务端真实返回的 76B/56B Protobuf
+        响应写回 MetaSec (Grace+0x1134d5fbc x3)，让 MetaSec 原生解密并落盘新设备专属 .iphonems。
+        """
+        print("\n" + "=" * 80)
+        mode_tag = " [LIVE-RELAY" + (" + FRESH-SEED" if fresh_seed else "") + "]" if live_relay else ""
+        print(f"[步骤 1.5] MetaSec 安全上报 (mssdk.bytedance.com /sdi/get_token & /ri/report){mode_tag}")
+        print("=" * 80)
+
+        summary: Dict[str, Any] = {"ok": False, "get_token": None, "report": None}
+        if not self.device.device_id:
+            print("  ⚠️ 缺少 device_id，跳过 MetaSec 安全上报")
+            return summary
+
+        def _send_mssdk_request(target_url: str, body_bytes: bytes, raw_hdrs: Optional[Dict[str, Any]] = None):
+            hdrs_map = raw_hdrs if isinstance(raw_hdrs, dict) else {}
+            extra_headers = {
+                "User-Agent": str(hdrs_map.get("user-agent") or "ByteDance-MSSDK"),
+                "Accept": str(hdrs_map.get("accept") or "*/*"),
+                "Accept-Encoding": str(hdrs_map.get("accept-encoding") or "gzip, deflate"),
+                "sdk-version": str(hdrs_map.get("sdk-version") or "2"),
+                "sdk_aid": str(hdrs_map.get("sdk_aid") or "3019"),
+                "passport-sdk-version": str(hdrs_map.get("passport-sdk-version") or "5.19.0"),
+                "passport-sdk-settings": str(
+                    hdrs_map.get("passport-sdk-settings") or "device_transfer_s_0,device_transfer_ab_0"
+                ),
+                "x-vc-bdturing-sdk-version": str(hdrs_map.get("x-vc-bdturing-sdk-version") or "4.0.2"),
+                "x-tt-request-tag": str(hdrs_map.get("x-tt-request-tag") or "t=1;n=1;s=-1"),
+                "tt-request-time": str(hdrs_map.get("tt-request-time") or int(time.time() * 1000)),
+            }
+            btg_path = urllib.parse.urlsplit(target_url).path or "/"
+            # 真机 687 /ri/report 打的是 mssdk.doubao.com（/sdi/get_token 仍是 mssdk.bytedance.com）
+            is_ri_report = "/ri/report" in target_url
+            if is_ri_report and "mssdk.bytedance.com" in target_url:
+                target_url = target_url.replace("mssdk.bytedance.com", "mssdk.doubao.com")
+            if is_ri_report:
+                # P1-5：/ri/report 保留 .doubao.com Cookie 并显式携带 x-ss-dp
+                extra_headers["x-ss-dp"] = "482431"
+            extra_headers.update(
+                self.device.build_bd_ticket_guard_headers(
+                    path=btg_path,
+                    include_cert=False,
+                    use_local_ree_v3=True,
+                )
+            )
+            return self.device.call_api(
+                method="POST",
+                url=target_url,
+                params=None,
+                body=body_bytes,
+                content_type="application/octet-stream",
+                override_params=True,
+                # P1-5：仅 /sdi/get_token 剥 Cookie（device_register=True）；
+                # /ri/report 保留 .doubao.com Cookie（device_register=False）
+                device_register=not is_ri_report,
+                log_service=True,
+                extra_headers=extra_headers,
+            )
+
+        params: Dict[str, str] = {"deviceId": str(self.device.device_id), "scene": scene}
+        if self.device.install_id:
+            params["installId"] = str(self.device.install_id)
+        if fresh_seed:
+            params["freshSeed"] = "true"
+        if export_iphonems_dir:
+            params["exportIphonemsDir"] = export_iphonems_dir
+
+        relay_server = None
+        relay_thread = None
+        relayed_ok = [0]
+
+        if live_relay:
+            import threading
+            from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+            class _RelayHandler(BaseHTTPRequestHandler):
+                def log_message(self, format, *args):  # noqa: A002
+                    return
+
+                def do_POST(self):  # noqa: N802
+                    length = int(self.headers.get("Content-Length") or 0)
+                    raw = self.rfile.read(length) if length > 0 else b"{}"
+                    out_payload: Dict[str, Any] = {"status": 0, "bodyBase64": ""}
+                    try:
+                        req_obj = json.loads(raw.decode("utf-8"))
+                        t_url = str(req_obj.get("url") or "")
+                        b_bytes = base64.b64decode(str(req_obj.get("bodyBase64") or ""))
+                        key = "get_token" if "/sdi/get_token" in t_url else ("report" if "/ri/report" in t_url else "other")
+                        resp = _send_mssdk_request(t_url, b_bytes)
+                        ok = resp.status_code == 200
+                        resp_bytes = resp.content or b""
+                        if ok:
+                            relayed_ok[0] += 1
+                        if key in ("get_token", "report"):
+                            summary[key] = {
+                                "ok": ok,
+                                "http_status": resp.status_code,
+                                "body_len": len(b_bytes),
+                                "resp_len": len(resp_bytes),
+                                "relayed": True,
+                            }
+                        print(
+                            f"  {'✓' if ok else '⚠️'} [RELAY] POST mssdk {key} (body={len(b_bytes)}B) "
+                            f"-> HTTP {resp.status_code} ({len(resp_bytes)}B) 回灌 MetaSec"
+                        )
+                        out_payload = {
+                            "status": resp.status_code,
+                            "bodyBase64": base64.b64encode(resp_bytes).decode("ascii"),
+                        }
+                    except Exception as exc:
+                        print(f"  ⚠️ [RELAY] 转发 mssdk 异常: {exc}")
+                    resp_json = json.dumps(out_payload).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(resp_json)))
+                    self.end_headers()
+                    self.wfile.write(resp_json)
+
+            relay_server = ThreadingHTTPServer(("127.0.0.1", 0), _RelayHandler)
+            relay_port = relay_server.server_address[1]
+            relay_thread = threading.Thread(target=relay_server.serve_forever, daemon=True)
+            relay_thread.start()
+            params["relayUrl"] = f"http://127.0.0.1:{relay_port}/relay"
+
+        try:
+            cap_resp = requests.post(
+                f"{self.sign_service}/api/mssdk/capture",
+                params=params,
+                timeout=90,
+            )
+            if cap_resp.status_code != 200:
+                print(f"  ⚠️ /api/mssdk/capture HTTP {cap_resp.status_code}: {cap_resp.text[:160]}")
+                return summary
+            cap_data = cap_resp.json() or {}
+        except Exception as exc:
+            print(f"  ⚠️ /api/mssdk/capture 请求失败（跳过）: {exc}")
+            return summary
+        finally:
+            if relay_server is not None:
+                try:
+                    relay_server.shutdown()
+                    relay_server.server_close()
+                except Exception:
+                    pass
+
+        if "iphonems_files" in cap_data:
+            summary["iphonems_files"] = cap_data.get("iphonems_files")
+        if cap_data.get("exported_iphonems_dir"):
+            summary["exported_iphonems_dir"] = cap_data.get("exported_iphonems_dir")
+        if "post_medusa_chars" in cap_data:
+            summary["post_medusa_chars"] = cap_data.get("post_medusa_chars")
+
+        if live_relay:
+            print(
+                f"  ✓ [RELAY] 完成: relayed_ok={relayed_ok[0]} post_medusa_chars={summary.get('post_medusa_chars')} "
+                f"iphonems_files={len(summary.get('iphonems_files') or {})} "
+                f"exported={summary.get('exported_iphonems_dir')}"
+            )
+            summary["ok"] = relayed_ok[0] > 0
+            return summary
+
+        sent_ok = 0
+        for key in ("get_token", "report"):
+            entry = cap_data.get(key)
+            if not isinstance(entry, dict) or not entry.get("sendable"):
+                status = entry.get("envelope_status") if isinstance(entry, dict) else "missing"
+                print(f"  ⚠️ mssdk {key} 不可发送（envelope_status={status}），跳过")
+                continue
+            target_url = str(entry.get("url") or "")
+            body_b64 = str(entry.get("body_base64") or "")
+            if not target_url or not body_b64:
+                continue
+            try:
+                body_bytes = base64.b64decode(body_b64)
+                raw_hdrs = entry.get("headers") if isinstance(entry.get("headers"), dict) else {}
+                resp = _send_mssdk_request(target_url, body_bytes, raw_hdrs)
+                ok = resp.status_code == 200
+                if ok:
+                    sent_ok += 1
+                summary[key] = {
+                    "ok": ok,
+                    "http_status": resp.status_code,
+                    "body_len": len(body_bytes),
+                    "f4_len": entry.get("f4_length"),
+                    "resp_len": len(resp.content or b""),
+                }
+                print(
+                    f"  {'✓' if ok else '⚠️'} POST mssdk {key} (body={len(body_bytes)}B, f4={entry.get('f4_length')}B) "
+                    f"-> HTTP {resp.status_code} ({len(resp.content or b'')}B)"
+                )
+            except Exception as exc:
+                print(f"  ⚠️ POST mssdk {key} 异常（可跳过）: {exc}")
+                summary[key] = {"ok": False, "error": str(exc)}
+        summary["ok"] = sent_ok > 0
+        return summary
+
+    def step_log_settings_and_alert(self) -> bool:
+        """冷启动日志配置 + 激活检查（log_settings / app_alert_check，真机时序在 dtrait 之前）。"""
+        print("\n" + "=" * 80)
+        print("[步骤 log_settings/app_alert_check] 日志配置与激活检查")
+        print("=" * 80)
+
+        key = self._tracker_key
+        iv = self._tracker_iv
+        # HAR #114 冷启动实测（is_cold_launch=1）：open_method 实值为 "app_icon"（真机无 "cold_launch"）
+        open_method = str(self.device.device_info.get("open_method") or "app_icon")
+
+        # 2.1 log_settings：日志配置 + 服务端时间
+        settings_body = {
+            "magic_tag": "ss_app_log",
+            "header": self.app_log_header(open_method=open_method, network_quality=5),
+            "key": key,
+            "iv": iv,
+            "uid_enable": 1,
+        }
+        try:
+            resp = self.device.call_api(
+                method="POST",
+                url=f"{APP_LOG_BASE_URL}/service/2/log_settings/",
+                body=settings_body,
+                need_tc_encrypt=True,
+                log_service=True,
+                extra_headers={
+                    "aid": V16_BUILD_META["aid"],
+                    "x-tt-request-tag": "t=0;n=0;s=-1",
+                },
+            )
+            ok = resp.status_code == 200
+            print(f"  {'✓' if ok else '⚠️'} POST /service/2/log_settings/ -> HTTP {resp.status_code} ({len(resp.content)}B)")
+            if ok:
+                settings = decrypt_app_log_response(resp, key, iv)
+                self._server_time = int(settings.get("server_time") or self._server_time)
+                config = settings.get("config") or {}
+                print(
+                    f"     server_time={self._server_time}, batch_event_interval={config.get('batch_event_interval')}, "
+                    f"use_new_encrypt={config.get('use_new_encrypt')}"
+                )
+        except Exception as exc:
+            print(f"  ⚠️ log_settings 异常（继续后续流程）: {exc}")
+
+        # 2.2 app_alert_check：激活状态检查（空 body，form 类型）
+        # HAR #120 + IPA BDInstall.m (kTTInstallServiceIsActivated) + APK com.bytedance.bdinstall.c：
+        # 新设备激活前必须传 is_activated=0，仅在服务端返回 data.is_activated=1 后本地才标记为 1。
+        is_activated_flag = "1" if self.device.device_info.get("is_activated") in (1, "1", True) else "0"
+        try:
+            alert_resp = self.device.call_api(
+                method="POST",
+                url="/service/2/app_alert_check/",
+                params={
+                    "iid": self.device.install_id,
+                    "ac": "WIFI",
+                    "app_name": V16_BUILD_META["app_name"],
+                    "channel": V16_BUILD_META["channel"],
+                    "device_platform": "iphone",
+                    "idfa": str(self.device.device_info.get("idfa") or DEFAULT_IDFA),
+                    "vid": self.app_log_vendor_id(),
+                    "device_token": self.device.device_token,
+                    "is_upgrade_user": "0",
+                    "version_code": APP_LOG_APP_VERSION,
+                    "device_id": self.device.device_id,
+                    "timezone": "8",
+                    "os_version": self.device.os_version,
+                    "aid": V16_BUILD_META["aid"],
+                    "is_activated": is_activated_flag,
+                },
+                body=None,
+                content_type="application/x-www-form-urlencoded",
+                log_service=True,
+                override_params=True,
+                extra_headers={
+                    "x-tt-request-tag": "t=0;n=1;s=-1" if is_activated_flag == "0" else "t=0;n=0;s=-1",
+                },
+            )
+            alert_ok = alert_resp.status_code == 200
+            print(f"  {'✓' if alert_ok else '⚠️'} POST /service/2/app_alert_check/ (is_activated={is_activated_flag}) -> HTTP {alert_resp.status_code}")
+            if alert_ok:
+                try:
+                    alert_json = alert_resp.json()
+                    if isinstance(alert_json, dict) and (alert_json.get("data") or {}).get("is_activated") == 1:
+                        self.device.device_info["is_activated"] = 1
+                    print(f"     body={alert_resp.text[:120]}")
+                except Exception:
+                    pass
+        except Exception as exc:
+            print(f"  ⚠️ app_alert_check 异常（可跳过）: {exc}")
+        return True
+
+    def step_app_log_batch1(self) -> bool:
+        """app_log 首包（launch + launch_trace，固定 s=-1；真机时序在 dtrait 之后）。"""
+        print("\n" + "=" * 80)
+        print("[步骤 app_log #1] 首包埋点上报 (launch + launch_trace, s=-1)")
+        print("=" * 80)
+        return self.send_app_log_batch(include_launch=True, request_from=7, request_tag="s=-1")
+
+    def step_app_log_reporting(self, include_stats_collect: bool = True) -> bool:
+        """步骤 2/6: 日志配置、激活检查与首包埋点上报（对齐 16.0.0 冷启动时序）。
+
+        兼容包装：log_settings + app_alert_check + app_log#1（+ 可选 stats_collect）。
+        """
+        print("\n" + "=" * 80)
+        print("[步骤 2/6] 日志配置与埋点上报 (log_settings / app_alert_check / app_log / stats_collect)")
+        print("=" * 80)
+
+        self.step_log_settings_and_alert()
+        # 2.3 app_log 首包（launch + launch_trace，固定 s=-1）
+        app_log_ok = self.step_app_log_batch1()
+        if include_stats_collect:
+            return self.step_stats_collect()
+        return app_log_ok
+
+    def step2_settings_and_risk_config(self) -> bool:
+        """步骤 3/6: 拉取全局配置、AB 实验与风控策略。"""
+        print("\n" + "=" * 80)
+        print("[步骤 2/5] 配置中心 / AB 实验 / 风控策略")
+        print("=" * 80)
+
+        endpoints = [
+            ("GET", "https://settings-api.doubao.com/service/settings/v3/", None, None),
+            ("GET", "https://abtest-ch.snssdk.com/common", None, None),
+            ("POST", "https://security.snssdk.com/api/byte/config/v5/", {"p1": []}, "application/json"),
+            # 对齐 HAR entry #100：GET /model/api/arithmetics（www.doubao.com），响应 Set-Cookie 下发新 odin_tt
+            ("GET", "https://www.doubao.com/model/api/arithmetics", None, None),
+        ]
+        for method, url, payload, ct in endpoints:
+            try:
+                arith_params = None
+                arith_override = False
+                if "arithmetics" in url:
+                    # 对齐 HAR entry101(1-based; www.doubao.com,200) 的 14 键口径：
+                    # status/app_name=Grace/channel/app_version/device_platform/sdk_version/
+                    # device_type/package_name/region/platform_sdk_version/device_id/
+                    # os_version/platformSDKVersion/aid。entry108(doubao.com,301) query 同为此 14 键。
+                    # 仅在此调用点用 override_params=True 跳过 build_common_params 合并
+                    # （脚本原 58 键合并 + app_name=nova_ai 与 HAR 不符），不改其他端点口径。
+                    arith_params = {
+                        "status": "0",
+                        "app_name": "Grace",
+                        "channel": V16_BUILD_META["channel"],
+                        "app_version": V16_BUILD_META["app_version"],
+                        "device_platform": "iphone",
+                        "sdk_version": "19.6.0",
+                        "device_type": self.device.device_type,
+                        "package_name": "com.bot.doubao",
+                        "region": "CN",
+                        "platform_sdk_version": "2.9.115",
+                        "device_id": self.device.device_id,
+                        "os_version": self.device.os_version,
+                        "platformSDKVersion": "2.9.115",
+                        "aid": V16_BUILD_META["aid"],
+                    }
+                    arith_override = True
+                resp = self.device.call_api(
+                    method=method, url=url, body=payload, content_type=ct, params=arith_params,
+                    override_params=arith_override,
+                )
+                print(f"  {'✓' if resp.status_code == 200 else '⚠️'} {method} {url} -> HTTP {resp.status_code}")
+                if "abtest-ch" in url and resp.status_code == 200:
+                    self._backfill_ab_sdk_version(resp)
+                # 解析 Set-Cookie 中的 odin_tt，更新设备会话（HAR entry #100：odin_tt 由该接口下发）
+                if "arithmetics" in url and resp.status_code == 200:
+                    new_odin = resp.cookies.get("odin_tt") or ""
+                    if not new_odin:
+                        # 兜底读原始 Set-Cookie 头（多值头时 CookieJar 可能漏收录）。
+                        _sc = resp.headers.get("Set-Cookie", "") or ""
+                        for _part in _sc.split(";"):
+                            _part = _part.strip()
+                            if _part.startswith("odin_tt="):
+                                new_odin = _part.split("=", 1)[1].strip()
+                                break
+                    if new_odin:
+                        self.device.odin_tt = new_odin
+                        self.device.device_info["odin_tt"] = new_odin
+                        print(f"     ✓ odin_tt 已刷新: len={len(new_odin)}")
+                        # 修复②：仅 arithmetics 响应真含新 odin_tt 才清除早期标记；
+                        # status==200 但无新值时保持早期态（HAR101 后真机仍渐进切换，不能全局清）。
+                        if getattr(self.device, "xss_early_stage", False):
+                            self.device.xss_early_stage = False
+                            self.device.device_info["xss_early_stage"] = False
+                            print("     ✓ x-ss-cookie 早期阶段已结束（切换 odin_tt 单值，依据：arithmetics 响应含新 odin_tt）")
+                    elif getattr(self.device, "xss_early_stage", False):
+                        print(
+                            "     ⚠️ arithmetics HTTP 200 但响应无新 odin_tt，保持 xss_early_stage=True"
+                            "（原因：Set-Cookie/resp.cookies 无 odin_tt，不清标记）"
+                        )
+                    if self.device_file:
+                            try:
+                                with open(self.device_file, "w", encoding="utf-8") as f:
+                                    json.dump(self.device.device_info, f, ensure_ascii=False, indent=2)
+                            except Exception:
+                                pass
+            except Exception as exc:
+                print(f"  ⚠️ {method} {url} 异常（可跳过）: {exc}")
+        return True
+
+    def _backfill_ab_sdk_version(self, resp: Any) -> None:
+        """解析 abtest 响应，把实验 vid 回填为 device_info["ab_sdk_version"]。
+
+        HAR 实证（#139 → #54/#26 解密）：ab_sdk_version 是逗号拼接的实验 vid 列表，
+        如 "19107806,18900581,19260756,18941076,16701861,18031001"（顺序不稳定，
+        #114 为另一排列）。其中 16701861/18031001 不在本次 abtest 响应中（本地持久化
+        的历史实验 vid），故规则：本次响应 type=1（AB 层）实验的 vid 按响应顺序拼接，
+        再把 device_info 中已存的历史 vid（不在本次响应里）追加在后、去重保序；
+        无任何元素时保持 ""（对齐未拉取 AB 实验前状态）。
+        """
+        try:
+            payload = resp.json() if hasattr(resp, "json") else {}
+        except Exception as exc:
+            print(f"     ⚠️ abtest 响应解析失败，ab_sdk_version 保持为空: {exc}")
+            return
+        data = (payload or {}).get("data") if isinstance(payload, dict) else None
+        if not isinstance(data, dict):
+            print("     ⚠️ abtest 响应无 data 实验字典，ab_sdk_version 保持为空")
+            return
+        vids: List[str] = []
+        for exp in data.values():
+            if not isinstance(exp, dict) or exp.get("type") != 1:
+                continue
+            vid = exp.get("vid")
+            if vid is not None and str(vid) not in vids:
+                vids.append(str(vid))
+        existed = str(self.device.device_info.get("ab_sdk_version") or "")
+        for old in (p.strip() for p in existed.split(",") if p.strip()):
+            if old not in vids:
+                vids.append(old)
+        if vids:
+            self.device.device_info["ab_sdk_version"] = ",".join(vids)
+            print(f"     ✓ ab_sdk_version 已回填（{len(vids)} 个 vid）: {self.device.device_info['ab_sdk_version'][:96]}")
+        else:
+            print("     ⚠️ abtest 响应无 type=1 实验 vid，ab_sdk_version 保持为空")
+
+    def step3_alice_launch_modules(self) -> bool:
+        """步骤 3/5: 调用 16.0.0 四路 Alice 启动接口。"""
+        print("\n" + "=" * 80)
+        print("[步骤 3/5] Alice 启动模块 (user/launch/core, basic, im, audio)")
+        print("=" * 80)
+
+        # 全新设备冷启动首启为 true；复用设备文件（已有 device_id）为 false
+        # （HAR #130 样本为已注册老设备 new_user=0，故 false/false）。
+        is_fresh = bool(self._is_fresh_device)
+        launches = [
+            ("/alice/user/launch/core",
+             {"is_first_install_cold_start": is_fresh, "is_first_cold_start": is_fresh}, True),
+            ("/alice/basic/launch", {}, False),
+            ("/alice/im/launch", {"im_config": False}, False),
+            ("/alice/audio/launch", {}, False),
+        ]
+        core_ok = True
+        for path, payload, required in launches:
+            resp = self.device.call_api(method="POST", url=path, body=payload)
+            ok = resp.status_code == 200
+            code = None
+            if ok:
+                try:
+                    code = resp.json().get("code")
+                except Exception:
+                    pass
+            print(f"  {'✓' if ok else '⚠️'} {path} -> HTTP {resp.status_code} code={code}")
+            if required and not ok:
+                core_ok = False
+        return core_ok
+
+    def _step_pre_chat_reporting(self) -> None:
+        """前置上报：真机 16.3.0 在 alice launch 后、stats_collect #2 前会发的三条接口。
+
+        - /location/info/：form body `locinfo=<base64(xor(0x9d, json))>`（urlencoded），
+          上报权限开关 / VPN / 代理 / 区域语言（真机 id=869 明文已核对）。
+        - /monitor/collect/batch/：heimdallr 崩溃监控批量上报（JSON body，带 settings_params）。
+        - /biz/onboarding/is_hit_risk_word：新用户引导词风控校验（JSON body）。
+        """
+        import base64 as _b64
+        import time as _time
+
+        # 1) /location/info/
+        try:
+            payload = {
+                "status": {
+                    "restricted_mode": 2,
+                    "permission": 40,
+                    "is_bluetooth_open": True,
+                    "system_region": "CN",
+                    "system_language": "zh-Hans-CN",
+                    "location_mode": 48,
+                    "device_type": 1,
+                },
+                "is_vpn": False,
+                "is_proxy": False,
+                "timestamp": int(_time.time()),
+                "upload_source": "bdlocation_background_switch",
+                "region_info": {
+                    "locale": "zh-CN",
+                    "system_language": "zh",
+                    "system_region": "CN",
+                },
+            }
+            import json as _json
+            raw = _json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            xored = bytes(c ^ 0x9D for c in raw)
+            enc = _b64.b64encode(xored).decode("ascii")
+            body = "locinfo=" + urllib.parse.quote(enc, safe="")
+            resp = self.device.call_api(
+                method="POST", url="/location/info/", body=body,
+                content_type="application/x-www-form-urlencoded",
+                params={"app_id": "482431", "sdk_version": "2.20.6", "use-olympus-account": "1"},
+            )
+            print(f"  {'✓' if resp.status_code == 200 else '⚠️'} /location/info/ -> HTTP {resp.status_code}")
+        except Exception as exc:
+            print(f"  ⚠️ /location/info/ 失败: {exc}")
+
+        # 2) /monitor/collect/batch/
+        try:
+            monitor_body = {
+                "settings_params": {
+                    "482431": {
+                        "is_dora_user": "0",
+                        "flow_build_job_id": "1026699840",
+                        "aid": "482431",
+                        "flow_process_name": "Grace",
+                        "ac": "WIFI",
+                        "app_name": "nova_ai",
+                        "timezone": "8",
+                        "os_version": "16.1.1",
+                        "crash_version": "1.0",
+                        "is_env_abnormal": "0",
+                        "update_version_code": "16000047",
+                        "app_version": "16.0.0",
+                        "device_model": self.device.device_type or "iPhone12,1",
+                        "appName": "nova_ai",
+                    }
+                },
+                "events": [],
+            }
+            resp = self.device.call_api(
+                method="POST", url="/monitor/collect/batch/", body=monitor_body,
+                params={"language": "zh", "host_aid": "482431", "device_performance_level": "3",
+                        "is_upgrade_user": "0", "region": "CN", "mcc_mnc": ""},
+            )
+            print(f"  {'✓' if resp.status_code == 200 else '⚠️'} /monitor/collect/batch/ -> HTTP {resp.status_code}")
+        except Exception as exc:
+            print(f"  ⚠️ /monitor/collect/batch/ 失败: {exc}")
+
+        # 3) /biz/onboarding/is_hit_risk_word
+        try:
+            risk_body = {
+                "text": [
+                    {"text": "你好", "is_hit": False, "item_id": 621559555702274},
+                ],
+                "scene": 1,
+                "rule_type": 1,
+            }
+            resp = self.device.call_api(
+                method="POST", url="/biz/onboarding/is_hit_risk_word", body=risk_body,
+            )
+            print(f"  {'✓' if resp.status_code == 200 else '⚠️'} /biz/onboarding/is_hit_risk_word -> HTTP {resp.status_code}")
+        except Exception as exc:
+            print(f"  ⚠️ /biz/onboarding/is_hit_risk_word 失败: {exc}")
+
+    def step4_preload_user_and_creativity(self) -> bool:
+        """步骤 4/5: 预热用户配置与创意入口（对齐 16.0.0 路径）。"""
+        print("\n" + "=" * 80)
+        print("[步骤 4/5] 用户配置与创意入口预热")
+        print("=" * 80)
+
+        preload_calls = [
+            (
+                "/alice/user/config/pull",
+                {
+                    "reason": 1,
+                    "objects": [
+                        1, 2, 3, 4, 5, 6, 7, 50, 60, 70, 71, 73, 74, 80, 90,
+                        110, 112, 113, 116, 117, 120, 130, 131, 140, 141, 142,
+                        149, 154, 143, 144, 153, 152, 177, 178, 1001, 1002,
+                        1004, 1005, 147, 175, 210, 211,
+                    ],
+                },
+            ),
+            ("/creativity/new_user_landing", {}),
+        ]
+        for path, payload in preload_calls:
+            resp = self.device.call_api(method="POST", url=path, body=payload)
+            print(f"  {'✓' if resp.status_code == 200 else '⚠️'} {path} -> HTTP {resp.status_code}")
+        return True
+
+    def step5_chat_lifecycle(
+        self,
+        message: str = "你好",
+        close_after: bool = True,
+        sinr_wait_seconds: float = 0.0,
+        retry_chat_delay: float = 0.0,
+    ) -> SSEResult:
+        """步骤 5/5: 执行完整会话闭环（进房 -> SSE 流式对话 -> 离场已读）。"""
+        print("\n" + "=" * 80)
+        print("[步骤 5/5] 完整会话闭环 (DouBaoChat)")
+        print("=" * 80)
+
+        chat = DouBaoChat(self.device)
+        self.last_chat = chat
+        chat_kwargs: Dict[str, Any] = {}
+        try:
+            import inspect
+
+            params = inspect.signature(chat.chat).parameters
+            if "sinr_wait_seconds" in params:
+                chat_kwargs["sinr_wait_seconds"] = sinr_wait_seconds
+            for name in params:
+                if name.startswith("retry_on_") and name.endswith("_delay"):
+                    chat_kwargs[name] = retry_chat_delay
+        except (TypeError, ValueError):
+            pass
+        result = chat.chat(message, close_after=close_after, **chat_kwargs)
+        self.last_sse_result = result
+        return result
+
+    def run_full_flow(
+        self,
+        message: str = "你好",
+        close_after: bool = True,
+        sinr_wait_seconds: float = 0.0,
+        retry_chat_delay: float = 0.0,
+        mssdk_live_relay: bool = False,
+        mssdk_fresh_seed: bool = False,
+        export_iphonems_dir: Optional[str] = None,
+        on_device_ready: Optional[Any] = None,
+    ) -> bool:
+        """运行完整端到端流程（唯一编排入口，真机 16.3.0 冷启动时序）。
+
+        stats_collect #1(fetch_config) → device_register(含 get_client_cert/get_sec_ts/account/info/v2)
+        → log_settings/app_alert_check → dtrait → app_log #1 → mssdk /sdi/get_token + /ri/report
+        → settings/risk + alice/*/launch → app_log #2 → (等待 delay_sec) stats_collect #2
+        → preload → chat/completion。
+        """
+        print("=" * 80)
+        print("豆包 16.0.0 全链路流程：首次打开 -> 对话结束")
+        print("=" * 80)
+        self.step_results = {}
+
+        # a. stats_collect 第一段（fetch_config）：真机最早发出，早于 device_register
+        ok = self.step_stats_collect_fetch_config()
+        self.step_results["stats_collect_fetch_config"] = ok
+        time.sleep(0.3)
+
+        # b. 设备注册（内部已含 get_client_cert → get_sec_ts → account/info/v2）
+        ok = self.step1_device_register()
+        self.step_results["device_register"] = ok
+        if not ok:
+            return False
+        self._sync_device_timing()
+        if callable(on_device_ready):
+            try:
+                on_device_ready()
+            except Exception as exc:
+                print(f"  ⚠️ on_device_ready 回调异常（继续流程）: {exc}")
+        time.sleep(0.5)
+
+        # c. log_settings + app_alert_check（真机在 dtrait 之前；app_log #1 在 dtrait 之后）
+        self.step_log_settings_and_alert()
+        self.step_results["log_settings_and_alert"] = True
+        time.sleep(0.5)
+
+        # d. dtrait 生成并绑定（bind_dtrait=true 时 POST /service/2/dtrait/）
+        encrypted_dtrait = self.step_dtrait_generate_and_bind()
+        self.step_results["dtrait"] = bool(encrypted_dtrait)
+        time.sleep(0.5)
+
+        # e. app_log #1（launch + launch_trace，固定 s=-1）
+        ok = self.step_app_log_batch1()
+        self.step_results["app_log_batch1"] = bool(ok)
+        time.sleep(0.5)
+
+        # f. MetaSec /sdi/get_token 与 /ri/report
+        if mssdk_live_relay and not export_iphonems_dir and self.device.device_id:
+            export_iphonems_dir = str(
+                Path(__file__).resolve().parent.parent
+                / "data"
+                / "devices"
+                / f"iphonems_{self.device.device_id}"
+                / ".iphonems"
+            )
+        mssdk_res = self.step_mssdk_report_and_token(
+            live_relay=mssdk_live_relay,
+            fresh_seed=mssdk_fresh_seed,
+            export_iphonems_dir=export_iphonems_dir,
+        )
+        self.last_mssdk_result = mssdk_res
+        self.step_results["mssdk_report_and_token"] = bool(mssdk_res.get("ok"))
+        time.sleep(0.5)
+
+        # g. 配置中心 / AB 实验 / 风控策略 + Alice 启动模块
+        self.step2_settings_and_risk_config()
+        self.step_results["settings_and_risk_config"] = True
+        time.sleep(0.8)
+        if not self.step3_alice_launch_modules():
+            print("❌ 核心启动步骤失败，终止流程")
+            self.step_results["alice_launch"] = False
+            return False
+        self.step_results["alice_launch"] = True
+        time.sleep(0.8)
+
+        # h. 补发第 2 批 app_log（携带 batch#1 回填的游客 uid 与 s=1）
+        ok = self.step_post_launch_app_log_batch()
+        self.step_results["app_log_batch2"] = bool(ok)
+        time.sleep(0.8)
+
+        # h2. 前置上报（真机 16.3.0 在 alice launch 之后、stats_collect #2 之前发出）：
+        #  - /location/info/（XOR-0x9d + base64 + locinfo= 编码，上报权限/VPN/区域）
+        #  - /monitor/collect/batch/（heimdallr 崩溃监控批量上报，JSON body）
+        #  - /biz/onboarding/is_hit_risk_word（新用户引导词风控校验，JSON body）
+        self._step_pre_chat_reporting()
+        time.sleep(0.3)
+
+        # i. 等待 delay_sec（构造参数 stats_collect_delay_seconds 优先覆盖）后 stats_collect #2
+        delay = (
+            float(self.stats_collect_delay_seconds)
+            if self.stats_collect_delay_seconds is not None
+            else float(self._stats_collect_delay_sec)
+        )
+        if delay > 0:
+            print(f"\n  ⏳ stats_collect 第二段前等待 {delay:.1f}s（delay_sec）...")
+            time.sleep(delay)
+        ok = self.step_stats_collect_second(encrypted_dtrait)
+        self.step_results["stats_collect_second"] = bool(ok)
+        time.sleep(0.8)
+
+        # j. 用户配置预热 + 会话闭环
+        self.step4_preload_user_and_creativity()
+        self.step_results["preload_user_and_creativity"] = True
+        time.sleep(0.5)
+        result = self.step5_chat_lifecycle(
+            message=message,
+            close_after=close_after,
+            sinr_wait_seconds=sinr_wait_seconds,
+            retry_chat_delay=retry_chat_delay,
+        )
+        self.step_results["chat"] = result.error is None
+        return result.error is None
+
+
+def main():
+    parser = argparse.ArgumentParser(description="豆包 16.0.0 首次打开到对话结束全链路脚本")
+    parser.add_argument("--sign-service", default="http://127.0.0.1:9999", help="本地 unidbg 签名服务地址")
+    parser.add_argument("--device-file", default=None, help="已有有效设备 JSON 文件路径（可选）")
+    parser.add_argument("--message", default="你好", help="发送的测试消息")
+    parser.add_argument("--allow-static-stats-collect-frame", action="store_true", default=False,
+                        help="允许 stats_collect 第二段在动态构建失败时回退 HAR #43 静态老设备帧（默认关闭）")
+    parser.add_argument("--stats-collect-delay-seconds", type=float, default=None,
+                        help="覆盖 stats_collect 服务端 delay_sec（默认读取服务端值，缺省 10s）")
+    parser.add_argument("--proxy", nargs="?", const="auto", default=None,
+                        help="出口代理：不传直连；--proxy 自动取巨量IP；--proxy <巨量取IP链接|ip:port|socks5h://user:passip:port>；环境变量 DOUBAO_PROXY 同效（取IP链接会自动现取新IP，TTL约50秒）")
+    args = parser.parse_args()
+
+    flow = DouBaoFullFlow(
+        sign_service=args.sign_service,
+        device_file=args.device_file,
+        proxy=args.proxy,
+        allow_static_stats_collect_frame=args.allow_static_stats_collect_frame,
+        stats_collect_delay_seconds=args.stats_collect_delay_seconds,
+    )
+    flow.run_full_flow(message=args.message)
+
+
+if __name__ == "__main__":
+    main()

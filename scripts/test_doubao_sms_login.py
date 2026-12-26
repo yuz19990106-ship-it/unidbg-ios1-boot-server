@@ -226,9 +226,12 @@ class DouBaoSmsLoginTest(unittest.TestCase):
             FakeHttpResponse(200, {"code": 0}),
         )[1]
         dev.call_api("POST", "/chat/completion", body={"x": 1}, stream=True)
+        # 游客态 /chat/completion 对齐 HAR #14/#9：Cookie 仅带 odin_tt，
+        # 完整四件套（odin_tt; odin_tt_v2; install_id; ttreq）由 x-ss-cookie 承载。
+        self.assertEqual(captured["headers"]["Cookie"], "odin_tt=ODIN")
         self.assertEqual(
-            captured["headers"]["Cookie"],
-            "odin_tt_v2=ODIN_V2; install_id=2002; ttreq=TTREQ; odin_tt=ODIN",
+            captured["headers"]["x-ss-cookie"],
+            "odin_tt=ODIN; odin_tt_v2=ODIN_V2; install_id=2002; ttreq=TTREQ",
         )
         self.assertNotIn("x-tt-token", captured["headers"])
 

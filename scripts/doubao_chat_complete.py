@@ -331,11 +331,23 @@ def parse_sse_stream(lines: Iterable[Union[str, bytes]]) -> SSEResult:
 class DouBaoChat:
     """豆包 16.0.0 完整对话实现。"""
 
-    def __init__(self, device_or_file: Union[str, DouBaoDevice], sign_service: str = "http://127.0.0.1:9999"):
+    # Badger fts 硬补丁默认开启：在原生引擎真正修完 fts 1003/1012/1014 之前，
+    # Python 侧必须保持对齐，否则 sinr 载荷与真机不一致。
+    # 可用 DouBaoChat(..., align_badger_fts=False) 或类属性临时关闭做对照。
+    align_badger_fts: bool = True
+
+    def __init__(
+        self,
+        device_or_file: Union[str, DouBaoDevice],
+        sign_service: str = "http://127.0.0.1:9999",
+        align_badger_fts: Optional[bool] = None,
+    ):
         if isinstance(device_or_file, DouBaoDevice):
             self.device = device_or_file
         else:
             self.device = DouBaoDevice(device_file=device_or_file, sign_service=sign_service)
+        if align_badger_fts is not None:
+            self.align_badger_fts = bool(align_badger_fts)
 
         self.conversation_id: Optional[str] = None
         self.bot_id: str = DEFAULT_BOT_ID
@@ -440,14 +452,34 @@ class DouBaoChat:
         print(f"  {'✓' if ok else '⚠️'} conversation/info: HTTP {response.status_code}")
         return ok
 
+    def _device_dtrait_headers(self) -> Optional[Dict[str, str]]:
+        """构造 /im/chain/single 的 x-tt-device-dtrait 头（值 = 设备 encrypted_dtrait）。
+
+        取值优先级：device.encrypted_dtrait 属性 > device.device_info["encrypted_dtrait"]；
+        两者均为空时返回 None（不传该头，不伪造）。
+        """
+        dtrait = getattr(self.device, "encrypted_dtrait", "") or ""
+        if not dtrait:
+            info = getattr(self.device, "device_info", None) or {}
+            dtrait = info.get("encrypted_dtrait") or ""
+        dtrait = str(dtrait)
+        if not dtrait:
+            return None
+        return {"x-tt-device-dtrait": dtrait}
+
     def get_conversation_history(self, limit: int = 20) -> bool:
-        """步骤 3b: 获取单会话历史消息链 (/im/chain/single, cmd=3100)。"""
+        """步骤 3b: 获取单会话历史消息链 (/im/chain/single, cmd=3100)。
+
+        对齐 HAR #886/#899：请求头带 x-tt-device-dtrait（值 = 设备 encrypted_dtrait，
+        与 /service/2/dtrait/ 的 encrypted_dtrait 逐字节一致）；设备无该字段时不带。
+        """
         if not self.conversation_id:
             return False
         print("\n[步骤 3b] 获取会话历史 (/im/chain/single, cmd=3100)...")
         response = self.device.call_api(
             method="POST",
             url="/im/chain/single",
+            extra_headers=self._device_dtrait_headers(),
             body={
                 "cmd": 3100,
                 "uplink_body": {
@@ -575,7 +607,10 @@ class DouBaoChat:
             return False
 
     def _align_badger_fts(self, payload_b64: str) -> str:
-        """把 Badger 载荷最后 3 个与真机不一致的 fid 对齐（1003/1012/1014）。
+        """把 Badger 载荷最后 3 个 fid（1003/1012/1014）对齐真机取值（默认开启）。
+
+        原生引擎尚未真正修完 fts 1003/1012/1014 之前，默认开启本补丁；
+        仅在显式关闭（DouBaoChat(..., align_badger_fts=False) 或类/实例属性置 False）时跳过。
 
         真机 12-09 / 12-13 (iPhone13,2) 与 12-25 21:04 抓包一致的取值：
           - fid=1003 = {"0": "-1"}（整项折叠；unidbg 当前为展开形态）
@@ -583,6 +618,8 @@ class DouBaoChat:
           - fid=1014 = "0"（iPhone13,2 真机；unidbg 当前为 "-1"）
         解码→改 fts→用同算法重新封装（ChaCha20 + murmur3 校验 + 新 nonce）。
         """
+        if not getattr(self, "align_badger_fts", False):
+            return payload_b64
         try:
             import badger_codec as bc
             did = str(self.device.device_id)
@@ -670,7 +707,9 @@ class DouBaoChat:
                 return None
             payload = data.get("badger_payload_data")
             if payload:
-                payload = self._align_badger_fts(payload)
+                # fts 对齐默认开启（原生引擎未修完 1003/1012/1014 前保持）；显式关闭时跳过。
+                if getattr(self, "align_badger_fts", True):
+                    payload = self._align_badger_fts(payload)
                 self.device.badger_payload_data = payload
                 # 保存原生回调 signal：服务端要求 badger_signal 与载荷内嵌 signal 一致，
                 # 不能用 time.time() 伪造。
@@ -716,6 +755,7 @@ class DouBaoChat:
         })
         extra_headers = {
             "x-tt-request-tag": "t=0;n=0;s=1",
+            "x-ss-dp": "482431",
             # HAR #15/#126 sinr 专属：passport-sdk-sign + passport-sdk-settings 带 x-tt-token 后缀
             # （其余接口的 passport-sdk-settings 只有前两项，因此此处覆写而非改全局常量）
             "passport-sdk-sign": "x-tt-token",
@@ -1007,6 +1047,7 @@ class DouBaoChat:
             ],
         }
 
+        # 最新真机 16.3.0 成功对话 guest2104（id=1022）实测带全部 6 个 bd-ticket-guard 头与 x-ss-dp
         chat_btg_headers = self.device.build_bd_ticket_guard_headers(
             path="/chat/completion",
             include_cert=False,
@@ -1232,11 +1273,15 @@ def main() -> int:
     ap.add_argument("--mode-id", default=None, help="可选覆盖 mode_id")
     ap.add_argument("--agent-mode", type=int, default=None, help="可选覆盖 agent_mode")
     ap.add_argument("--skip-sinr", action="store_true", help="跳过 dtrait/sinr 上报")
+    ap.add_argument("--align-badger-fts", action="store_true",
+                    help="兼容旧参数（Badger fts 1003/1012/1014 硬补丁默认已开启）")
+    ap.add_argument("--no-align-badger-fts", action="store_true",
+                    help="关闭 Badger fts 1003/1012/1014 硬补丁（仅对照诊断用）")
     ap.add_argument("--no-close", action="store_true", help="跳过离场/已读/刷新会话收尾步骤")
     args = ap.parse_args()
 
     dev = DouBaoDevice(device_file=args.device_file, sign_service=args.sign_service, proxy=args.proxy)
-    chat = DouBaoChat(dev)
+    chat = DouBaoChat(dev, align_badger_fts=not args.no_align_badger_fts)
     res = chat.chat(
         args.message,
         close_after=not args.no_close,

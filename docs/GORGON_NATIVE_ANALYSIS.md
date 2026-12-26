@@ -51,11 +51,11 @@ export JAVA_HOME=$(/usr/libexec/java_home -v 21 2>/dev/null || echo /Users/tbs/.
 sh ./mvnw -Dmaven.test.skip=false -Dtest='GraceIpaEngineTest#testNativeMsManagerHeaders' -DfailIfNoTests=false test
 ```
 
-## 已知限制（与偏移无关）
+## 已知限制（与偏移无关，含后续勘误注记）
 
-- 离线 unidbg 里 `MSManagerML` 用随机 sessionId 初始化，没有 `device_id / install_id / registration`，因此 **x-argus / x-ladon 是 8 字节 stub**；`GraceIpaEngine.isDegradedSignature()` 已显式识别并告警。
+- ~~离线 unidbg 里 `MSManagerML` 用随机 sessionId 初始化，因此 x-argus / x-ladon 是 8 字节 stub~~ → **已由 2026-12-10 与 2026-12-25 真机全量抓包证伪**：iOS 16.0.0 / 16.3.0 真机上 `x-argus` 恒为 4B `base64(uint32_le(x-khronos))`、`x-ladon` 恒为 `"AAAAAA=="`，均属常态值而非 stub/退化。
 - `x-gorgon` 本身由 URL+body+khronos 计算，离线可正常产出（`8404` 前缀）。
-- 设备身份不在 `MSManagerML` 上，而在配置对象 **`MSConfigML`**（见下节“身份来源追踪”）。仅注入 deviceID/BDDeviceID/installID 不足以让 argus/ladon 变长。
+- 设备身份不在 `MSManagerML` 上，而在配置对象 **`MSConfigML`**（见下节“身份来源追踪”）。
 
 ## 验证结果（本机实测，2026-12-04）
 
@@ -221,6 +221,22 @@ Keychain 流程（HookZz `instrument` Security 模块的 `SecItemCopyMatching` /
 - `GraceIpaEngine.isDegradedSignature()`：改为结构不变量判定——gorgon 52 hex 且 `"8404"` 前缀 + bytes 4~5 == `"0000"`；helios 恒 36 字节；argus 必须等于 khronos 小端 uint32（有 khronos 头时）。**medusa 长度改为下界判定（≥400 字节），不再用 `{445,493,509,701}` 白名单**——新注册设备实测 461~462 字节，白名单会误报退化。旧版本（argus 216 字符）保留长度判断；`x-ladon="AAAAAA=="` 不判退化。
 - `RealGorgonAlgorithm`（Java 回退）：`generateLadon()` 恒返回 `"AAAAAA=="`；`generateRealArgus()` 输出 `base64(khronos 小端 uint32)`（与真机 109/109 全等，不再有「离线 flag=0x30」概念）；删除死代码 deriveKey/deriveIV/pkcs7Pad。
 - `RealGorgonAlgorithmV16Test`（纯 Java）：校验回退 argus == LE(khronos) + `isDegradedSignature` 按结构不变量判定（真机形态不退化、argus 不一致/gorgon 缺 0000/medusa 621 字节判退化）。
+
+### 16.3.0 真机新建容器全链路签名头状态机更新（2026-12-26 `guest2104` 实测，未脱敏）
+
+> 数据源：`2026-12-25 21:04` 真机 `iPhone12,1`（iOS 16.1.1 / 豆包 `16.3.0`）新建空白 Crane 容器抓包（`device_id=2319294798814256`、`install_id=2319294798818352`）。
+
+| 阶段 / 请求 ID | `x-khronos` | `x-argus` (hex = LE khronos) | `x-gorgon` 前 12 hex | `x-medusa` 长度 (chars / bytes) | 触发里程碑 |
+|---|---|---|---|---|---|
+| `id=542..589`（冷启无 did） | `1798203867` | `22kuaw==` (`db692e6b`) | `8404xxxx0000` | **596c / 445B** | 空白容器未注册 |
+| `id=605..621`（注册后） | `1798203870` | `3mkuaw==` (`de692e6b`) | `8404xxxx0000` | **616c / 461B** (+16B) | `device_register` 注入 `did/iid` |
+| `id=635`/`646` (`/sdi/get_token`) | `1798203872` | `4Gkuaw==` (`e0692e6b`) | `8404xxxx0000` | **852c / 637B** | MetaSec 取 token 端点 |
+| `id=687` (`/ri/report`) | `1798203875` | `42kuaw==` (`e3692e6b`) | **`840400c90800`** | **892c / 669B** | `/sdi/get_token` 64B `f6` 回灌后上报 |
+| `id=692..1054`（含 `id=1022` `/chat/completion`） | `1798203875`–`1798203967` | `42kuaw==`–`P2ouaw==` | **`8404xxxx0800`** | **660c / 493B** (+32B) | MetaSec 激活后稳态业务签名 |
+
+**关键勘误（修正 12-10 结论）**：
+1. **`x-gorgon` bytes 4..5 不再恒为 `0000`**：在 16.3.0 新容器上，`/sdi/get_token` 返回 64B `f6` 并被 MetaSec 消费后，从 `id=687` `/ri/report` 起直至 `id=1022` `/chat/completion`（`8404c0e80800ce244f2feb70fdf38db1e435c05924486d584a21`），`x-gorgon` bytes 4..5 **全部翻转为 `0800`**。因此 `GraceIpaEngine.isDegradedSignature()` 若仅允许 `0000` 会将激活后的正常真机签名误判为退化。
+2. **`x-medusa` 长度精确反映 MetaSec 激活阶段**：冷启无 `did` `445B` → 注入 `did` `461B` → 回灌 `sdi/get_token` 响应后常规业务稳定在 **`493B`**（660 chars）；`x-helios` 恒为 48 字符（36B），`x-ladon` 恒为 `"AAAAAA=="`。
 
 ### 剩余缺口
 

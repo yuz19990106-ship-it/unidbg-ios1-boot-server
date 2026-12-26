@@ -1,8 +1,11 @@
 # dtrait/sinr `badger_payload_data` 协议分析与 unidbg 探针状态
 
-> 分析对象：`research/豆包-16.0.0.ipa` 主二进制 `Payload/Grace.app/Grace`（575MB，arm64 非 fat，image base `0x100000000`）。
-> 结论前置：早期分析曾推断可在 unidbg 直调生成 `badger_payload_data`，但后续探针未能复现抓包中的有效载荷：本地回调结果约 475–507B，而样本约 1205B；因此“可直接生成有效载荷”尚未证实。下文中早期可行性推断和调用示例不应视为已验证实现。
-> 与既有分析的关系：本文件补充 `docs/SECURITY_SDK_ANALYSIS.md` 第 2 节（Enigma 信封结构），此处重点是**类方法调用序列与 unidbg 封装方案**。
+> 分析对象：`research/豆包-16.0.0.ipa` 主二进制 `Payload/Grace.app/Grace`（548.6MB，arm64 非 fat，image base `0x100000000`）与 `2026-12-25 21:04` 真机新建容器抓包（`iPhone12,1` / iOS 16.1.1 / 豆包 `16.3.0`，未脱敏实录）。
+> **结论更新（2026-12-26 实锤勘误）**：
+> 1. **`/passport/dtrait/sinr/` 与 `/service/2/dtrait/` 是两条完全独立的加密链**（早期 12-10/12-14 文档将两者混为一谈，现已彻底分清）：
+>    - **`/passport/dtrait/sinr/`（`badger_payload_data`）** 走 **Badger v3.0**（`HKDF-SHA256 + RFC 8439 ChaCha20 (counter=5) + MurmurHash3_x86_32(seed=0x1313abcd)`），与 `BDInstallGFManager` / `CJPayISecEngimaImpl` / `SecKeyEncrypt` 无关；目前 `badger_codec.py` 已 100% 离线解出真机 1364B 完整 JSON 明文，且本地 Unidbg `collectMode=3` 已打通 `1277–1279B` 有效载荷并实测 `sinr` 返回 `error_code=0`。
+>    - **`/service/2/dtrait/`（`encrypted_dtrait`、`a0_...` / `b0_...`）** 走 **`BDInstallDtraitGenerator.m`**：由 4 个 `dispatch_once` 磁盘/启动时间采集器计算 **双层/单层 `MurmurHash3_x86_32(seed=0)`** 拼成 **精确 30 字节明文**，再用 `device_register` 下发的 RSA-2048 公钥（`dtrait_pk1`/`dtrait_pk2`）做 `SecKeyEncrypt(kSecPaddingPKCS1)` 得到 256B 密文。
+> 2. 与既有分析的关系：本文件补充并勘误 `docs/SECURITY_SDK_ANALYSIS.md` 第 2 节。
 
 ---
 
@@ -182,21 +185,61 @@ BDInstallDtraitBizUtil.encryptDtraitWithType:23 timtout:<ms> path:"/passport/dtr
 
 ---
 
-## 5. 采集字段的静态命名线索（实测值未还原）
+## 5. `BDInstallDtrait`（`a0_...` / `b0_...`）30B 明文与 4 采集器完整逆向实锤（2026-12-26 勘误）
 
-采集器命名即字段来源：`collectDM1`（设备型号/内存类）、`collectDC0`（CPU 类）、`collectDO0/DO1`（OS/系统类）、`collectDB0`（电池/启动类）、`collectDR1/DR2`（风控/越狱检测类）。
+> **重要勘误**：早期第 5 节推测 `collectDM1/DC0/DO0/DB0` 采集 CPU/内存/磁盘/网络/已安装应用 JSON 字典，**该推测已证伪**。通过 `Grace.i64` 反编译 `sub_1004D0ACC`（`generateOriginDtrait`）、`sub_1004D131C`、`sub_1004D13F8`、`sub_1004D2894`（`generateSecDtraitTimestamp`）及 4 个底层采集器，已 100% 还原精确算法与字节布局。
 
-参考 `data/captured/dtrait_structure.json` 的 schema（该文件是推测的字段清单，非解密真值，仅用于理解维度）：
+### 5.1 4 个采集器真实实现（均使用 `dispatch_once` 进程级缓存）
 
-- `cpu`：架构 / 核心数 / 频率 / 使用率
-- `memory`：total / available / used
-- `disk`：total / free / used
-- `network`：type(WIFI/LTE) / ssid / bssid / ip / carrier / mcc_mnc
-- `device`：model / brand / os / os_version / resolution / density / timezone / language
-- `apps`：已安装应用列表（bundle_id / version）
-- `security`：jailbroken / debugger_attached
+服务端在冷启动 `POST /service/3/device_sdk/stats_collect/`（`id=544` 响应 Sword 明文）下发 `dtrait_fields` 规则：
+```json
+[
+  {"index": 6, "name": "d_o0", "path": ["/var/mobile/Library/Carrier Bundles/Overlay"]},
+  {"index": 7, "name": "d_o1", "path": ["obliteration"]},
+  {"index": 8, "name": "d_m1"},
+  {"index": 2, "name": "d_b0"},
+  {"index": 5, "name": "d_c0", "path": ["/var/mobile/Library/Carrier Bundles"]}
+]
+```
 
-> 关键点：unidbg 直调时这些字段由采集器读设备环境自动填充。unidbg 里没有真实传感器/蜂窝数据，采集器会走到空值分支——但这正是 nil 值采集，**不影响加密成功**，只影响服务端对设备画像的判定（风控维度）。
+`sub_1004D0ACC` 按固定顺序依次采集其中 **4 项**（`d_o1` 未在 `sub_1004D0ACC` 内采集，故 4 项 × 5B = 20B）：
+
+| 顺序 | 字段名 | 索引字节 (`a2`) | 采集函数（`Grace` VA） | 底层数据源与格式化 | 真机 `guest2104` 实测明文值 |
+|---|---|---|---|---|---|
+| 1 | `d_m1` | `0x08` (`8`) | `sub_1004D10E0` → `+[BDInstallAxtraLT getMB0]` (`0x10038a418`) | 容器/系统基准时间（缓存 `qword_1219BF858`） | `1754714669.332471` |
+| 2 | `d_c0` | `0x05` (`5`) | `sub_1004D16B4` → `sub_1004D19F8` → `sub_1004D1A6C` → `sub_1004D1B4C` (`0x1004d1b4c`) | `stat` / `syscall(338)` 读 `/var/mobile/Library/Carrier Bundles` 的 `st_birthtimespec`，格式化 `"%ld.%06ld", tv_sec, llround(tv_nsec/1000.0)` | `41.269178` |
+| 3 | `d_o0` | `0x06` (`6`) | `sub_1004D1C08` → `sub_1004D19F8` → `sub_1004D1A6C` → `sub_1004D1B4C` | 同上，路径 `/var/mobile/Library/Carrier Bundles/Overlay` | `78.267526` |
+| 4 | `d_b0` | `0x02` (`2`) | `sub_1004D1F14` → `+[BDInstallAxtraBootUtils getBT0]` (`0x1004d2040`) | `sysctl({CTL_KERN=1, KERN_BOOTTIME=21})` 计算 `(double)tv_sec + (float)(tv_usec / 1e6)` 转 `NSNumber` 字符串 | `1797402491`（含微秒） |
+
+### 5.2 哈希算法：`sub_1004D131C` + `sub_1004D13F8`（标准 MurmurHash3_x86_32）
+
+- **`sub_1004D13F8(data, len, seed=0)`**：标准 **MurmurHash3_x86_32**（`c1=0xcc9e2d51`、`c2=0x1b873593`、`n=0xe6546b64`、`fmix32=0x85ebca6b / 0xc2b2ae35`、`seed=0`）。
+- **`sub_1004D131C(utf8Str, indexByte, highRiskBuf, lowRiskBuf)`**：
+  - **低危缓存（`qword_1219BF840`，`type=0` / `b0_`）**：`v11 = bswap32(Murmur3_32(utf8Str, strlen, 0))`，追加 `[indexByte (1B)] || [v11 (4B BE)]`；
+  - **高危缓存（`qword_1219BF838`，`type=1` / `a0_`）**：对上面 4 字节 `v11` 再做一次二次哈希 `v10 = bswap32(Murmur3_32(&v11, 4, 0))`，追加 `[indexByte (1B)] || [v10 (4B BE)]`。
+
+### 5.3 `sub_1004D2894`（`generateSecDtraitTimestamp`）精确 30 字节明文布局
+
+```text
+Offset   Size  Field                                   示例（真机 guest2104 高危 a0_, ts=1798203870）
+[0]      1B    (dtraitVersion & 0x0F) | (type==1?16:0) 0x10 (高危 type=1; 低危 type=0 为 0x00)
+[1..5]   5B    d_m1: [0x08] || be32(hash(d_m1))        08 078fefcb  (低危: 08 62093542)
+[6..10]  5B    d_c0: [0x05] || be32(hash(d_c0))        05 ee85f432  (低危: 05 fcbb8082)
+[11..15] 5B    d_o0: [0x06] || be32(hash(d_o0))        06 6c50a44a  (低危: 06 50c86626)
+[16..20] 5B    d_b0: [0x02] || be32(hash(d_b0))        02 f589c276  (低危: 02 90a62ae0)
+[21]     1B    固定分隔符 ASCII '_' (95)                5f
+[22..29] 8B    bswap64((uint64_t)timeIntervalSince1970) 000000006b2e69de
+------------------------------------------------------------------------------------------------
+合计 30B 明文 -> SecKeyEncrypt(dtrait_pk1, kSecPaddingPKCS1) -> 256B RSA-2048 密文 -> "a0_" + Base64(256B)
+```
+
+- **真机全链路跨通道自洽实证（`guest2104`，`device_id=2319294798814256`）**：
+  - `id=556` `device_register`（TTEncrypt v16 明文）：`mb_time="1754714669.332471"`
+  - `id=609` `/service/2/dtrait/` 请求体：`encrypted_dtrait="a0_sWEVYop5rVKNLLZ8jVO3lUrIYMTeEXwC0/M1/CcAxZlZz2rgxNcF8E3ckogeSJclSbxOmJMwwmQwnfBilX+l94Vsr7KftcohwUdulrfNWk2xbhF0PenB6zgVrEa5E4Xi0YCBJcKea3IlBzNn7gTM5dRfpGkt2uyBc0Vuf69olfCU4RHpvzaBi64/5kqxZ5JYHQIFyZ2JMkb1nDcICYL7xAEVbYLXUyb/UvLTklScDsSWGZu0gW5MUcY0Jn8FteLZbAWl3ZSYyxhYFFKWSWOI7Hdw3mNbqvOhMISwfPlc502MJQiFoJvmzPAREG9hdolEMsSzdR0gtbCK3j2KRqr9Uw=="`（256B RSA-2048）
+  - `id=768` `stats_collect #2`（三层加密 `tc -> gzip -> Sword -> Sword` 明文）：`header.encrypted_dtrait` 与 `id=609` 逐字节一致；`data.d_m1="1754714669.332471"`、`data.d_c0="41.269178"`、`data.d_o0="78.267526"`
+  - `id=839` `/passport/dtrait/sinr/`（Badger v3.0 1364B 解密明文）：`fts["11"]=1754714669332471000`、`fts["12"]=1797402491`、`fts["3003"]="41.269177666"`、`fts["3004"]="78.267526458"`、`fts["3012"]="1797402491.332471"`、`err={"1016":"f miss","3013":"dtrait risk cache empty"}`
+  - `id=886` / `id=899` `/im/chain/single` 请求头 `x-tt-device-dtrait`：与 `id=609` 逐字节一致。
+- **已确认的本地代码 Bug（commit `631cd80`）**：`GraceIpaEngine.java` L1336–L1361 误将 `plain[0..1]`（实际为 `0x00/0x10` + 首个字段索引 `0x08`）当作 2B 头并向 `plain[2..21]` 写入 20B `SHA-1(deviceId)`，不仅破坏了 4 组 `[index|Murmur3_32]` 结构，还**覆盖破坏了 `plain[21]=0x5F ('_')` 固定分隔符**，与 `stats_collect` / `sinr` 交叉校验冲突。后续必须从 4 个采集时间戳源头按设备生成自洽值，而非在 `SecKeyEncrypt` 出口覆盖字节。
 
 ---
 
@@ -249,13 +292,14 @@ BDInstallDtraitBizUtil.encryptDtraitWithType:23 timtout:<ms> path:"/passport/dtr
 
 ---
 
-## 7. 未知点与限制
+## 7. 剩余未知点与状态（2026-12-26 更新）
 
-1. **信封 8 字节头语义**：仅 1 份样本，无法判定 `da06ea3bd5c3d44a` 是否恒定、由何派生。不影响直调（原生生成），但影响「纯离线复刻」路线。
-2. **`bind_dtrait` 的 JSON 类型**：布尔 vs 字符串需实测。
-3. **config 注入路径**：`encryptDtraitWithType:` 内部如何取 config（从 GFManager 单例还是新构造）未全还原（OLLVM）；若走单例，需要先 `saveDtraitConfig:`。
-4. **采集器在 unidbg 的空值行为**：`UIDevice`/`ProcessInfo`/`SCNetworkReachability` 等未 mock 时返回 nil，采集器可能 crash 或走空分支——需在 unidbg 里 hook 这些系统 API。
-5. **cert 模式 vs nil-cert 信封长度验证**：`encryptDataToBinary`（nil-cert TLV 序列化）与 cert 模式是否同一函数、`p_customEncryptWithData` 与 `encryptDataToBinary` 的分工，因 OLLVM 未完全确定；直调时直接看输出长度是否 ≈1205B 即可快速判定走对了分支。
+1. **已解决项（移除旧未知点）**：
+   - Badger v3.0（`/passport/dtrait/sinr/` `badger_payload_data`）已 100% 逆向为 `HKDF-SHA256 + ChaCha20 (counter=5) + MurmurHash3_x86_32(seed=0x1313abcd)`（见 `scripts/badger_codec.py`），并已在真机 `guest2104`（`id=839`，1364B 明文）与 Unidbg `collectMode=3`（1277–1279B，线上 `sinr` 返回 `error_code=0`）双向验证通过。
+   - `BDInstallDtrait`（`/service/2/dtrait/` `a0_...` / `b0_...`）已 100% 逆向为 30B 明文 + `SecKeyEncrypt(kSecPaddingPKCS1)`（见第 5 节）。
+2. **当前剩余问题**：
+   - `GraceIpaEngine.java` 提交 `631cd80` 中 `SecKeyEncrypt` stub 误覆写 `plain[2..21]` 的补丁需回滚/改为源头时间戳自洽；
+   - `CJPayISecEngimaImpl`（nil-cert 模式 8B 头）仅用于支付/旧 Enigma 路径，不阻塞豆包游客冷启动与 `sinr` 链路。
 
 ---
 

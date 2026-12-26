@@ -1,5 +1,6 @@
 package com.anjia.unidbgserver.web;
 
+import com.anjia.unidbgserver.service.GraceIpaEngine;
 import com.anjia.unidbgserver.service.MssdkService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -32,6 +33,9 @@ public class MssdkController {
 
     @Resource
     private MssdkService mssdkService;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private GraceIpaEngine graceIpaEngine;
 
     /**
      * POST /api/mssdk/report
@@ -108,6 +112,14 @@ public class MssdkController {
         long t0 = System.currentTimeMillis();
         Map<String, Object> result = mssdkService.captureAll(
             deviceId, installId, scene, relayUrl, freshSeed, exportIphonemsDir);
+        // 回灌后导出的新设备 .iphonems 自动登记到主引擎：首次 MSManagerML 初始化前灌入沙盒
+        // 才生效；本进程已初始化后无法热切换（按设备种子需走独立 worker 进程）。
+        Object exportedDir = result.get("exported_iphonems_dir");
+        if (graceIpaEngine != null && deviceId != null && !deviceId.trim().isEmpty()
+            && exportedDir != null && !String.valueOf(exportedDir).trim().isEmpty()) {
+            graceIpaEngine.registerMsSeedDir(deviceId, String.valueOf(exportedDir));
+            result.put("ms_seed_registered", Boolean.TRUE);
+        }
         log.info("[HTTP-TRACE][POST /api/mssdk/capture] deviceId={} freshSeed={} hasRelay={} status={} capturedCount={} durationMs={}",
             deviceId, freshSeed, relayUrl != null && !relayUrl.isEmpty(),
             result.get("status"), result.get("captured_count"),

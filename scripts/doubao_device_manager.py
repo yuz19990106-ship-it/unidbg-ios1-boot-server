@@ -13,11 +13,14 @@
 import base64
 import hashlib
 import json
+import math
 import os
+import random
 import re
 import secrets
 import time
 import urllib.parse
+import uuid
 from typing import Any, Dict, Optional, Union
 
 import requests
@@ -110,6 +113,110 @@ def build_url_with_params(base_url: str, params: Dict[str, Any]) -> str:
     return urllib.parse.urlunsplit((split.scheme, split.netloc, split.path, encoded_query, split.fragment))
 
 
+def _existing_int(value: Any) -> Optional[int]:
+    """解析设备 JSON 中的整型字段；缺失或非法返回 None。"""
+    if value is None or value == "":
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _device_timing_seed(device_info: Dict[str, Any], device_id: str = "") -> str:
+    """设备时间上下文派生种子：device_id > 设备内 device_id > vendor_id > 已持久化随机种子。"""
+    return str(
+        device_id
+        or device_info.get("device_id")
+        or device_info.get("vendor_id")
+        or device_info.get("_timing_seed")
+        or ""
+    )
+
+
+def _derive_timing_tail(seed: str, label: str, modulo: int) -> int:
+    """按 sha256("<seed>:<label>") 确定性派生 [0, modulo) 范围内的尾数。"""
+    digest = hashlib.sha256(f"{seed}:{label}".encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], "big") % modulo
+
+
+def ensure_device_timing(device_info: Dict[str, Any], device_id: str = "") -> Dict[str, Any]:
+    """补齐/派生设备时间上下文并写回 device_info（跨端契约见 docs/REMEDIATION_2026-12-26.md）。
+
+    字段：mb_time / sys_install_sec / mcmeta_nsec / carrier_nsec / overlay_nsec /
+    boot_time_sec / boot_usec。已有字段保持不动，重复调用幂等。
+    """
+    # mb_time：MCMeta.plist 时间戳（全链路唯一基准）；缺失时生成距今 30~300 天的历史时间
+    mb_time_raw = device_info.get("mb_time")
+    if isinstance(mb_time_raw, (int, float)):
+        mb_time = f"{float(mb_time_raw):.6f}"
+    else:
+        mb_time = str(mb_time_raw or "").strip()
+    if not mb_time:
+        past_offset = random.uniform(30 * 86400, 300 * 86400)
+        mb_time = f"{time.time() - past_offset:.6f}"
+    device_info["mb_time"] = mb_time
+
+    try:
+        mb_val = float(mb_time)
+    except (TypeError, ValueError):
+        past_offset = random.uniform(30 * 86400, 300 * 86400)
+        mb_val = time.time() - past_offset
+        mb_time = f"{mb_val:.6f}"
+        device_info["mb_time"] = mb_time
+    mb_sec = math.floor(mb_val)
+    frac_nsec = int(round((mb_val - mb_sec) * 1e9))
+    if frac_nsec >= 1_000_000_000:
+        mb_sec += 1
+        frac_nsec -= 1_000_000_000
+
+    # 系统安装秒恒等于 floor(mb_time) - 25；MCMeta 纳秒 = mb_time 小数部分
+    sys_install_sec = _existing_int(device_info.get("sys_install_sec"))
+    if sys_install_sec is None:
+        sys_install_sec = mb_sec - 25
+    device_info["sys_install_sec"] = sys_install_sec
+
+    mcmeta_nsec = _existing_int(device_info.get("mcmeta_nsec"))
+    if mcmeta_nsec is None:
+        mcmeta_nsec = frac_nsec
+    device_info["mcmeta_nsec"] = mcmeta_nsec
+
+    # Carrier/Overlay 纳秒与开机微秒按设备确定性派生
+    seed = _device_timing_seed(device_info, device_id)
+    prev_seed = str(device_info.get("_timing_seed") or "")
+    if not seed:
+        # 无任何稳定标识时用随机种子（绝不用固定占位值，否则多台新设备尾数全碰撞）
+        seed = f"rand-{secrets.randbelow(1 << 63):x}"
+    # 种子从随机占位升级为稳定标识（如新建设备拿到 vendor_id）时重算派生尾数
+    reseed = bool(prev_seed) and prev_seed != seed and (
+        prev_seed == "pending" or prev_seed.startswith("rand-")
+    )
+    carrier_nsec = None if reseed else _existing_int(device_info.get("carrier_nsec"))
+    if carrier_nsec is None:
+        carrier_nsec = _derive_timing_tail(seed, "carrier_nsec", 1_000_000_000)
+    device_info["carrier_nsec"] = carrier_nsec
+
+    overlay_nsec = None if reseed else _existing_int(device_info.get("overlay_nsec"))
+    if overlay_nsec is None:
+        overlay_nsec = _derive_timing_tail(seed, "overlay_nsec", 1_000_000_000)
+    device_info["overlay_nsec"] = overlay_nsec
+
+    boot_usec = None if reseed else _existing_int(device_info.get("boot_usec"))
+    if boot_usec is None:
+        boot_usec = _derive_timing_tail(seed, "boot_usec", 1_000_000)
+    device_info["boot_usec"] = boot_usec
+    device_info["_timing_seed"] = seed
+
+    # 开机秒：距今 1~5 天，且必须晚于系统安装秒
+    boot_time_sec = _existing_int(device_info.get("boot_time_sec"))
+    if boot_time_sec is None:
+        boot_time_sec = int(time.time()) - random.randint(86400, 5 * 86400)
+    if boot_time_sec <= sys_install_sec:
+        boot_time_sec = sys_install_sec + random.randint(60, 3600)
+    device_info["boot_time_sec"] = boot_time_sec
+    return device_info
+
+
 class DouBaoDevice:
     """豆包 16.0.0 设备管理器（支持从文件或字典初始化）。"""
 
@@ -126,12 +233,22 @@ class DouBaoDevice:
         # （见 BdTicketGuardController 的 501 缺口契约），开启也只会拿到 available=false。
         self.bd_ticket_guard_from_sign_service = bd_ticket_guard_from_sign_service
         self._bd_ticket_guard_unavailable = False
+        # 设备时间上下文已同步到签名服的 device_id（仅在变更/force 时重新 POST，避免刷屏）
+        self._timing_synced_device_id = ""
         self.sign_service = sign_service.rstrip("/")
         self.base_url = base_url.rstrip("/")
         self.session = requests.Session()
         # 本地签名服务不得走代理；其余外网请求走代理（TTL 短时现取，见 resolve_proxy）
         self.session.trust_env = False
-        self.proxy = resolve_proxy(proxy or os.environ.get("DOUBAO_PROXY"))
+        raw_proxy = proxy or os.environ.get("DOUBAO_PROXY")
+        self._proxy_auto_url: Optional[str] = None
+        if raw_proxy:
+            _rp = str(raw_proxy).strip()
+            if _rp in ("auto", "juliang", "巨量"):
+                self._proxy_auto_url = JULIANG_PROXY_API_URL
+            elif "getips" in _rp or "juliangip.com" in _rp:
+                self._proxy_auto_url = _rp if "://" in _rp else f"https://{_rp}"
+        self.proxy = resolve_proxy(raw_proxy)
         if self.proxy:
             self.session.proxies = {"http": self.proxy, "https": self.proxy}
 
@@ -155,6 +272,10 @@ class DouBaoDevice:
         self.sec_user_id = str(self.device_info.get("sec_user_id", "") or "")
         self.mobile = str(self.device_info.get("mobile", "") or "")
         self.x_tt_token = str(self.device_info.get("x_tt_token", "") or "")
+        # 响应头 x-ms-token 捕获值（P1-5，随请求链路透传/持久化）
+        self.x_ms_token = str(self.device_info.get("x_ms_token") or "")
+        # x-tt-device-dtrait 持久化值（/service/2/dtrait/ 返回的 encrypted_dtrait）
+        self.encrypted_dtrait = str(self.device_info.get("encrypted_dtrait") or "")
         self.user_is_login = str(
             self.device_info.get("user_is_login")
             or ("1" if (self.uid or self.x_tt_token) else "0")
@@ -180,8 +301,99 @@ class DouBaoDevice:
         # install_id; odin_tt_v2; ttreq 分支（延至 arithmetics 刷新 odin_tt 后再清除）。
         self.xss_early_stage = bool(self.device_info.get("xss_early_stage"))
 
+        # 设备时间上下文：统一补齐/派生 mb_time 及跨端契约字段并挂到实例属性。
+        # 先固定 vendor_id / cdid 再派生时间尾数，确保全新设备（无 device_id）也有唯一
+        # 派生种子，不会因 "pending" 种子导致跨设备纳秒尾数碰撞。
+        if not self.device_info.get("vendor_id"):
+            if self.device_id:
+                self.device_info["vendor_id"] = str(
+                    uuid.uuid5(uuid.NAMESPACE_URL, f"doubao-vendor-{self.device_id}")
+                ).upper()
+            else:
+                self.device_info["vendor_id"] = str(uuid.uuid4()).upper()
+        if not self.device_info.get("cdid"):
+            if self.device_id:
+                self.device_info["cdid"] = str(
+                    uuid.uuid5(uuid.NAMESPACE_URL, f"doubao-cdid-{self.device_id}")
+                ).upper()
+            else:
+                self.device_info["cdid"] = str(uuid.uuid4()).upper()
+        self.ensure_timing_context()
+
         if self.device_id:
             print(f"✓ 设备已加载: device_id={self.device_id}, install_id={self.install_id}")
+
+    def ensure_timing_context(self) -> Dict[str, Any]:
+        """重新计算设备时间上下文并同步 self 属性，返回时间字段字典。"""
+        ensure_device_timing(self.device_info, self.device_id)
+        self.mb_time = str(self.device_info["mb_time"])
+        self.sys_install_sec = int(self.device_info["sys_install_sec"])
+        self.mcmeta_nsec = int(self.device_info["mcmeta_nsec"])
+        self.carrier_nsec = int(self.device_info["carrier_nsec"])
+        self.overlay_nsec = int(self.device_info["overlay_nsec"])
+        self.boot_time_sec = int(self.device_info["boot_time_sec"])
+        self.boot_usec = int(self.device_info["boot_usec"])
+        return {
+            "mb_time": self.mb_time,
+            "sys_install_sec": self.sys_install_sec,
+            "mcmeta_nsec": self.mcmeta_nsec,
+            "carrier_nsec": self.carrier_nsec,
+            "overlay_nsec": self.overlay_nsec,
+            "boot_time_sec": self.boot_time_sec,
+            "boot_usec": self.boot_usec,
+        }
+
+    def refresh_proxy(self) -> bool:
+        """刷新自动取 IP 的出口代理（仅当构造时传了 auto/巨量取IP链接）；失败返回 False。"""
+        if not self._proxy_auto_url:
+            return False
+        try:
+            new_proxy = fetch_socks5_proxy(self._proxy_auto_url)
+        except Exception as exc:  # noqa: BLE001
+            print(f"⚠️ 刷新出口代理失败: {exc}")
+            return False
+        self.proxy = new_proxy
+        self.session.proxies = {"http": new_proxy, "https": new_proxy}
+        print(f"  ↻ 已刷新出口代理: {new_proxy}")
+        return True
+
+    def sync_timing_to_sign_service(self, force: bool = False) -> bool:
+        """把设备时间上下文同步到签名服 /api/enhanced/device-timing。
+
+        仅在 self.device_id 非空且（force 或 device_id 变更）时发送；
+        任何异常静默降级（不抛），成功或失败都记录 _timing_synced_device_id 避免刷屏。
+        """
+        if not self.device_id:
+            return False
+        if not force and self._timing_synced_device_id == self.device_id:
+            return False
+        self._timing_synced_device_id = self.device_id
+        self.ensure_timing_context()
+        params = {
+            "deviceId": self.device_id,
+            "mbTime": self.mb_time,
+            "sysInstallSec": self.sys_install_sec,
+            "bootTimeSec": self.boot_time_sec,
+            "mcmetaNsec": self.mcmeta_nsec,
+            "carrierNsec": self.carrier_nsec,
+            "overlayNsec": self.overlay_nsec,
+            "bootUsec": self.boot_usec,
+        }
+        try:
+            resp = requests.post(
+                f"{self.sign_service}/api/enhanced/device-timing",
+                params=params,
+                timeout=5,
+            )
+            return resp.status_code == 200
+        except Exception:
+            return False
+
+    def remember_encrypted_dtrait(self, value: Any) -> None:
+        """持久化 encrypted_dtrait：同步 self.encrypted_dtrait 与 device_info。"""
+        val = str(value or "").strip()
+        self.encrypted_dtrait = val
+        self.device_info["encrypted_dtrait"] = val
 
     # Cookie 四件套的跟踪键：结构化字段为权威来源，cookie 长串仅作回填/补充。
     _COOKIE_TRACKED_KEYS = ("odin_tt", "odin_tt_v2", "install_id", "ttreq")
@@ -586,6 +798,8 @@ class DouBaoDevice:
 
     def generate_sign(self, url: str, body_bytes: bytes = b"", cookie: Optional[str] = None) -> Dict[str, str]:
         """调用本地 unidbg /api/gorgon/sign，按原始线上字节与 Cookie 生成签名头。"""
+        if self.device_id:
+            self.sync_timing_to_sign_service()
         sign_params: Dict[str, str] = {"url": url}
         if cookie:
             sign_params["cookie"] = cookie
@@ -712,13 +926,16 @@ class DouBaoDevice:
                 "bd-ticket-guard-iteration-version": "3",
             })
         elif log_service:
-            # 日志服务接口：HAR 显示不带 doubao_* / x-omni-request；
+            # 日志服务接口：HAR 显示不带 doubao_* / x-omni-request / x-ss-dp；
             # aid、x-tt-request-tag、bd-ticket-guard-* 因接口而异，由调用方通过 extra_headers 注入。
+            # （guest2104 实测：stats_collect / service/2/dtrait / log_settings / app_log /
+            #   /sdi/get_token 均不带 x-ss-dp；仅 /ri/report、/passport/dtrait/sinr/ 和业务接口带）
             pass
         else:
             headers.update({
                 "x-tt-request-tag": "s=1",
                 "x-omni-request": "1",
+                "x-ss-dp": V16_BUILD_META["aid"],
                 "doubao_device_brand": "iPhone",
                 "doubao_device_type": self.device_type,
                 "doubao_device_platform": "iphone",
@@ -772,19 +989,15 @@ class DouBaoDevice:
                 out[device_field] = value
         return out
 
-    def _ensure_local_ree_v2_keys(self):
-        """确保当前设备拥有持久化的软件态 P-256 (SECP256R1) REE 密钥对与 client_cert。
-
-        对齐真机抓包 log.doubao.com_2026_12_13_21_48_42.har #126 (/passport/dtrait/sinr/):
-          - bd-ticket-guard-version = 3
-          - bd-ticket-guard-iteration-version = 2 (无需 server_cert_sn 与 App Attest TEE)
-          - bd-ticket-guard-ree-public-key = Base64(65B 未压缩 SECP256R1 公钥 0x04||X||Y)
-          - bd-ticket-guard-client-cert = Base64("pub." + Base64(65B 客户端 P-256 公钥))
-        """
+    def _load_or_create_p256_key(
+        self, private_field: str, public_field: Optional[str] = None
+    ):
+        """加载或生成设备持久化的 P-256 (SECP256R1) 密钥对，返回 (private_key, public_b64)。"""
         from cryptography.hazmat.primitives.asymmetric import ec
         from cryptography.hazmat.primitives import serialization
 
-        priv_pem = str(self.device_info.get("bd_ree_private_key_pem") or "").strip()
+        priv_pem = str(self.device_info.get(private_field) or "").strip()
+        created = False
         if priv_pem:
             priv_key = serialization.load_pem_private_key(priv_pem.encode("utf-8"), password=None)
         else:
@@ -794,34 +1007,116 @@ class DouBaoDevice:
                 format=serialization.PrivateFormat.PKCS8,
                 encryption_algorithm=serialization.NoEncryption(),
             ).decode("ascii")
-            self.device_info["bd_ree_private_key_pem"] = priv_pem
+            self.device_info[private_field] = priv_pem
+            created = True
 
-        ree_pub_b64 = str(self.device_info.get("bd_ree_public_key") or "").strip()
-        if not ree_pub_b64:
+        # 新建私钥时必须重算公钥，避免与旧公钥字段错配；已有私钥时保留显式公钥
+        pub_b64 = (
+            ""
+            if created or not public_field
+            else str(self.device_info.get(public_field) or "").strip()
+        )
+        if not pub_b64:
             pub_bytes = priv_key.public_key().public_bytes(
                 encoding=serialization.Encoding.X962,
                 format=serialization.PublicFormat.UncompressedPoint,
             )
-            ree_pub_b64 = base64.b64encode(pub_bytes).decode("ascii")
-            self.device_info["bd_ree_public_key"] = ree_pub_b64
+            pub_b64 = base64.b64encode(pub_bytes).decode("ascii")
+            if public_field:
+                self.device_info[public_field] = pub_b64
+        return priv_key, pub_b64
 
-        client_cert_b64 = str(self.device_info.get("bd_ticket_client_cert") or "").strip()
-        if not client_cert_b64:
-            client_key = ec.generate_private_key(ec.SECP256R1())
-            client_pub_bytes = client_key.public_key().public_bytes(
-                encoding=serialization.Encoding.X962,
-                format=serialization.PublicFormat.UncompressedPoint,
+    def _ensure_local_client_cert_keys(self, force_regenerate_cert: bool = False):
+        """确保客户端证书密钥与 client_cert（与 REE 密钥分离，P1-6）。
+
+        - 私钥：bd_ticket_client_private_key_pem（旧设备 JSON 缺该字段时自动生成并写回 device_info）
+        - 公钥：bd_ticket_client_public_key
+        - bd_ticket_client_cert = base64("pub." + base64(65B 未压缩 P-256 公钥))；
+          设备文件已有非空 bd_ticket_client_cert 且未要求重生成时保留。
+        该密钥仅用于 get_client_cert CSR 与 bd-ticket-guard-static-sign；req_sign_ree 仍走 REE 密钥。
+
+        兼容旧设备 JSON（单密钥时代）：旧文件只有 bd_ree_private_key_pem / bd_ree_public_key，
+        且 bd_ticket_client_cert 内嵌的公钥就是 REE 公钥；此时缺 bd_ticket_client_private_key_pem 则平滑
+        复用 REE 私钥（不换密钥，避免破坏已注册/已绑定设备的证书链）。全新设备走双密钥拆分。
+        """
+        client_priv_field = "bd_ticket_client_private_key_pem"
+        client_pub_field = "bd_ticket_client_public_key"
+        existing_client_priv = str(self.device_info.get(client_priv_field) or "").strip()
+        existing_cert = str(self.device_info.get("bd_ticket_client_cert") or "").strip()
+        legacy_reuse = False
+        if not force_regenerate_cert and not existing_client_priv and existing_cert:
+            try:
+                raw = base64.b64decode(existing_cert).decode("ascii")
+                if raw.startswith("pub."):
+                    cert_pub_b64 = raw[4:]
+                    ree_pub = str(self.device_info.get("bd_ree_public_key") or "").strip()
+                    if not ree_pub:
+                        _, ree_pub = self._load_or_create_p256_key(
+                            "bd_ree_private_key_pem", "bd_ree_public_key"
+                        )
+                    if ree_pub and cert_pub_b64 == ree_pub:
+                        ree_priv_pem = str(
+                            self.device_info.get("bd_ree_private_key_pem") or ""
+                        )
+                        if ree_priv_pem.strip():
+                            # 旧单密钥设备：客户端证书密钥复用 REE 私钥/公钥，保持 cert 匹配
+                            self.device_info[client_priv_field] = ree_priv_pem
+                            self.device_info[client_pub_field] = ree_pub
+                            legacy_reuse = True
+            except Exception:
+                legacy_reuse = False
+        if legacy_reuse:
+            from cryptography.hazmat.primitives import serialization
+
+            client_priv = serialization.load_pem_private_key(
+                str(self.device_info[client_priv_field]).encode("utf-8"), password=None
             )
-            client_cert_raw = "pub." + base64.b64encode(client_pub_bytes).decode("ascii")
+            client_pub_b64 = str(self.device_info.get(client_pub_field) or "")
+            return client_priv, client_pub_b64, existing_cert
+
+        client_priv, client_pub_b64 = self._load_or_create_p256_key(
+            client_priv_field, client_pub_field
+        )
+        client_cert_b64 = existing_cert
+        cert_matches = False
+        if client_cert_b64:
+            try:
+                raw = base64.b64decode(client_cert_b64).decode("ascii")
+                cert_matches = raw.startswith("pub.") and raw[4:] == client_pub_b64
+            except Exception:
+                cert_matches = False
+        # 现有 cert 与客户端私钥不匹配（例如旧版随机生成过未落盘私钥的 client_key）时
+        # 必须同步刷新 cert，否则私钥与 bd_ticket_client_cert 错配。
+        if (not cert_matches) or force_regenerate_cert:
+            client_cert_raw = "pub." + client_pub_b64
             client_cert_b64 = base64.b64encode(client_cert_raw.encode("ascii")).decode("ascii")
             self.device_info["bd_ticket_client_cert"] = client_cert_b64
+        return client_priv, client_pub_b64, client_cert_b64
 
-        return priv_key, ree_pub_b64, client_cert_b64
+    def _ensure_local_ree_v2_keys(self):
+        """确保当前设备拥有持久化的软件态 P-256 (SECP256R1) REE 密钥对与客户端证书。
+
+        对齐真机抓包 log.doubao.com_2026_12_13_21_48_42.har #126 (/passport/dtrait/sinr/):
+          - bd-ticket-guard-version = 3
+          - bd-ticket-guard-iteration-version = 2 (无需 server_cert_sn 与 App Attest TEE)
+          - bd-ticket-guard-ree-public-key = Base64(65B 未压缩 SECP256R1 公钥 0x04||X||Y)
+            （REE 密钥，仅用于 req_sign_ree）
+          - bd-ticket-guard-client-cert = Base64("pub." + Base64(65B 客户端 P-256 公钥))
+            （客户端证书密钥派生，不再复用 REE 公钥）
+        """
+        ree_priv, ree_pub_b64 = self._load_or_create_p256_key(
+            "bd_ree_private_key_pem", "bd_ree_public_key"
+        )
+        _, _, client_cert_b64 = self._ensure_local_client_cert_keys()
+        return ree_priv, ree_pub_b64, client_cert_b64
 
     def _build_local_ree_v2_headers(
         self, path: str, include_cert: bool = False, ticket: str = ""
     ) -> Dict[str, str]:
-        """按真机 HAR #126 (iteration-version=2) 规范生成标准 ECDSA-P256-SHA256 bd-ticket-guard 头。"""
+        """按真机 HAR #126 (iteration-version=2) 规范生成标准 ECDSA-P256-SHA256 bd-ticket-guard 头。
+
+        req_sign_ree 使用 REE 私钥签名；client-cert 使用客户端证书密钥派生的 bd_ticket_client_cert。
+        """
         try:
             from cryptography.hazmat.primitives.asymmetric import ec
             from cryptography.hazmat.primitives import hashes
@@ -871,29 +1166,13 @@ class DouBaoDevice:
             return ""
 
     def _ensure_local_ree_v3_state(self):
-        """v3 (iteration-version=3) 本地软件态 REE 密钥（同一把 P-256 做 client-cert 与 static-sign）。"""
-        from cryptography.hazmat.primitives.asymmetric import ec
-        from cryptography.hazmat.primitives import serialization
-
-        priv_pem = str(self.device_info.get("bd_ree_private_key_pem") or "").strip()
-        if priv_pem:
-            priv = serialization.load_pem_private_key(priv_pem.encode("utf-8"), password=None)
-        else:
-            priv = ec.generate_private_key(ec.SECP256R1())
-            self.device_info["bd_ree_private_key_pem"] = priv.private_bytes(
-                encoding=serialization.Encoding.PEM,
-                format=serialization.PrivateFormat.PKCS8,
-                encryption_algorithm=serialization.NoEncryption(),
-            ).decode("ascii")
-        pub_bytes = priv.public_key().public_bytes(
-            encoding=serialization.Encoding.X962,
-            format=serialization.PublicFormat.UncompressedPoint,
+        """v3 (iteration-version=3) 本地软件态密钥：REE 私钥负责 ECDH-HMAC req_sign_ree，
+        客户端证书密钥负责 client-cert 与 static-sign（P1-6 双密钥拆分）。"""
+        ree_priv, ree_pub_b64 = self._load_or_create_p256_key(
+            "bd_ree_private_key_pem", "bd_ree_public_key"
         )
-        pub_b64 = base64.b64encode(pub_bytes).decode("ascii")
-        self.device_info["bd_ree_public_key"] = pub_b64
-        client_cert_b64 = base64.b64encode(("pub." + pub_b64).encode("ascii")).decode("ascii")
-        self.device_info["bd_ticket_client_cert"] = client_cert_b64
-        return priv, pub_b64, client_cert_b64
+        _, _, client_cert_b64 = self._ensure_local_client_cert_keys()
+        return ree_priv, ree_pub_b64, client_cert_b64
 
     def _tg_v3_ecdh_key(self) -> bytes:
         """v3: ECDH(REE priv, server_cert pub) → HKDF-SHA256(salt="", info="", L=32, offset=1)。"""
@@ -915,14 +1194,19 @@ class DouBaoDevice:
     def _build_local_ree_v3_headers(
         self, path: str, include_cert: bool = True, ticket: str = ""
     ) -> Dict[str, str]:
-        """bd-ticket-guard v3 头（已实网验收：static-sign 校验返回 0）。"""
+        """bd-ticket-guard v3 头（已实网验收：static-sign 校验返回 0）。
+
+        req_sign_ree 由 REE 私钥做 ECDH-HMAC（_tg_v3_ecdh_key）；static-sign 由
+        客户端证书私钥（bd_ticket_client_private_key_pem）签名，client-cert 用客户端证书公钥派生。
+        """
         import hmac as _hmac
         from cryptography.hazmat.primitives.asymmetric import ec
         from cryptography.hazmat.primitives import hashes
 
         if not path:
             return {}
-        priv, pub_b64, client_cert_b64 = self._ensure_local_ree_v3_state()
+        ree_priv, pub_b64, client_cert_b64 = self._ensure_local_ree_v3_state()
+        client_priv, _, _ = self._ensure_local_client_cert_keys()
         ecdh_key = self._tg_v3_ecdh_key()
         ts = int(time.time())
         content = f"ticket={ticket}&path={path}&timestamp={ts}"
@@ -954,7 +1238,7 @@ class DouBaoDevice:
         if sec_ts:
             hdrs["bd-ticket-guard-sec-ts"] = sec_ts
             hdrs["bd-ticket-guard-static-sign"] = base64.b64encode(
-                priv.sign(
+                client_priv.sign(
                     hashlib.sha256(f"sec_ts={sec_ts}".encode("utf-8")).digest(),
                     ec.ECDSA(hashes.SHA256()),
                 )
@@ -971,11 +1255,12 @@ class DouBaoDevice:
         except Exception as exc:
             print(f"  ⚠️ ticket_guard 依赖缺失: {exc}")
             return False
-        priv, _, _ = self._ensure_local_ree_v3_state()
+        self._ensure_local_ree_v3_state()
+        client_priv, _, _ = self._ensure_local_client_cert_keys()
         csr = (
             x509.CertificateSigningRequestBuilder()
             .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "bd-ticket-guard")]))
-            .sign(priv, hashes.SHA256())
+            .sign(client_priv, hashes.SHA256())
         )
         csr_b64 = base64.b64encode(csr.public_bytes(serialization.Encoding.PEM)).decode("ascii")
         body = urllib.parse.urlencode({"csr": csr_b64, "server_data": "1"})
@@ -1156,6 +1441,15 @@ class DouBaoDevice:
                 # 完整四件套（odin_tt; install_id; odin_tt_v2; ttreq）由 x-ss-cookie 承载。
                 if self.odin_tt:
                     cookie_header = f"odin_tt={self.odin_tt}"
+            elif getattr(self, "xss_early_stage", False) and not logged_in:
+                # 早期阶段（HAR #141/#120/#114/#100）：Cookie 仅带 odin_tt_v2/install_id/ttreq，
+                # 不带 odin_tt —— 否则 arithmetics 看到已有 odin_tt 就不再下发新值，
+                # 导致 xss_early_stage 永远清不掉（实测：带 odin_tt → 无 Set-Cookie；
+                # 去掉 odin_tt → Set-Cookie 下发新 odin_tt）。
+                cookie_header = "; ".join(
+                    p for p in cookie_header.split("; ")
+                    if p.strip() and not p.strip().startswith("odin_tt=")
+                )
             # 登录态保留完整 session Cookie（含 sessionid/sid_tt/uid_tt/sid_guard 等），不裁剪
             xss_cookie_header = (
                 cookie_header
@@ -1197,14 +1491,31 @@ class DouBaoDevice:
             print(f"  [BTG] {urllib.parse.urlsplit(full_url).path} hdrs={_btg_keys} static_sign={'bd-ticket-guard-static-sign' in _btg_keys}")
 
         # GET/POST 后自动从 Set-Cookie 同步 odin_tt_v2/ttreq/install_id/odin_tt（HAR #146/#100）
-        if upper_method == "GET":
-            _resp = self.session.get(full_url, headers=headers, timeout=timeout, stream=stream)
-        elif upper_method == "POST":
-            _resp = self.session.post(full_url, data=body_bytes, headers=headers, timeout=timeout, stream=stream)
-        else:
-            raise ValueError(f"不支持的 HTTP 方法: {method}")
+        try:
+            if upper_method == "GET":
+                _resp = self.session.get(full_url, headers=headers, timeout=timeout, stream=stream)
+            elif upper_method == "POST":
+                _resp = self.session.post(full_url, data=body_bytes, headers=headers, timeout=timeout, stream=stream)
+            else:
+                raise ValueError(f"不支持的 HTTP 方法: {method}")
+        except requests.exceptions.ConnectionError:
+            # 自动取 IP 的短效代理 TTL 到期会断连：刷新一次出口代理后重试同一请求
+            if not self.refresh_proxy():
+                raise
+            if upper_method == "GET":
+                _resp = self.session.get(full_url, headers=headers, timeout=timeout, stream=stream)
+            else:
+                _resp = self.session.post(full_url, data=body_bytes, headers=headers, timeout=timeout, stream=stream)
         try:
             self.sync_cookies_from_response(_resp)
+        except Exception:
+            pass
+        # 捕获响应头 x-ms-token（大小写不敏感）并持久化到设备对象与 device_info（P1-5）
+        try:
+            x_ms_token = self._find_header_ignore_case(getattr(_resp, "headers", None), "x-ms-token")
+            if x_ms_token:
+                self.x_ms_token = x_ms_token
+                self.device_info["x_ms_token"] = x_ms_token
         except Exception:
             pass
         # 自动捕获响应头中的 bd-ticket-guard-sec-ts / bd-ticket-guard-ts，供 Badger s_ts / s_ts_v2 注入

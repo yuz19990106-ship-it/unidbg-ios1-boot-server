@@ -453,3 +453,119 @@ curl -X POST "http://127.0.0.1:9999/api/enhanced/stats-collect/second" \
   --data-urlencode "gfConfig=rAAUA..." \
   --data-urlencode "encryptedDtrait=a0_..."
 ```
+
+---
+
+## 9. 16.3.0 真机新建容器（`guest2104`）`stats_collect` 与 `app_log` 内部安全事件未脱敏实录（2026-12-26 更新）
+
+> 数据源：`2026-12-25 21:04` 真机 `iPhone12,1`（iOS 16.1.1 / 豆包 `16.3.0` build `16030045`）新建空白 Crane 容器冷启至首次游客 `/chat/completion` 成功抓包（`/Users/tbs/.hermes/cache/scratch/doubao163/records.jsonl` + `/private/tmp/reqable_guest_2104/capture/`，`device_id=2319294798814256`，`install_id=2319294798818352`）。
+
+### 9.1 `stats_collect` 16.3.0 新容器实测（对比 16.0.0 HAR `#46`/`#43`）
+
+- **`id=544`（第一段，早于 `device_register` 130ms）**：918B `tc-v16` → `gzip` → 1008B Base64 → 705B Sword(`REQUEST`) → `{"fetch_config":true,"client_time":1798203867,"header":"<401B Sword>"}`；响应 `data`（Sword `RESPONSE` 561B）下发 `fields=[d_c0, d_o1, d_o0, d_m1, d_r1, d_r2]`、`dtrait_fields=[6:d_o0, 7:d_o1, 8:d_m1, 2:d_b0, 5:d_c0]`、`delay_sec=10`。
+- **`id=768`（第二段，13s 后）**：1958B `tc-v16` → `gzip` → 2396B Base64 → 1749B Sword(`REQUEST`)，内层各 Sword 明文全解：
+  - `header`（837B）：含 `device_id="2319294798814256"`、`install_id="2319294798818352"`、`sdk_version="10788890176"`，以及与 `id=609` `/service/2/dtrait/` 逐字节一致的 `encrypted_dtrait="a0_sWEVYop5rVKNLLZ8jVO3lUrIYMTeEXwC0/M1/CcAxZlZz2rgxNcF8E3ckogeSJclSbxOmJMwwmQwnfBilX+l94Vsr7KftcohwUdulrfNWk2xbhF0PenB6zgVrEa5E4Xi0YCBJcKea3IlBzNn7gTM5dRfpGkt2uyBc0Vuf69olfCU4RHpvzaBi64/5kqxZ5JYHQIFyZ2JMkb1nDcICYL7xAEVbYLXUyb/UvLTklScDsSWGZu0gW5MUcY0Jn8FteLZbAWl3ZSYyxhYFFKWSWOI7Hdw3mNbqvOhMISwfPlc502MJQiFoJvmzPAREG9hdolEMsSzdR0gtbCK3j2KRqr9Uw=="`。
+  - `data`（仅 3 项，**不含 `d_r2` App Store Receipt**）：
+    - `d_m1`（55B）：`{"errorMsg":"","data":"1754714669.332471","duration":0}`（与 `id=556` `device_register` 的 `mb_time` 完全一致）
+    - `d_c0`（47B）：`{"errorMsg":"","data":"41.269178","duration":0}`
+    - `d_o0`（47B）：`{"errorMsg":"","data":"78.267526","duration":1}`
+  - **关键实证**：新建空白 Crane 容器没有 `StoreKit/receipt`，因此 `stats_collect #2` 根本不上传 `d_r2`，依然顺利通过游客 `/chat/completion`；证明 **`d_r2` App Store Receipt 不是新设备游客放行的必要条件**。
+
+### 9.2 `log_settings`（`id=605`）与全部 29 批 `app_log`（`id=621..1147`）完整解密与内部风控黑匣子实录
+
+- **响应密钥与 `log_settings`（`id=605`）完整解密明文（1083B）**：
+  - `id=605` 请求明文携带 `key="31976E04-3F5E-4A64-9A86-8A9F188E"`（32B）、`iv="B725EF3A-F778-40"`（16B），随后全部 29 批 `app_log`（`id=621..1147`）均 100% 复用此同一对 `key`/`iv`。
+  - 使用 `AES-256-CBC + PKCS7 + GZIP` 现场解出 `id=605` 完整响应（496B 原始二进制密文 → 1083B 明文）：
+    ```json
+    {"config":{"real_time_events":["realtime_click","realtime_report","show_news_card","show_news_category_card","news_feed_stay_duration","news_detail_stay_duration","click_news_single_card","click_news_source_link","click_save_news_category","click_subscribe_switch","click_news_card_more","click_news_feed","click_broadcast_news_play","click_broadcast_news_pause","music_play_time","music_play_finish","show_music_card","music_play","music_pause","music_change","music_favourite","music_favourite_cancel","music_play_mode_change","music_progress_bar_click","music_floating_ball_show","music_floating_ball_close","music_user_like","music_show","music_user_dislike","music_resume","floating_window_click","floating_window_show","dora_wear_duration","obric_assistant_launch"],"batch_event_interval":60,"session_interval":30,"fingerprint_codes":[1,2,3,4,5,6],"bav_log_collect":false,"bav_ab_config":false,"bav_monitor_rate":0,"http_monitor_port":1024,"send_launch_timely":1,"use_old_encrypt":0,"use_new_encrypt":1,"fetch_interval":21600},"magic_tag":"ss_app_log","server_time":1798203872}
+    ```
+- **全部 29 批 `app_log`（`id=621..1147`）全量实解汇总**：
+  - 全会话共 29 个 `POST log.doubao.com/service/2/app_log/`（28 条 HTTP `200` + 1 条 `id=999` 连接断连由 `id=1054` 原样密文重传），全部 29 批请求体（`tc-v16 + gzip`）与 28 条响应体（144B `AES-256-CBC + gzip`）**100% 解密成功**。
+  - 累计上报 `event_v3 = 1548` 条（去重 `id=999/1054` 后 `1348` 条）、`launch = 4` 条、`terminate = 4` 条；28 条解密响应全部固定返回同一游客匿名档案：
+    ```json
+    {"magic_tag":"ss_app_log","message":"success","server_time":1798203872,"uid":1474869868368512,"user_is_auth":0,"user_is_login":0,"user_type":12}
+    ```
+  - **29 批明细与分段作用**：
+    | 批次 ID | HTTP | `tc` Seed 前 16 hex | 密文→明文 | `L`/`T`/`ev3` | 核心事件内容 |
+    |---|---|---|---|---|---|
+    | `621` | 200 | `cb2dac3668f8b2cd` | 13222→188251 | `2/0/200` | 冷启 `launch`、`account_userinfo_restore`、TicketGuard 初始 REE/TEE 建链 |
+    | `643` | 200 | `c00139b5ef503bc9` | 14214→118811 | `0/0/124` | 启动耗时、`bd_ticket_guard_create_signature`、App Attest 失败 #1/#2 |
+    | `861` | 200 | `e3dab2d8cd407498` | 52262→373196 | `0/1/200` | App Attest 失败 #3、`login_quota_result`、Gecko 离线包更新 |
+    | `876` | 200 | `8acc8c034f094c96` | 18550→159426 | `1/0/101` | `badger_detector_report`（`sinr` 3 阶段完整闭环）、模型下载统计 |
+    | `999`/`1054` | 断连/200 | `1db8a1cd567c0750` | 33510→329219 | `0/1/200` | App Attest 失败 #4、`bd_ticket_guard_atp_store`、网络监控（同密文重传） |
+    | `1060` | 200 | `f105d6ca74df2741` | 29350→295185 | `1/0/200` | App Attest 失败 #5（`1798203975793`, `scene="foreground"`）+ **游客首条消息发送闭环**（`message_send_by_user`、`message_send_result` `duration=735.55ms`、`message_send_loading_hide`，`is_tourist_mode=1`、`conversation_id="38461952960181762"`、`local_message_id="3CCE8740-461D-44F8-81A9-3AE079D6FBE8"`） |
+    | `1064` | 200 | `f105d6ca74df2741` | 12502→272439 | `0/0/200` | `messaging_read_position_record_trace`、`messaging_scroll_action_trace`、`flow_im_sdk_api_report` |
+    | `1067` | 200 | `98f6b0f5f7a7ff3f` | 11014→89876 | `0/0/51` | `flow_im_chunk_velocity`、`flow_im_message_adapter_status`、`reply_message`（流式回复渲染完成） |
+    | `1091` | 200 | `34bb179f01c8603a` | 5174→31455 | `0/1/18` | `leave_chat_page`（`item_id="7234781073513644036"`）、`app_will_resign_active`、`application_state_changed` |
+    | `1068..1147`（其余 19 批） | 200 | 10 组短窗复用 seed | 2118~3334→3949~17546 | `0/0/1~7` | 几乎全为 `geckosdk_update_aggr_stats`（外加 `1107` 含 1 条 `frontier_connection_activity`） |
+- **从 `app_log` 解密出的关键内部安全埋点（未脱敏，直接证实 TicketGuard / AppAttest / Badger 真机行为）**：
+  1. **TicketGuard v3（`bd_ticket_sdk_version: 4.0.5-rc.0`）双密钥分工（`id=621`/`id=643`）**：
+     - 冷启 `1798203867613` 查 TEE Keychain 3 次均报 `SecItemCopyMatching failed with status: -25300`（新容器空 Keychain 正常现象）；
+     - `1798203867619` 初始化 **REE 软件密钥**（`ree_pub="BOLuCqeZr/BQjVT0ztc0Zxs2oCIcGDnbsiR1sXmG/A9vt5QmQUHLUv4PGetwvwDi3DZMDQ/MP9qYtaEwiBbmpyI="`、`ecdh_key_from="DeltaEcdhKeyFromPub"`，每请求 `client-data.req_sign_ree` 走 `key_type="ree_ecdh_hmac"`）；
+     - `1798203867638` 生成 **TEE 密钥**（`tee_pub="BKobzYXpP6bT3AKjwvVJJ9YkoZTTDKjIFyTGMxi7QU0jgxLo+bOdPRpiRq+bAgwAx8sqIm5nuGltnBX2doXLm68="`），`1798203867659` 生成 CSR（`bd_ticket_guard_get_csr` `error_code=0`），`1798203869913` 在 `get_sec_ts` 返回 `#SUXXBMvuy6tdFBtMIrMj0eMtKeuwFlroPU7i/btjYZv1G2w5/XaruPYzbGZ6` 后由 TEE 私钥生成固定 `bd-ticket-guard-static-sign`（`bd_ticket_guard_create_tee_static_sign_success`）；`1798203870601` 完成 `get_client_cert` 拿到 `remote_server_cert_sn_str="533240336124694022040808462028007165443034493949"`。
+  2. **Apple App Attest 在真机新建容器里 5 次全败（`id=643`/`id=861`/`id=999`/`id=1054`/`id=1060`）**：
+     - 全程共 5 条 `bd_ticket_guard_key_attestation_result`（`stage="end"`）：
+       - `1798203872986` (`scene="preload"`, `dc_key_id="mWDoKbORzQkAvK5TE8opwjUXGaoC4xVhCO06iiIq74M="`)
+       - `1798203873444` (`scene="preload"`, `retry_scene="apple_compensation"`, `dc_key_id="RB6TL+vEv5cJN4O5XCkc+ePeCgEZfkpcqdxMsS0PcFs="`)
+       - `1798203912752` (`scene="foreground"`, `dc_key_id="8VCg4oSvTRk1U8Cn8niig1JMf0zcrbU8Ddh8OvGE57c="`)
+       - `1798203915494` (`scene="foreground"`, `retry_scene="apple_compensation"`, `dc_key_id="2Z7d/8qACxPe2CI7z6YqC/AG+61QrbNUk5PmOLHas8E="`)
+       - `1798203975793` (`scene="foreground"`, `attest_finish_since_sdk_init_ms=102376`)
+     - **5 次结果完全一致**：`is_success="false"`、`error_code=3`、`localized_error_code="1002"`、`error_desc="未能完成操作。（com.apple.devicecheck.error错误3。）"`、`server_verify_attempt_count=0`。
+     - **定论**：抓包中多次出现的 `CONNECT register.appattest.apple.com` 均以本地 `DCError 3` 失败告终，从未向豆包服务端提交成功过任何 App Attest 证明，而 `/chat/completion` 依然 `200` 正常出答——**彻底排除 Apple App Attest 是新容器游客放行门槛**。
+  3. **Badger `sinr` 三阶段实录（`id=876` `badger_detector_report`）**：
+     - `1798203889832`：`collect_stage="collect_pre"`, `trigger_stage="periodic_first"`, `collect_mode=3`, `scene_id=23`, `config_version="20261216.1"`, `account_setup_duration=22228`；
+     - `1798203892428`：`collect_stage="collect_finished"`, `collect_duration=2594`, `is_full_finished=1`, `size=1840`；
+     - `1798203892743`：`collect_stage="report_finished"`, `urlpath="/passport/dtrait/sinr"`, `logid="20261225210452437CEC9294C5343DF1F5"`, `error_code=0`, `csrf_token_status=1`。
+
+### 9.3 Heimdallr `/monitor/collect/batch/` 完整双向解密实锤（`FlowBasicDynamic.framework` 逆向）
+
+> 此前未解的 `mon.zijieapi.com` / `mon.doubao.com` `/monitor/collect/batch/` 响应 `{"data":"<536字符 Base64 -> 400B>"}` 已通过静态逆向 `Payload/Grace.app/Frameworks/FlowBasicDynamic.framework/FlowBasicDynamic` **100% 破解并现场解出全部 5 条真实响应明文**。
+
+1. **二进制定位与精确解密算法**：
+   - **所在模块**：`FlowBasicDynamic.framework/FlowBasicDynamic`（179MB 动态库，Heimdallr + Hermas 均位于此而非主二进制 `Grace`）：
+     - `+[HeimdallrUtilities payloadWithDecryptData:withKey:iv:]` @ `0x3668f0`
+     - `-[NSData HMDAES128DecryptedDataWithKey:iv:]` @ `0x2f37b0` → `-[NSData HMDAES128Operation:key:iv:]` @ `0x37b048`（调用 `CCCrypt(kCCDecrypt, kCCAlgorithmAES, kCCOptionECBMode|..., keyLen=16)`）
+     - `+[HeimdallrUtilities removeDollarPadding:]` @ `0x2fb6fc`（循环剥离尾部 `0x24` 即 `'$'` 字符）
+     - 调用点：`0x338930`、`0xe04f78`（读取响应 JSON `"data"` 与 **HTTP 响应头 `"ran"`** 作为 16 字节 AES-128 密钥）；Hermas C++ 上传服务 `upload_service.cpp` @ `0x400b060` 解析解密后的 `settings_info` 与 `downgrade_rule`。
+   - **精确解码链路（实测 5/5 逐字节命中）**：
+     ```text
+     key16 = response.headers["ran"]                 // 16B ASCII，本次 5 条响应均为 "yuNttCSojTyxZods"
+     ct    = Base64Decode(response.json["data"])     // 400B (25 × 16B)
+     ptRaw = AES-128-ECB-Decrypt(ct, key16, nopad)   // 400B，尾部填充 12~16 个 '$' (0x24)
+     json  = ptRaw.rstrip(b"$").decode("utf-8")      // 完整 JSON 明文
+     ```
+2. **全部 7 条 `/monitor/collect/batch/` 上行（`tc-v16 + gzip`）与下行（`AES-128-ECB + '$' padding`）未脱敏实解**：
+
+   | 请求 ID | 域名 | 上行上报 `aid` 与事件明细 | 响应 `ran` 头 | 尾部 `$` 数 | 下行解密完整明文关键字段 |
+   |---|---|---|---|---|---|
+   | `616` | `mon.zijieapi.com` | `aid=482431`（2 条：`service_monitor` `enter_page` `login_home` + `event_main_cvs_result`） | `yuNttCSojTyxZods` | 16B | `message="success"`, `server_time="1798203871"`, `is_crash=0`, `success_count=1`, `error_count=0`, `downgrade_rule={"duration":600,"other":{"default":1},"service_monitor":{"default":1}}`, `server_code=0`, `settings_info=null` |
+   | `710` | `mon.doubao.com` | `aid=2085`（`hmd_sandbox_type`: `default_miss_root`）+ `aid=306184`（`bd_location_lazy_init`） | `yuNttCSojTyxZods` | 16B | `message="success"`, `server_time="1798203876"`, `is_crash=0`, `success_count=2`, `error_count=0` |
+   | `737` | `mon.doubao.com` | `aid=8398`（`service_monitor` `JsWorker`, `biz_name="pay_intelligence"`, `vmsdk_version="4.5.6"`） | `yuNttCSojTyxZods` | 12B | **`message="drop data"`, `server_time="1798203878"`, `is_crash=1`, `success_count=-1`, `error_count=-1`** |
+   | `877`/`879` | `mon.doubao.com` | `877` 断连重试为 `879`：`aid=482431`（9 条：`bd_better_will_clear_monitor`、`bd_better_monitor`、4 条 `event_main_cvs_result`、`login_quota_result`、2 条 `memory` 性能监控）+ `aid=8398`（重传 `JsWorker`） | `yuNttCSojTyxZods` | 16B | `message="success"`, `server_time="1798203915"`, `is_crash=0`, `success_count=2`, `error_count=0` |
+   | `1070`/`1073` | `mon.doubao.com` | `1070` 断连重试为 `1073`：`aid=23330`（`service_monitor` `daily_user`） | `yuNttCSojTyxZods` | 16B | `message="success"`, `server_time="1798203980"`, `is_crash=0`, `success_count=1`, `error_count=0` |
+
+   - `id=616` 完整未脱敏响应明文：
+     ```json
+     {"magic_tag":"ss_app_log","message":"success","server_time":"1798203871","is_crash":0,"stop_interval":3600,"configs":{"debug_settings":{"should_submit_debugreal":0},"file_settings":{"should_upload_file":0}},"success_count":1,"error_count":0,"quota_status":"","downgrade_rule":{"duration":600,"other":{"default":1},"service_monitor":{"default":1}},"server_code":0,"settings_info":null}
+     ```
+   - `id=737` 完整未脱敏响应明文（`message="drop data"` 导致字节 32 起 ECB 密文块整体后移 2B）：
+     ```json
+     {"magic_tag":"ss_app_log","message":"drop data","server_time":"1798203878","is_crash":1,"stop_interval":3600,"configs":{"debug_settings":{"should_submit_debugreal":0},"file_settings":{"should_upload_file":0}},"success_count":-1,"error_count":-1,"quota_status":"","downgrade_rule":{"duration":600,"other":{"default":1},"service_monitor":{"default":1}},"server_code":0,"settings_info":null}
+     ```
+
+### 9.4 其余全部监控配置 / 日志上报接口收口与 `tc-v16` Seed 复用规律
+
+- **Heimdallr / Hybrid 监控策略拉取（均为明文 JSON + `gzip`）**：
+  - `id=549` `POST mon.zijieapi.com/monitor/appmonitor/v4/batch_settings`（请求 2275B / 响应 64458B，`aid=[2085, 306184, 482431]`）
+  - `id=610` `POST mon.zijieapi.com/monitor/appmonitor/v5/batch_settings`（请求 6227B / 响应 155332B，8 个 `aid=[1792, 2085, 2559, 290983, 306184, 3691, 482431, 8560]`）：下发 `482431.general.slardar_api_settings`，明确开启 `crash_upload.enable_encrypt=1`、`exception_upload.enable_encrypt=1`、`perf_event_upload.enable_encrypt=1`、`hermas_setting.upload_interval=30`、`max_file_size=0.25`、`fetch_setting_interval=259200`。
+  - `id=677` `POST mon.doubao.com/monitor/appmonitor/v5/batch_settings`（请求 10004B / 响应 101793B，13 个 `aid`，其中 `482431` 返回 `code=1, message="not modified"`）。
+  - `id=582` `POST mon.zijieapi.com/monitor_web/settings/hybrid-settings`（请求 262B / 响应 40842B）：WebView / Lynx Hybrid 监控采样规则（`bid_info`）。
+- **其他非加密上报 / 配置接口核验（全量清点 `id=538..1202` 全部 118 个非 CDN 接口，零遗漏日志上报）**：
+  - `id=547` `GET timon.zijieapi.com/api/timon_config_proxy/config/get`（响应 35500B 明文 JSON）：字节隐私合规规则引擎下发（`custom_settings.rule_engine_strategy_sets_v2` 与 `sdk_kit_config`），不含上报加密体。
+  - `id=636` `GET tnc3-bjlgy.zijieapi.com/get_domains/v5/`（响应 96285B 明文 JSON）：TTNet 域名调度与网络遥测开关（`report_native_requestlog`、`ttnet_enable_cronet_request_report`、`disable_frontier_msg_report`），并明文下发 Keyhub v2 `encrypt_config_v1`（含兜底预共享密钥 `bk_k` / `bk_t`，详见 `docs/SECURITY_SDK_ANALYSIS.md` 第 9.2 节）。
+  - `id=684`/`854`/`857` `POST i.snssdk.com/api/neptune/v3/sdk/PackLiveSDK`：明文 JSON，直播/火山 HTTPDNS 域名解析与节点调度（`GetDomainInfosRequest` / `HTTPDNSRequest` / `SelectNodeRequest`），非日志上报。
+  - `id=1023` `POST api0-normal-hl.doubao.com/alice/slot/action_bar_v3/thinkmode_memory_report`：明文 JSON（269B → `{"data":null,"code":0,"msg":"","message":""}`），上报思考模式偏好（`model_reasoning_effort=3`, `agent_mode=2`, `mode_id="1"`）。
+  - `id=592` `/passport/account/info/v2/`（游客返 `error_code=13`）、`id=604/864/1053` `security.snssdk.com/api/byte/config/v5/`（`{"p1":[]}`）、`id=651` `/alice/user/launch/core`（`is_first_install_cold_start=true`）、`id=655` `/service/2/app_alert_check/`（`{"message":"success"}`）、`id=664` `/cloudpush/update_live_activity_token/`（`status_code=0`）、`id=674` `pitaya.bytedance.com/api/v4/pitaya/distribute`（下发 `walking_fusion_location` 业务模型）、`id=902` `/biz/onboarding/is_hit_risk_word`、`id=1005` `/im/conversation/info`（游客会话 `conversation_id="38461952960181762"`、`creator_id="1474869868368512"`）。
+- **`tc-v16` 32B Seed 短窗口复用规律**：
+  - 跨接口复用：`id=544`（`stats_collect #1`）与 `id=556`（`device_register`）共用 seed `d65a1fb6e09f2ad1205a4ec7...`；`id=605`（`log_settings`）、`id=616`（`monitor/collect/batch`）与 `id=621`（`app_log #1`）共用 seed `cb2dac3668f8b2cdeb4417c8...`；
+  - 同接口短窗复用：29 批 `app_log` 共仅产生 17 个唯一 32B seed，相邻 1 秒内发出的 2~3 个批次复用同一 seed（如 `1060/1064`、`1067/1068/1072`、`1076/1078`、`1091/1095`、`1107/1110`、`1117/1119`、`1123/1130`、`1135/1137`、`1140/1142`、`1144/1147`）；网络重传请求（`id=877/879`、`id=999/1054`、`id=1070/1073`）原样重发密文与 seed。

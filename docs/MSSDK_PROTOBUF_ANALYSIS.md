@@ -263,14 +263,67 @@ Protobuf `sint64` 对非负时间戳 `ts` 的编码为 `ts << 1`，解码公式�
 
 ---
 
-## 5. 内层密文（`f4` / `f6`）边界说明
+## 5. 16.3.0 最新真机新建容器抓包对照与 MetaSec 原生调用链（2026-12-26 实测更新，未脱敏）
 
-1. **请求内层 `f4`（`5,584 B` / `1,072 B`）**：熵值 `7.97` / `7.79`，由 MetaSec ML 汇总 `risk_sensor_cache`（传感器、UI/键盘、网络、AVDML/VMP 调用栈完整性与 Keychain 状态）加密生成；Unidbg 离线直调 `getReportRaw:customInfo:mode:` 仅得 `67 B`（`f4=48 B`），不含完整传感器密文。
-2. **响应内层 `f6`（`32 B` / `64 B`）**：严格 16 字节块对齐，由客户端 MetaSec VMP 保护代码结合请求会话上下文消费并更新本地持久化状态（`Library/.iphonems/mssdk/ml/` 与 Keychain）。当前仓库仅解析外层 Protobuf 结构，不实现 `f4`/`f6` 的离线密钥提取与解密。
+> 数据源：`2026-12-25 21:04` 真机 `iPhone12,1`（iOS 16.1.1 / 豆包 `16.3.0 (16030045)`）新建空白 Crane 容器冷启动至首次游客 `/chat/completion` 成功抓包（`/Users/tbs/.hermes/cache/scratch/doubao163/records.jsonl` + `/private/tmp/reqable_guest_2104/capture/`，`device_id=2319294798814256`，`install_id=2319294798818352`）。
+
+### 5.1 16.3.0 真机 vs 16.0.0 HAR vs 本地 Unidbg 对比
+
+| 维度 | 16.0.0 HAR (12-09) | 16.3.0 真机新容器 (12-25 `guest2104`) | 本地 Unidbg 原生线程捕获 (`ae5d57c`+`631cd80`) |
+|---|---|---|---|
+| **`/sdi/get_token` 域名** | `mssdk.bytedance.com` | `mssdk.bytedance.com` (`id=635`/`646`) | `mssdk.bytedance.com` |
+| **`/ri/report` 域名** | `mssdk.bytedance.com` | **`mssdk.doubao.com`** (`id=687`，域名切分) | `mssdk.bytedance.com` |
+| **`/sdi/get_token` 请求体 / `f4`** | `1,092 B` / `1,072 B` | **`1,076 B` / `1,056 B`**（熵 `7.83`/`7.82`） | `~756 B` / `~736 B`（**缺 ~320 B**） |
+| **`/ri/report` 请求体 / `f4`** | `5,602 B` / `5,584 B` | **`5,330 B` / `5,312 B`**（熵 `7.97`） | `~3,170 B` / `~3,152 B`（**缺 ~2,160 B**） |
+| **`/sdi/get_token` 响应 / `f6`** | `76 B` / `64 B` | **`76 B` / `64 B`**（熵 `5.77`/`5.75`） | 环回回灌 `76 B` 正常消费 |
+| **`/ri/report` 响应 / `f6`** | `56 B` / `32 B` | **`56 B` / `32 B`**（`f7=0x3455a9b4ae2`, `f8=0x1a2ad4dac16`） | 环回回灌 `56 B` 正常消费 |
+| **是否带 `bd-ticket-guard` v3 头** | 否 | **是**（全带 `version: 3`、`ree-public-key`、`sec-ts`、`static-sign`、`client-data`） | Python 转发层已叠加 v3 头 |
+| **`User-Agent`** | `ByteDance-MSSDK` | `Grace 16.3.0 rv:16030045 (iPhone; iOS 16.1.1; zh_CN) Cronet` | `ByteDance-MSSDK` |
+
+### 5.2 `guest2104` 逐包未脱敏 Protobuf 摘要
+
+- **`id=635` `POST https://mssdk.bytedance.com/sdi/get_token`**（`x-ss-stub: 61126B1370D09BDE6D28849C0AE103C1`）：
+  - 请求体 `1076B`：`f1=0x40400844`, `f2=2`, `f3=2`, `f4=1056B`（`head12=bce3031ce5a18fd7c9d4a27f`, `tail8=4d07d872f4b3dcf4`, 熵 `7.83`）, `f5=1798203872557`
+  - 响应体 `76B`：`f1=0x40240624`, `f2=2`, `f5=1`（ZigZag 编码 `0x28 0x02`）, `f6=64B`（`head12=7d02d32a0e820957b61c934b`, `tail8=2d623b876a0926cb`, 熵 `5.77`）
+- **`id=646` `POST https://mssdk.bytedance.com/sdi/get_token`**（`x-ss-stub: AA8B281E153EAF780C7F853EC7A278B8`）：
+  - 请求体 `1076B`：`f1=0x40400844`, `f2=2`, `f3=2`, `f4=1056B`（`head12=87f6a3c0c4206ca14053f0b5`, `tail8=05610e2b8e7a78bd`, 熵 `7.82`）, `f5=1798203872556`
+  - 响应体 `76B`：`f1=0x40240624`, `f2=2`, `f5=1`, `f6=64B`（`head12=20a1b7f7c2159e55f40ddfbe`, `tail8=b5143990c128c5fb`, 熵 `5.75`）
+- **`id=687` `POST https://mssdk.doubao.com/ri/report`**（`x-ss-stub: 2DAF08565BCBF5958612BEBA4A070944`，带完整游客 Cookie + `x-ss-dp: 482431`）：
+  - 请求体 `5330B`：`f1=0x40400844`, `f2=2`, `f4=5312B`（`head12=349245a71d350b090297c689`, `tail8=61914af6ba711e12`, 熵 `7.97`）, `f5=1798203875008`
+  - 响应体 `56B`：`f1=0x40240624`, `f2=2`, `f6=32B`（`head12=505f458290a3f8bf275f4d2b`, `tail8=3e42509b8450376f`, 熵 `4.73`）, `f7=0x3455a9b4ae2`（ZigZag `1798203875697 ms`）, `f8=0x1a2ad4dac16`（`1798203876374 ms`）
+
+### 5.3 `Grace` 原生组包、加密/解密 VMP 架构与密码学边界（`Grace` 静态反汇编实锤）
+
+- **版本一致性确认**：`16.0.0` 主二进制 `Grace` 与 `16.3.0` 真机抓包 `guest2104` 使用完全相同的 MetaSec ML SDK 版本 `v04.10.05-ml-iOS`（`sdk_ver_code=67765505`）。
+- **统一发包层**：`sub_1133C2918`（内部检查联网标志并循环重试）→ `0x1133c2a18: bl #0x1134d5fbc`（HTTP POST 发送入口）。
+- **统一 `f4` 加密入口（`0x1133f5604`）**：被全部 10 处 MetaSec 上报路径调用（含 `/sdi/get_token` @ `0x1134662b0` 传 `w1=0`、`/ri/report` @ `0x1134c00d4` 与 `0x1134c1504` 传 `w1=2`）：
+  - 入参：`x0` = MetaSec 会话/加密上下文对象（`[sp+0x2f8]`），`x1` = 通道类型（`0`/`2`），`x2` = `mode`，**`x3` = `shared_ptr<ByteBuffer>`（`f4` 加密前明文）**，`x4` = 扩展选项，`x8` = 输出 `shared_ptr<ByteBuffer>`（外层 Protobuf `08 c4 90 80 82 04 ... 22 <f4> 28 <f5>`）。
+  - `ByteBuffer` 精确内存布局（反汇编 `0x1134ceaa8` / `0x1134ceb20` 实锤）：`+0x00` `vtable`（`0x11ce00c70`）、`+0x08` `int32_t capacity`、`+0x0C` `int32_t len`、`+0x10` `uint8_t* data`。
+- **统一 `f6` 响应解密入口**：
+  - `/ri/report` 32B `f6` 解密：`0x1133f5adc`（调用点 `0x1134bf87c`、`0x1134be12c`、`0x11346856c`、`0x11346e9f0`；字节码 `0x117accec0` 17 KB；指针表偏移混淆常量 `K=0x1240da0`，27/27 桥接 thunk 全命中）。
+  - `/sdi/get_token` 64B `f6` 解密：`0x1133f5b50`（调用点 `0x113466708`，入参 `x3` 为 76B 原始响应、`x8` 为解密输出；字节码 `0x117ad11a0` 16 KB；指针表偏移混淆常量 `K=0x12904f8`，27/27 桥接 thunk 全命中，其 `x2[22..29]` 含外/内层 Protobuf 字段描述符表 `field 1..11`）。
+- **MetaSec 自定义 64-Opcode 寄存器 VMP 与底层密码特征**：
+  - 解释器入口 `0x1133ac364`：每条 VM 指令为 32-bit，`opcode = w & 0x3f`；经 MBA 表达式（偏移 `-3220560`）解算得 64 项 handler 跳转表 **`0x11cdd9430`**（48 个唯一 handler，每项减常量 `0x40e8c`）；全解释器仅有 1 处外部调用 `0x1133aeb38`，经 `0x1133f8258`（106 个桥接 thunk）跳入原生函数；
+  - MetaSec 代码段（`0x1133a0000..0x113520000`）调用外部 OS/BoringSSL 加密符号为 **0**（`CCCrypt=0`、`EVP_*=0`、ARMv8 硬件 `aese`/`aesd`=0），全为自研静态内嵌 + OLLVM 扁平化 + 多层嵌套 VMP：含 `0x1133f71c0` 大端 `TEA/XTEA`（`0x9e3779b9`/`0x61c88647`）、`0x113488f38` 内嵌 `SHA-256`（`SHA256_K @ 0x117b07bd4`）、`0x117b293a0` 5×256B 自定义 S-box 及 `0x1134cac64..0x1134cd314` 共 **81 个 VMP 虚拟化子函数**（字节码 `0x117b70000..0x117c07000`，约 600 KB）；
+  - **离线解密边界证明**：
+    1. 长度边界证明 `f4`/`f6` 必为 **16B 对称分组密码体制**（`/ri/report` `f6`=32B、最小 `f4`=48B，均严格 16B 对齐且无法容纳 RSA-2048 256B 或 ECDH 公钥 33–65B）；
+    2. 但客户端仅内置 `f4` 加密端（`0x1133f5604`）、不含 `f4` 解密端，且完整加密轮函数与密钥逻辑分散在 ~700 KB 自定义 64-opcode VMP 字节码与多层嵌套虚调用中，**无法直接提取单一静态公式离线解密真机抓包里的 `id=635`/`646`/`687` `f4` 密文**（离线还原需完整反虚拟化 48 个 VM handler 及 ~700 KB 字节码）；若仅需对比明文字段，应在运行时直接读取 `0x1133f5604` 入口 `x3`（明文 `ByteBuffer`）及 `0x1133f5b50`/`0x1133f5adc` 出口 `x8`。
+- **Unidbg 环境下已知的 `f4` 体积缺口来源（静态核对 `GraceIpaEngine.java`）**：
+  1. `_SecItemCopyMatching`（L1490）恒返 `-25300`（`errSecItemNotFound`），缺失 Keychain 持久化项；
+  2. `sysctl(CTL_NET, PF_ROUTE, ..., NET_RT_IFLIST)`（L884）被强制置 `0B`，导致 `getifaddrs` 网卡特征为空；
+  3. `mach_msg_trap` 对非 flavor=9 的 `mach_vm_region`（`msgh_id=4816`）（L714）返回 `KERN_INVALID_ADDRESS(1)`；
+  4. 离线沙盒缺失部分真机系统文件与硬件/传感器实时条目，导致 `f4` 较真机少约 `2,160 B`（`/ri/report`）与 `320 B`（`/sdi/get_token`）。
 
 ---
 
-## 6. 本地复现解析命令
+## 6. 内层密文（`f4` / `f6`）边界说明
+
+1. **请求内层 `f4`（真机 `5,312–5,584 B` / `1,056–1,072 B`）**：由 MetaSec ML VMP（`0x1133ac364`）汇总环境、传感器、网络、Keychain 与完整性体检数据加密生成；离线直调 `getReportRaw:customInfo:mode:` 仅得 `67 B`（`f4=48 B`），而驱动原生后台线程在 Unidbg 中当前可产 `~3,152 B` / `~736 B`。
+2. **响应内层 `f6`（`32 B` / `64 B`）**：严格 16 字节块对齐，由客户端 MetaSec VMP 保护代码消费并写回 `Library/.iphonems/mssdk/ml/` 与 Keychain。
+
+---
+
+## 7. 本地复现解析命令
 
 ```bash
 # 查看结构化解析结果

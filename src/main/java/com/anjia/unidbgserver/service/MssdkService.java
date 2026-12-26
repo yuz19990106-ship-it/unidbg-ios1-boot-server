@@ -510,10 +510,19 @@ public class MssdkService {
         if (q < 0 || q == url.length() - 1) return query;
         for (String pair : url.substring(q + 1).split("&")) {
             String[] kv = pair.split("=", 2);
-            String key = URLDecoder.decode(kv[0], StandardCharsets.UTF_8);
-            String value = kv.length > 1 ? URLDecoder.decode(kv[1], StandardCharsets.UTF_8) : "";
+            // Java 8 没有 URLDecoder.decode(String, Charset)，只能用 String 重载（抛 UnsupportedEncodingException）
+            String key = decodeUtf8(kv[0]);
+            String value = kv.length > 1 ? decodeUtf8(kv[1]) : "";
             query.put(key, value);
         }
         return query;
+    }
+
+    private static String decodeUtf8(String s) {
+        try {
+            return URLDecoder.decode(s, "UTF-8");
+        } catch (java.io.UnsupportedEncodingException e) {
+            return s;
+        }
     }
 }

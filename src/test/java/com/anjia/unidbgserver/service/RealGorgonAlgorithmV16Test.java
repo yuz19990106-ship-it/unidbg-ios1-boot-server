@@ -17,7 +17,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * 真机实测结论（data/captured/api-normal.doubao.com_2026_12_09_13_09_33.har，109 条带完整 7 头的请求）：
  *   - x-argus = base64(khronos 的小端 uint32)，109/109 逐字节相等。不含「注册态 flag」。
  *   - x-ladon 恒为 "AAAAAA=="。
- *   - x-gorgon 恒为 52 个小写十六进制字符，前缀 "8404"，bytes 4~5 == "0000"。
+ *   - x-gorgon 恒为 52 个小写十六进制字符，前缀 "8404"，bytes 4~5 为 "0000"（冷启）或 "0800"（MetaSec 激活后）。
  *   - x-helios 恒为 36 字节；x-medusa 长度随设备/会话状态分档（老设备 445/493/509/701，新注册设备 461~462），
  *     只判下界，不用长度白名单。
  */
@@ -54,6 +54,18 @@ class RealGorgonAlgorithmV16Test {
         assertFalse(GraceIpaEngine.isDegradedSignature(real),
             "真机结构形态不应判为退化");
 
+        // 16.3.0 MetaSec 激活后 bytes 4~5 翻转为 0800（guest2104 id=687..1054）→ 也是正常形态
+        Map<String, String> activated = realShapedHeaders(1796792952L, 493);
+        activated.put("x-gorgon", "840400c90800" + "a".repeat(40));
+        assertFalse(GraceIpaEngine.isDegradedSignature(activated),
+            "MetaSec 激活后 gorgon bytes4~5==0800 不应判为退化");
+
+        // bytes 4~5 既非 0000 也非 0800（如离线 2000 / Java 回退 c064）→ 退化
+        Map<String, String> badGorgonFlag = realShapedHeaders(1796792952L, 493);
+        badGorgonFlag.put("x-gorgon", "840400c92000" + "a".repeat(40));
+        assertTrue(GraceIpaEngine.isDegradedSignature(badGorgonFlag),
+            "gorgon bytes4~5==2000 应判为退化");
+
         // argus 与 khronos 不一致 → 退化
         Map<String, String> badArgus = realShapedHeaders(1796792952L, 493);
         badArgus.put("x-argus", Base64.getEncoder().encodeToString(
@@ -65,7 +77,7 @@ class RealGorgonAlgorithmV16Test {
         Map<String, String> badGorgon = realShapedHeaders(1796792952L, 493);
         badGorgon.put("x-gorgon", "8404c064" + "6b18e278" + "a".repeat(32) + "0000");
         assertTrue(GraceIpaEngine.isDegradedSignature(badGorgon),
-            "gorgon 缺少 bytes4~5==0000 应判为退化");
+            "gorgon 非 8404+0000/0800 形态应判为退化");
 
         // medusa 长度过短（明显不是正常档位）→ 退化
         Map<String, String> badMedusa = realShapedHeaders(1796792952L, 493);

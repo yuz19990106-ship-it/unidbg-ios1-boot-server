@@ -51,6 +51,69 @@ public class EnhancedDeviceController {
     private GraceIpaEngine graceIpaEngine;
 
     /**
+     * 注册某设备的时间上下文（Python 设备 JSON 的 mb_time / sys_install_sec / boot_time_sec / 纳秒尾数）。
+     * POST /api/enhanced/device-timing
+     */
+    @PostMapping("device-timing")
+    public ResponseEntity<Map<String, Object>> registerDeviceTiming(
+        @RequestParam String deviceId,
+        @RequestParam(required = false) String mbTime,
+        @RequestParam(required = false) Long sysInstallSec,
+        @RequestParam(required = false) Long bootTimeSec,
+        @RequestParam(required = false) Long mcmetaNsec,
+        @RequestParam(required = false) Long carrierNsec,
+        @RequestParam(required = false) Long overlayNsec,
+        @RequestParam(required = false) Long bootUsec
+    ) {
+        Map<String, Object> result = new LinkedHashMap<>();
+        try {
+            if (graceIpaEngine == null) {
+                result.put("status", "error");
+                result.put("message", "GraceIpaEngine 未注入");
+                return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(result);
+            }
+            if (deviceId == null || deviceId.trim().isEmpty()) {
+                result.put("status", "error");
+                result.put("message", "deviceId 必填");
+                return ResponseEntity.status(HttpStatus.BAD_REQUEST).body(result);
+            }
+            GraceIpaEngine.DeviceTiming timing = graceIpaEngine.registerDeviceTiming(
+                deviceId, mbTime, sysInstallSec, bootTimeSec, mcmetaNsec, carrierNsec, overlayNsec, bootUsec);
+            result.put("status", "success");
+            result.putAll(timing.toMap());
+            if (mbTime != null && !mbTime.trim().isEmpty()) {
+                result.put("mb_time", mbTime.trim());
+            }
+            return ResponseEntity.ok(result);
+        } catch (Exception e) {
+            log.error("device-timing 注册失败", e);
+            result.put("status", "error");
+            result.put("message", e.getMessage());
+            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(result);
+        }
+    }
+
+    /** GET /api/enhanced/device-timing?deviceId=...：查询已注册的设备时间上下文。 */
+    @GetMapping("device-timing")
+    public ResponseEntity<Map<String, Object>> getDeviceTiming(@RequestParam String deviceId) {
+        Map<String, Object> result = new LinkedHashMap<>();
+        if (graceIpaEngine == null) {
+            result.put("status", "error");
+            result.put("message", "GraceIpaEngine 未注入");
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(result);
+        }
+        GraceIpaEngine.DeviceTiming timing = graceIpaEngine.getDeviceTiming(deviceId);
+        if (timing == null) {
+            result.put("status", "not_found");
+            result.put("device_id", deviceId);
+            return ResponseEntity.status(HttpStatus.NOT_FOUND).body(result);
+        }
+        result.put("status", "success");
+        result.putAll(timing.toMap());
+        return ResponseEntity.ok(result);
+    }
+
+    /**
      * 获取当前匿名设备档案（默认固定 iPhone13,2 / iOS 16.1.1，调用 reset 后才会更换随机标识）
      * GET /api/enhanced/fingerprint
      */
@@ -232,7 +295,10 @@ public class EnhancedDeviceController {
         @RequestParam(required = false, defaultValue = "0") long type,
         @RequestParam(required = false) String scene,
         @RequestParam(required = false) String secTs,
-        @RequestParam(required = false) Long secTsV2
+        @RequestParam(required = false) Long secTsV2,
+        @RequestParam(required = false) String mbTime,
+        @RequestParam(required = false) Long sysInstallSec,
+        @RequestParam(required = false) Long bootTimeSec
     ) {
         try {
             if (graceIpaEngine == null || !graceIpaEngine.isReady()) {
@@ -240,6 +306,11 @@ public class EnhancedDeviceController {
                 err.put("status", "error");
                 err.put("message", "unidbg 引擎未就绪（IPA 缺失或未加载完成），无法直调 dtrait");
                 return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(err);
+            }
+            if (deviceId != null && !deviceId.trim().isEmpty()
+                && (mbTime != null || sysInstallSec != null || bootTimeSec != null)) {
+                graceIpaEngine.registerDeviceTiming(deviceId, mbTime, sysInstallSec, bootTimeSec,
+                    null, null, null, null);
             }
             // Badger 链(scene=23)与 BDInstallDtrait(type=0/1)拆开：23 不是 BDInstall type。
             // scene=23 真调用原生 BadgerHandler collect；已登记有效 payload 时直接复用，
@@ -284,6 +355,7 @@ public class EnhancedDeviceController {
                     graceIpaEngine.setGfCollectConfig(gfConfig.trim());
                 }
                 int bVersion = fpBadger.getDtraitVersion() != null ? fpBadger.getDtraitVersion() : 0;
+                graceIpaEngine.activateDeviceTiming(badgerDeviceId);
                 GraceIpaEngine.BadgerCollectResult coll = graceIpaEngine.generateBadgerPayload(
                     badgerDeviceId, bPk1, bPk2, bPk1Ver, bPk2Ver, bVersion, bindDtrait, timeoutMs,
                     cleanSecTs, secTsV2);
@@ -344,6 +416,7 @@ public class EnhancedDeviceController {
                 graceIpaEngine.setGfCollectConfig(gfConfig.trim());
             }
             int dtraitVersion = fp.getDtraitVersion() != null ? fp.getDtraitVersion() : 0;
+            graceIpaEngine.activateDeviceTiming(deviceId);
             byte[] payload = graceIpaEngine.generateBdInstallDtraitPayload(
                 deviceId, pk1, pk2,
                 pk1Ver, pk2Ver,
@@ -612,7 +685,7 @@ public class EnhancedDeviceController {
         String queryString
     ) {
         return statsCollectSecond(gfConfig, headerJson, encryptedDtrait, clientTime, dataJson, versionJson, queryString,
-            null, null, null, null);
+            null, null, null, null, null, null, null);
     }
 
     @PostMapping("stats-collect/second")
@@ -627,7 +700,10 @@ public class EnhancedDeviceController {
         @RequestParam(required = false) String deviceId,
         @RequestParam(required = false) String installId,
         @RequestParam(required = false) String deviceModel,
-        @RequestParam(required = false) String osVersion
+        @RequestParam(required = false) String osVersion,
+        @RequestParam(required = false) String mbTime,
+        @RequestParam(required = false) Long sysInstallSec,
+        @RequestParam(required = false) Long bootTimeSec
     ) {
         Map<String, Object> result = new LinkedHashMap<>();
         try {
@@ -635,6 +711,14 @@ public class EnhancedDeviceController {
                 result.put("status", "error");
                 result.put("message", "GraceIpaEngine 未就绪（IPA 缺失或未加载完成）");
                 return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(result);
+            }
+            if (deviceId != null && !deviceId.trim().isEmpty()
+                && (mbTime != null || sysInstallSec != null || bootTimeSec != null)) {
+                graceIpaEngine.registerDeviceTiming(deviceId, mbTime, sysInstallSec, bootTimeSec,
+                    null, null, null, null);
+            }
+            if (deviceId != null && !deviceId.trim().isEmpty()) {
+                graceIpaEngine.activateDeviceTiming(deviceId);
             }
 
             // 1) 参数前置校验：header 二选一必填；dataJson/versionJson 若调用方提供则校验合法 JSON，
