@@ -885,6 +885,44 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                                         // Override sysctl KERN_BOOTTIME, hw.model, hw.memsize, KERN_HOSTNAME and CTL_NET NET_RT_IFLIST cleanly without HookZz
                                         // 注意：libc 的 sysctlbyname/sysctl 包装有时走 indirect ABI（x16=0, x0=202, 参数从 x1 起），
                                         // 所以必须用 argBase 偏移取参，否则会漏拦截、落到 unidbg 默认的 hw.model=N53AP / hostname=unidbg.local。
+                                        // csops(169) / csops_audittoken(170): MetaSec 通过 CS_OPS_ENTITLEMENTS_BLOB(7)
+                                        // 取 Code Signature Entitlements（f4 8.14 / 8.70 各 2252B base64 的 XML plist 来源）。
+                                        // 两段式：usersize 不够时写 0xfade7171 + 大端总长度并返回 ERANGE(34)，调用方据此扩容重试。
+                                        if (nr == 169 || nr == 170) {
+                                            int op = ctx.getIntArg(argBase + 1);
+                                            UnidbgPointer addr = ctx.getPointerArg(argBase + 2);
+                                            int usersize = ctx.getIntArg(argBase + 3);
+                                            long csopsHits = csopsOpCounts.computeIfAbsent("op" + op, k -> new AtomicLong()).incrementAndGet();
+                                            if (csopsHits <= 3L) {
+                                                log.info("[UNIDBG-TRACE][Engine#{}][CSOPS] nr={} op={} addr=0x{} usersize={} count={}",
+                                                    engineId, nr, op, addr != null ? Long.toHexString(addr.peer) : "0", usersize, csopsHits);
+                                            }
+                                            if (op == 7) {
+                                                byte[] ent = loadEntitlementsBlob();
+                                                if (ent != null && addr != null && usersize > 0) {
+                                                    int blobLen = 8 + ent.length;
+                                                    byte[] hdr = new byte[8];
+                                                    hdr[0] = (byte) 0xfa; hdr[1] = (byte) 0xde; hdr[2] = 0x71; hdr[3] = 0x71;
+                                                    hdr[4] = (byte) (blobLen >>> 24); hdr[5] = (byte) (blobLen >>> 16);
+                                                    hdr[6] = (byte) (blobLen >>> 8); hdr[7] = (byte) blobLen;
+                                                    if (usersize < blobLen) {
+                                                        int n = Math.min(8, usersize);
+                                                        addr.write(0, hdr, 0, n);
+                                                        getMemory().setErrno(34); // ERANGE
+                                                        backend.reg_write(Arm64Const.UC_ARM64_REG_X0, 34);
+                                                        long nzcv = backend.reg_read(Arm64Const.UC_ARM64_REG_NZCV).longValue();
+                                                        backend.reg_write(Arm64Const.UC_ARM64_REG_NZCV, nzcv | (1L << 29));
+                                                        return;
+                                                    }
+                                                    addr.write(0, hdr, 0, 8);
+                                                    addr.write(8, ent, 0, ent.length);
+                                                    backend.reg_write(Arm64Const.UC_ARM64_REG_X0, 0);
+                                                    long nzcv = backend.reg_read(Arm64Const.UC_ARM64_REG_NZCV).longValue();
+                                                    backend.reg_write(Arm64Const.UC_ARM64_REG_NZCV, nzcv & ~(1L << 29));
+                                                    return;
+                                                }
+                                            }
+                                        }
                                         if (nr == 202) {
                                             UnidbgPointer namePtr = ctx.getPointerArg(argBase);
                                             int namelen = ctx.getIntArg(argBase + 1);
@@ -939,6 +977,29 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                                                             oldp.setLong(8, timing.bootUsec);
                                                         }
                                                         oldlenp.setLong(0, 16L);
+                                                    }
+                                                    backend.reg_write(Arm64Const.UC_ARM64_REG_X0, 0);
+                                                    long nzcv = backend.reg_read(Arm64Const.UC_ARM64_REG_NZCV).longValue();
+                                                    backend.reg_write(Arm64Const.UC_ARM64_REG_NZCV, nzcv & ~(1L << 29));
+                                                    return;
+                                                }
+                                                // CTL_HW(6), HW_NCPU(3) / hw.cputype(105) / hw.cpusubtype(106) /
+                                                // hw.pagesize(7) / hw.byteorder(4) / hw.tbfrequency(32768) —— 真机 10.10 实测值：
+                                                // d6=16777228(ARM64) d7=2(ARM64E) d8=16384 d9=1234 d10=24000000
+                                                if (mib0 == 6 && (mib1 == 3 || mib1 == 105 || mib1 == 106
+                                                        || mib1 == 7 || mib1 == 4 || mib1 == 32768)) {
+                                                    int val;
+                                                    if (mib1 == 3) val = hwNcpu;
+                                                    else if (mib1 == 105) val = 16777228;
+                                                    else if (mib1 == 106) val = 2;
+                                                    else if (mib1 == 7) val = 16384;
+                                                    else if (mib1 == 4) val = 1234;
+                                                    else val = hwNcpu; // 32768: 真机 10.10 d3/d5=6（CPU 计数类）
+                                                    if (oldlenp != null) {
+                                                        if (oldp != null && oldlenp.getLong(0) >= 4) {
+                                                            oldp.setInt(0, val);
+                                                        }
+                                                        oldlenp.setLong(0, 4L);
                                                     }
                                                     backend.reg_write(Arm64Const.UC_ARM64_REG_X0, 0);
                                                     long nzcv = backend.reg_read(Arm64Const.UC_ARM64_REG_NZCV).longValue();
@@ -1161,6 +1222,8 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             loadedBundleId = loadedIpa.getBundleIdentifier();
             loadedBundleVersion = loadedIpa.getBundleVersion();
             int loadedModuleCount = emulator.getMemory().getLoadedModules().size();
+            // Grace 主二进制持久化稀疏缓存 + IOResolver 双路径映射（MetaSec 取 Code Signature Entitlements）
+            installGraceBinaryResolver(emulator);
             log.info("[UNIDBG-TRACE][Engine#{}][LOAD-READY] bundleId={} bundleVersion={} loadedModules={} loadTimeMs={}",
                 engineId, loadedBundleId, loadedBundleVersion, loadedModuleCount, costMs);
         } catch (Throwable e) {
@@ -2918,6 +2981,335 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
     private final java.util.List<String> dyldNameSamples =
         java.util.Collections.synchronizedList(new java.util.ArrayList<>());
 
+    /**
+     * 持久化 Grace 稀疏镜像缓存（Mach-O 头 + LC_CODE_SIGNATURE 段，其余为空洞），只生成一次。
+     * unidbg 只从 zip 加载 IPA，落盘的 Grace.app/Grace 占位是 0 字节；MetaSec 取
+     * Code Signature Entitlements（f4 8.14/8.70）会 open 该二进制，0 字节读不出 -> !noperm!。
+     */
+    private File ensureGraceCacheFile() {
+        try {
+            if (ipaFile == null || !ipaFile.isFile()) {
+                return null;
+            }
+            File cacheDir = new File(System.getProperty("unidbg.graceCacheDir",
+                new File(System.getProperty("user.home"), ".unidbg-cache").getAbsolutePath()));
+            File cache = new File(cacheDir, "Grace-16000047.sparse");
+            // 优先使用完整解压文件（存在即用，零拷贝）——稀疏文件只有头+签名段，
+            // 若 SDK 做页哈希/整体校验会失败（8.14 仍 !noperm!），故用完整副本。
+            File full = new File(cacheDir, "Grace-16000047.full");
+            if (full.isFile() && full.length() > 0) {
+                log.info("[UNIDBG-TRACE][Engine#{}][CODESIG] using full Grace cache {} ({}B)",
+                    engineId, full.getAbsolutePath(), full.length());
+                return full;
+            }
+            if (cache.isFile() && cache.length() > 0) {
+                return cache;
+            }
+            final String entry = "Payload/Grace.app/Grace";
+            long totalSize;
+            long sigOff = -1L;
+            long sigSize = -1L;
+            byte[] head;
+            byte[] sig;
+            try (java.util.zip.ZipFile zf = new java.util.zip.ZipFile(ipaFile)) {
+                java.util.zip.ZipEntry ze = zf.getEntry(entry);
+                if (ze == null) {
+                    return null;
+                }
+                totalSize = ze.getSize();
+                try (java.io.InputStream in = zf.getInputStream(ze)) {
+                    head = in.readNBytes(0x20000);
+                    if (head.length < 32) {
+                        return null;
+                    }
+                    int ncmds = leIntAt(head, 16);
+                    int off = 32;
+                    for (int i = 0; i < ncmds && off + 8 <= head.length; i++) {
+                        int cmd = leIntAt(head, off);
+                        int cmdsize = leIntAt(head, off + 4);
+                        if (cmdsize <= 0) {
+                            break;
+                        }
+                        if (cmd == 0x1d) { // LC_CODE_SIGNATURE
+                            sigOff = leIntAt(head, off + 8) & 0xffffffffL;
+                            sigSize = leIntAt(head, off + 12) & 0xffffffffL;
+                            break;
+                        }
+                        off += cmdsize;
+                    }
+                    if (sigOff <= 0) {
+                        return null;
+                    }
+                    long skipped = 0;
+                    while (skipped < sigOff - head.length) {
+                        long s = in.skip(sigOff - head.length - skipped);
+                        if (s <= 0) {
+                            break;
+                        }
+                        skipped += s;
+                    }
+                    sig = in.readNBytes((int) sigSize);
+                }
+            }
+            if (sig == null || sig.length == 0) {
+                return null;
+            }
+            if (!cacheDir.exists() && !cacheDir.mkdirs()) {
+                return null;
+            }
+            File tmp = new File(cacheDir, "Grace-16000047.sparse.tmp");
+            try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(tmp, "rw")) {
+                raf.setLength(totalSize);
+                raf.seek(0);
+                raf.write(head);
+                raf.seek(sigOff);
+                raf.write(sig);
+            }
+            if (!tmp.renameTo(cache)) {
+                //noinspection ResultOfMethodCallIgnored
+                tmp.delete();
+                return null;
+            }
+            log.info("[UNIDBG-TRACE][Engine#{}][CODESIG] built Grace sparse cache {} (sigOff={} sigSize={} total={})",
+                engineId, cache.getAbsolutePath(), sigOff, sig.length, totalSize);
+            return cache;
+        } catch (Throwable t) {
+            log.warn("[UNIDBG-TRACE][Engine#{}][CODESIG] build cache failed: {}", engineId, t.getMessage());
+            return null;
+        }
+    }
+
+    /**
+     * IOResolver：把 /var/containers/... 与 /private/var/containers/... 两条 Grace 主二进制路径
+     * 都映射到持久化稀疏缓存（零拷贝），并打印命中日志。
+     */
+    private void installGraceBinaryResolver(Emulator<DarwinFileIO> emu) {
+        try {
+            final File cache = ensureGraceCacheFile();
+            if (cache == null) {
+                log.warn("[UNIDBG-TRACE][Engine#{}][CODESIG] no Grace cache, resolver skipped", engineId);
+                return;
+            }
+            // CONFIGURE 里 mainBundle 路径是 /var/containers/...（非 private 侧），
+            // 而 IPA 解出来的 Grace.app 实体只在 /private/var/containers/... 下。
+            // 在 /var 侧补齐同结构（目录 + Info.plist 等），否则 SDK 按 mainBundle 路径访问会 ENOENT。
+            mirrorBundleToVarSide();
+
+            emu.getSyscallHandler().addIOResolver(new com.github.unidbg.file.IOResolver<DarwinFileIO>() {
+                @Override
+                public com.github.unidbg.file.FileResult<DarwinFileIO> resolve(
+                        Emulator<DarwinFileIO> e, String pathname, int oflags) {
+                    if (pathname != null && pathname.endsWith("/Grace.app/Grace")) {
+                        long n = graceBinaryHits.incrementAndGet();
+                        if (n <= 5L) {
+                            String lr = "?";
+                            try {
+                                EditableArm64RegisterContext c = e.getContext();
+                                if (c != null && c.getLRPointer() != null) {
+                                    lr = "0x" + Long.toHexString(c.getLRPointer().peer);
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                            log.info("[UNIDBG-TRACE][Engine#{}][CODESIG] hit#{} open {} -> {} lr={}",
+                                engineId, n, pathname, cache.getAbsolutePath(), lr);
+                        }
+                        return com.github.unidbg.file.FileResult.success(
+                            new TracingGraceFileIO(oflags, cache, pathname, "Engine#" + engineId));
+                    }
+                    return null;
+                }
+            });
+            log.info("[UNIDBG-TRACE][Engine#{}][CODESIG] Grace resolver installed -> {}",
+                engineId, cache.getAbsolutePath());
+            verifyAndMapCodeSignature(emu, cache);
+        } catch (Throwable t) {
+            log.warn("[UNIDBG-TRACE][Engine#{}][CODESIG] resolver install failed: {}", engineId, t.getMessage());
+        }
+    }
+
+
+    /**
+     * 验证并（必要时）补齐 LC_CODE_SIGNATURE 在 unidbg 内存里的可读性：
+     * MetaSec 只 fstat 之后便从已加载镜像解析签名段，若 __LINKEDIT 尾部未映射（或未写入文件内容），
+     * 它解析不到 0xfade7171 entitlements -> f4 8.14/8.70 回落 !noperm!。
+     */
+    private void verifyAndMapCodeSignature(Emulator<DarwinFileIO> emu, File cache) {
+        try {
+            byte[] head = new byte[0x20000];
+            long sigOff = -1L;
+            long sigSize = -1L;
+            long segVm = 0L;
+            long segFileOff = 0L;
+            long textVm = 0L;
+            try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(cache, "r")) {
+                raf.readFully(head);
+                int ncmds = leIntAt(head, 16);
+                int off = 32;
+                for (int i = 0; i < ncmds && off + 8 <= head.length; i++) {
+                    int cmd = leIntAt(head, off);
+                    int cmdsize = leIntAt(head, off + 4);
+                    if (cmdsize <= 0) {
+                        break;
+                    }
+                    if (cmd == 0x19) { // LC_SEGMENT_64
+                        String name = new String(head, off + 8, 16, StandardCharsets.ISO_8859_1).replace("\u0000", "");
+                        long vmaddr = readLongLe(head, off + 24);
+                        long fileoff = readLongLe(head, off + 40);
+                        if (name.trim().equals("__TEXT") && textVm == 0L) {
+                            textVm = vmaddr;
+                        }
+                        if (name.trim().equals("__LINKEDIT")) {
+                            segVm = vmaddr;
+                            segFileOff = fileoff;
+                        }
+                    }
+                    if (cmd == 0x1d) {
+                        sigOff = leIntAt(head, off + 8) & 0xffffffffL;
+                        sigSize = leIntAt(head, off + 12) & 0xffffffffL;
+                    }
+                    off += cmdsize;
+                }
+            }
+            if (sigOff < 0 || segVm == 0L) {
+                log.warn("[UNIDBG-TRACE][Engine#{}][CODESIG] cannot locate LC_CODE_SIGNATURE (sigOff={} segVm={})",
+                    engineId, sigOff, Long.toHexString(segVm));
+                return;
+            }
+            long base = textVm >= 0x100000000L ? textVm : 0x100000000L; // Grace slide=0, textVm from file header
+            long memAddr = base + (segVm - textVm) + (sigOff - segFileOff);
+            byte[] probe = null;
+            String state;
+            try {
+                probe = emu.getBackend().mem_read(memAddr, 16);
+                state = "readable";
+            } catch (Throwable t) {
+                state = "unmapped(" + t.getMessage() + ")";
+            }
+            String magic = probe != null ? hex(probe, 8) : "-";
+            log.info("[UNIDBG-TRACE][Engine#{}][CODESIG] sig mem @0x{} state={} magic={} (expect faded0cc0)",
+                engineId, Long.toHexString(memAddr), state, magic);
+            boolean needMap = probe == null || !(probe[0] == (byte) 0xfa && probe[1] == (byte) 0xde
+                && probe[2] == 0x0c && probe[3] == (byte) 0xc0);
+            if (!needMap) {
+                return;
+            }
+            long pageAddr = memAddr & ~0xfffL;
+            long pageOff = memAddr - pageAddr;
+            long mapSize = ((pageOff + sigSize + 0xfffL) / 0x1000L) * 0x1000L;
+            try {
+                emu.getBackend().mem_map(pageAddr, mapSize, 1 | 2); // PROT_READ|PROT_WRITE
+            } catch (Throwable t) {
+                log.warn("[UNIDBG-TRACE][Engine#{}][CODESIG] mem_map failed @0x{} size=0x{}: {}",
+                    engineId, Long.toHexString(pageAddr), Long.toHexString(mapSize), t.getMessage());
+                return;
+            }
+            byte[] sig = new byte[(int) sigSize];
+            try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(cache, "r")) {
+                raf.seek(sigOff);
+                raf.readFully(sig);
+            }
+            emu.getBackend().mem_write(memAddr, sig);
+            byte[] after = emu.getBackend().mem_read(memAddr, 8);
+            log.info("[UNIDBG-TRACE][Engine#{}][CODESIG] mapped sig @0x{} size=0x{} now magic={}",
+                engineId, Long.toHexString(memAddr), Long.toHexString(sigSize), hex(after, 8));
+        } catch (Throwable t) {
+            log.warn("[UNIDBG-TRACE][Engine#{}][CODESIG] verify/map failed: {}", engineId, t.getMessage());
+        }
+    }
+
+    private static long readLongLe(byte[] b, int off) {
+        return (leIntAt(b, off) & 0xffffffffL) | ((long) leIntAt(b, off + 4) << 32);
+    }
+
+    private static String hex(byte[] b, int n) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < Math.min(n, b.length); i++) {
+            sb.append(String.format("%02x", b[i]));
+        }
+        return sb.toString();
+    }
+
+    /** 把 /private/var/containers/.../Grace.app 的目录结构与关键文件镜像到 /var/containers/... 侧。 */
+    private void mirrorBundleToVarSide() {
+        try {
+            String rel = System.getProperty("unidbg.fsTopDir", "16000047");
+            File priv = new File(workDir, rel + "/private/var/containers/Bundle/Application");
+            File varSide = new File(workDir, rel + "/var/containers/Bundle/Application");
+            File[] apps = priv.isDirectory() ? priv.listFiles(File::isDirectory) : null;
+            if (apps == null) {
+                return;
+            }
+            int mirrored = 0;
+            for (File app : apps) {
+                File[] inner = app.listFiles(File::isDirectory);
+                if (inner == null) {
+                    continue;
+                }
+                for (File bundle : inner) {
+                    if (!bundle.getName().endsWith(".app")) {
+                        continue;
+                    }
+                    File dst = new File(new File(varSide, app.getName()), bundle.getName());
+                    if (!dst.exists() && !dst.mkdirs()) {
+                        continue;
+                    }
+                    // Info.plist 是 SDK 读 bundle 元信息的必需品；Grace 由 IOResolver 提供
+                    for (String fname : new String[]{"Info.plist", "PkgInfo", "embedded.mobileprovision"}) {
+                        File src = new File(bundle, fname);
+                        File d = new File(dst, fname);
+                        if (src.isFile() && !d.exists()) {
+                            try {
+                                java.nio.file.Files.copy(src.toPath(), d.toPath(),
+                                    java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    }
+                    mirrored++;
+                }
+            }
+            log.info("[UNIDBG-TRACE][Engine#{}][CODESIG] mirrored {} app bundles to /var/containers side",
+                engineId, mirrored);
+        } catch (Throwable t) {
+            log.warn("[UNIDBG-TRACE][Engine#{}][CODESIG] mirror failed: {}", engineId, t.getMessage());
+        }
+    }
+
+
+    private static int leIntAt(byte[] b, int off) {
+        return (b[off] & 0xff) | ((b[off + 1] & 0xff) << 8)
+            | ((b[off + 2] & 0xff) << 16) | ((b[off + 3] & 0xff) << 24);
+    }
+
+    /** Grace 主二进制 open 命中计数（诊断 8.14/8.70 是否走文件读）。 */
+    private final AtomicLong graceBinaryHits = new AtomicLong();
+    /** "!noperm!" 读触发点 PC/LR 计数（定位 8.14/8.70 生成点）。 */
+    private final Map<String, AtomicLong> nopermReadCounts = new ConcurrentHashMap<>();
+    /** csops op 命中统计（诊断是否走 CS_OPS_ENTITLEMENTS_BLOB）。 */
+    private final Map<String, AtomicLong> csopsOpCounts = new ConcurrentHashMap<>();
+    /** Code Signature Entitlements XML 缓存（供 csops op=7 回放）。 */
+    private volatile byte[] entitlementsBlobXml;
+
+    private byte[] loadEntitlementsBlob() {
+        byte[] b = entitlementsBlobXml;
+        if (b != null) {
+            return b;
+        }
+        try (java.io.InputStream in = getClass().getResourceAsStream("/ms-baseline/entitlements.xml")) {
+            if (in == null) {
+                log.warn("[UNIDBG-TRACE][Engine#{}][CSOPS] resource /ms-baseline/entitlements.xml missing", engineId);
+                return null;
+            }
+            b = in.readAllBytes();
+            entitlementsBlobXml = b;
+            log.info("[UNIDBG-TRACE][Engine#{}][CSOPS] loaded entitlements xml {}B", engineId, b.length);
+            return b;
+        } catch (Throwable t) {
+            log.warn("[UNIDBG-TRACE][Engine#{}][CSOPS] load failed: {}", engineId, t.getMessage());
+            return null;
+        }
+    }
+
     /** 由 seed 派生稳定的 UUID v4 大写串（版本位=4，变体位=8..b），同 seed 恒定且合法。 */
     private static String deterministicUuidV4(String seed) {
         try {
@@ -3145,6 +3537,52 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             }, target, target + 8, null);
             log.info("[UNIDBG-TRACE][Engine#{}][NOTSET] read hook installed at 0x{} (probe='{}')",
                 engineId, Long.toHexString(target), probe);
+            // 同时给 "!noperm!" 挂读钩（Grace+0x20b3a9d8）：定位 8.14/8.70 的 !noperm! 生成点
+            final long nopermTarget = base + 0x20b3a9d8L;
+            String nopermProbe = "";
+            try {
+                byte[] b = emu.getBackend().mem_read(nopermTarget, 9);
+                nopermProbe = new String(b, StandardCharsets.ISO_8859_1);
+            } catch (Throwable ignored) {
+            }
+            if (!nopermProbe.isEmpty() && !nopermProbe.startsWith("!noperm!")) {
+                log.warn("[UNIDBG-TRACE][Engine#{}][NOPERM] probe@0x{} unexpected='{}' skip",
+                    engineId, Long.toHexString(nopermTarget), nopermProbe);
+            } else {
+                emu.getBackend().hook_add_new(new ReadHook() {
+                    @Override
+                    public void onAttach(UnHook unHook) {
+                    }
+
+                    @Override
+                    public void detach() {
+                    }
+
+                    @Override
+                    public void hook(Backend backend, long address, int size, Object user) {
+                        try {
+                            long pc = 0L;
+                            long lr = 0L;
+                            try {
+                                Number pcNum = backend.reg_read(Arm64Const.UC_ARM64_REG_PC);
+                                Number lrNum = backend.reg_read(Arm64Const.UC_ARM64_REG_LR);
+                                pc = pcNum != null ? pcNum.longValue() : 0L;
+                                lr = lrNum != null ? lrNum.longValue() : 0L;
+                            } catch (Throwable ignored) {
+                            }
+                            String key = "pc=0x" + Long.toHexString(pc) + " lr=0x" + Long.toHexString(lr);
+                            long n = nopermReadCounts.computeIfAbsent(key, k -> new AtomicLong()).incrementAndGet();
+                            if (n == 1L) {
+                                log.info("[UNIDBG-TRACE][Engine#{}][NOPERM] read@0x{} size={} {}",
+                                    engineId, Long.toHexString(address), size, key);
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }, nopermTarget, nopermTarget + 8, null);
+                log.info("[UNIDBG-TRACE][Engine#{}][NOPERM] read hook installed at 0x{} (probe='{}')",
+                    engineId, Long.toHexString(nopermTarget), nopermProbe);
+            }
         } catch (Throwable t) {
             log.warn("[UNIDBG-TRACE][Engine#{}][NOTSET] install failed: {}", engineId, t.toString());
         }
@@ -5461,18 +5899,25 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             };
             int seeded = 0;
             for (String[] f : files) {
-                File out = new File(root, f[0]);
-                if (out.exists()) {
-                    continue;
-                }
-                File parent = out.getParentFile();
-                if (parent != null && !parent.exists() && !parent.mkdirs()) {
-                    continue;
-                }
-                try {
-                    java.nio.file.Files.write(out.toPath(), f[1].getBytes(StandardCharsets.UTF_8));
-                    seeded++;
-                } catch (Throwable ignored) {
+                // 同一文件同时落 /var/... 与 /private/var/... 两份
+                // （emulator 里的 /var 与 /private/var 是两个独立目录树，MetaSec 两种前缀都会读）
+                String[] targets = f[0].startsWith("/var/")
+                    ? new String[]{f[0], "/private" + f[0]}
+                    : new String[]{f[0]};
+                for (String target : targets) {
+                    File out = new File(root, target);
+                    if (out.exists()) {
+                        continue;
+                    }
+                    File parent = out.getParentFile();
+                    if (parent != null && !parent.exists() && !parent.mkdirs()) {
+                        continue;
+                    }
+                    try {
+                        java.nio.file.Files.write(out.toPath(), f[1].getBytes(StandardCharsets.UTF_8));
+                        seeded++;
+                    } catch (Throwable ignored) {
+                    }
                 }
             }
             // 8.67 dylib 列表根因：MetaSec 对 _dyld_get_image_name 返回的路径还会调 access()/fstatat() 验证存在性。
