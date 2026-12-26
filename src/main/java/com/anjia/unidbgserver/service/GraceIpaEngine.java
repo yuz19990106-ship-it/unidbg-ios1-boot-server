@@ -6130,6 +6130,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             int svcHdr = (emu.getMemory().pointer(pHdr).getInt(0) >> 5) & 0xffff;
             int svcSlide = (emu.getMemory().pointer(pSlide).getInt(0) >> 5) & 0xffff;
 
+            final java.util.concurrent.atomic.AtomicBoolean dyldOrderLogged = new java.util.concurrent.atomic.AtomicBoolean(false);
             final java.util.function.Supplier<List<MachOModule>> cleanMods = () -> {
                 List<MachOModule> out = new ArrayList<>();
                 try {
@@ -6144,6 +6145,26 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                             continue;
                         }
                         out.add(mm);
+                    }
+                    // 真机 dyld image#0 恒为主程序（Grace）；unidbg 的 modules map 顺序不是加载顺序，
+                    // 这里把主程序移到 index 0，保证 _dyld_get_image_header(0)/_vmaddr_slide(0) 返回
+                    // Grace 的 0x100000000 / 0，而不是 libcache.dylib。
+                    int mainIdx = -1;
+                    for (int i = 0; i < out.size(); i++) {
+                        MachOModule mm = out.get(i);
+                        if (mm.machHeader == 0x100000000L || "Grace".equals(mm.name)) {
+                            mainIdx = i;
+                            break;
+                        }
+                    }
+                    if (mainIdx > 0) {
+                        MachOModule main = out.remove(mainIdx);
+                        out.add(0, main);
+                    }
+                    if (mainIdx >= 0 && dyldOrderLogged.compareAndSet(false, true)) {
+                        MachOModule m0 = out.get(0);
+                        log.info("[UNIDBG-TRACE][Engine#{}][DYLD-ORDER] image[0]={} header[0]=0x{} slide[0]=0x{} (moved from idx={})",
+                            engineId, m0.name, Long.toHexString(m0.machHeader), Long.toHexString(m0.slide), mainIdx);
                     }
                 } catch (Throwable ignored) {
                 }
