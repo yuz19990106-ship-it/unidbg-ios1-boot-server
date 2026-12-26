@@ -1486,6 +1486,23 @@ class DouBaoDevice:
 
         if extra_headers:
             headers.update(extra_headers)
+        if is_chat_completion and os.environ.get("DOUBAO_CHAT_NO_XSSDP"):
+            for _k in list(headers):
+                if _k.lower() == "x-ss-dp":
+                    headers.pop(_k, None)
+        _dump_req = os.environ.get("DOUBAO_DUMP_REQ")
+        if _dump_req:
+            try:
+                with open(_dump_req, "a", encoding="utf-8") as _f:
+                    _f.write(json.dumps({
+                        "method": upper_method,
+                        "url": full_url,
+                        "headers": {k: v for k, v in headers.items()},
+                        "body_len": len(body_bytes),
+                        "body_text": body_bytes.decode("utf-8", "replace")[:200000],
+                    }, ensure_ascii=False) + "\n")
+            except Exception:
+                pass
         _btg_keys = sorted(k for k in headers if k.lower().startswith("bd-ticket-guard"))
         if _btg_keys:
             print(f"  [BTG] {urllib.parse.urlsplit(full_url).path} hdrs={_btg_keys} static_sign={'bd-ticket-guard-static-sign' in _btg_keys}")

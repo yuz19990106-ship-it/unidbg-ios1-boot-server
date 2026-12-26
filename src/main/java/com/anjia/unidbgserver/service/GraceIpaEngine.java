@@ -5143,6 +5143,169 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         }
     }
 
+    /** A/B 实验用：UNIDBG_MS_FILL_814=1 时，把 sec8.14(!noperm!) 替换成 sec8.70(真实 2128B entitlements XML)。 */
+    private final java.util.List<com.github.unidbg.memory.MemoryBlock> f4PatchBlocks =
+        java.util.Collections.synchronizedList(new java.util.ArrayList<>());
+
+    private static long[] readVarintAt(byte[] b, int off) {
+        long v = 0L;
+        int shift = 0;
+        int i = off;
+        while (i < b.length) {
+            int x = b[i++] & 0xFF;
+            v |= (long) (x & 0x7F) << shift;
+            if ((x & 0x80) == 0) {
+                return new long[]{v, i};
+            }
+            shift += 7;
+        }
+        return new long[]{-1L, i};
+    }
+
+    private static byte[] writeVarint(long v) {
+        byte[] tmp = new byte[10];
+        int n = 0;
+        do {
+            int x = (int) (v & 0x7F);
+            v >>>= 7;
+            if (v != 0) x |= 0x80;
+            tmp[n++] = (byte) x;
+        } while (v != 0);
+        byte[] out = new byte[n];
+        System.arraycopy(tmp, 0, out, 0, n);
+        return out;
+    }
+
+    /**
+     * 解析 f4 明文 protobuf，找到顶层 field 8（sec8）内的 field 14（!noperm!）和 field 70（2128B XML），
+     * 用 field 70 的值替换 field 14 的值并重编码长度。
+     * @return 新明文或 null（未命中）
+     */
+    private static byte[] patchF4Sec8Field14Bytes(byte[] data) {
+        try {
+            // top-level scan for field 8 (wiretype 2)
+            int sec8TagStart = -1, sec8ValStart = -1, sec8ValEnd = -1;
+            int i = 0;
+            while (i < data.length) {
+                int tagStart = i;
+                long[] kr = readVarintAt(data, i);
+                long key = kr[0];
+                if (key < 0) return null;
+                int f = (int) (key >>> 3), wt = (int) (key & 7);
+                i = (int) kr[1];
+                int valStart = i;
+                int valEnd;
+                if (wt == 0) {
+                    valEnd = (int) readVarintAt(data, i)[1];
+                } else if (wt == 2) {
+                    long[] lr = readVarintAt(data, i);
+                    if (lr[0] < 0 || lr[0] > data.length) return null;
+                    valStart = (int) lr[1];
+                    valEnd = valStart + (int) lr[0];
+                } else if (wt == 1) {
+                    valEnd = i + 8;
+                } else if (wt == 5) {
+                    valEnd = i + 4;
+                } else {
+                    return null;
+                }
+                if (f == 8 && wt == 2) {
+                    sec8TagStart = tagStart;
+                    sec8ValStart = valStart;
+                    sec8ValEnd = valEnd;
+                    break;
+                }
+                i = valEnd;
+            }
+            if (sec8TagStart < 0 || sec8ValEnd > data.length) return null;
+
+            // scan sec8 for field 14 and field 70
+            int f14TagStart = -1, f14ValStart = -1, f14ValEnd = -1;
+            int f70ValStart = -1, f70Len = -1;
+            int j = sec8ValStart;
+            while (j < sec8ValEnd) {
+                int tagStart = j;
+                long[] kr = readVarintAt(data, j);
+                long key = kr[0];
+                if (key < 0) return null;
+                int f = (int) (key >>> 3), wt = (int) (key & 7);
+                j = (int) kr[1];
+                int valStart, valEnd;
+                if (wt == 0) {
+                    valStart = j;
+                    valEnd = (int) readVarintAt(data, j)[1];
+                } else if (wt == 2) {
+                    long[] lr = readVarintAt(data, j);
+                    if (lr[0] < 0) return null;
+                    valStart = (int) lr[1];
+                    valEnd = valStart + (int) lr[0];
+                } else if (wt == 1) {
+                    valStart = j; valEnd = j + 8;
+                } else if (wt == 5) {
+                    valStart = j; valEnd = j + 4;
+                } else {
+                    return null;
+                }
+                if (f == 14 && wt == 2) {
+                    f14TagStart = tagStart; f14ValStart = valStart; f14ValEnd = valEnd;
+                } else if (f == 70 && wt == 2) {
+                    f70ValStart = valStart; f70Len = valEnd - valStart;
+                }
+                j = valEnd;
+            }
+            if (f14TagStart < 0 || f70ValStart < 0 || f70Len <= 8) return null;
+
+            // build new sec8: [sec8 head .. f14 val end) with f14 length replaced by varint(f70Len)
+            // 简化：field 14 tag 与 field 70 tag 同为 wiretype2；构造 [sec8ValStart .. f14TagStart)
+            //   + tag bytes [f14TagStart .. f14ValStart-lenVarint) 不可直接得知，改为重写 tag+len：
+            //   由于 tag 只占 1..2 字节，这里用原始 f14 的 tag 起始，重建 "tag + varint(f70Len)".
+            int f14TagLen = 0;
+            {
+                // 从 f14TagStart 走到 f14ValStart 之前为 tag + 原 len varint：重新编码 f14 key
+                long[] kr = readVarintAt(data, f14TagStart);
+                f14TagLen = (int) kr[1] - f14TagStart;
+            }
+            byte[] f14TagBytes = new byte[f14TagLen];
+            System.arraycopy(data, f14TagStart, f14TagBytes, 0, f14TagLen);
+            byte[] newLenVarint = writeVarint(f70Len);
+
+            int sec8HeadLen = f14TagStart - sec8ValStart; // sec8 中 f14 之前的字节数
+            int sec8TailStart = f14ValEnd;
+            int sec8TailLen = sec8ValEnd - sec8TailStart;
+            int newSec8Len = sec8HeadLen + f14TagLen + newLenVarint.length + f70Len + sec8TailLen;
+
+            // build full new message
+            byte[] topPrefix = new byte[sec8TagStart];
+            System.arraycopy(data, 0, topPrefix, 0, sec8TagStart);
+            byte[] topKeyBytes = new byte[sec8ValStart - sec8TagStart]; // tag + old length varint? no: tag only
+            // note: sec8ValStart is after length varint; compute top key length separately:
+            int topKeyLen = 0;
+            {
+                long[] kr = readVarintAt(data, sec8TagStart);
+                topKeyLen = (int) kr[1] - sec8TagStart;
+            }
+            byte[] topKey = new byte[topKeyLen];
+            System.arraycopy(data, sec8TagStart, topKey, 0, topKeyLen);
+            byte[] newTopLenVarint = writeVarint(newSec8Len);
+            int tailLen = data.length - sec8ValEnd;
+
+            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream(
+                sec8TagStart + topKeyLen + newTopLenVarint.length + newSec8Len + tailLen);
+            out.write(topPrefix, 0, topPrefix.length);
+            out.write(topKey, 0, topKey.length);
+            out.write(newTopLenVarint, 0, newTopLenVarint.length);
+            out.write(data, sec8ValStart, sec8HeadLen);
+            out.write(f14TagBytes, 0, f14TagBytes.length);
+            out.write(newLenVarint, 0, newLenVarint.length);
+            out.write(data, f70ValStart, f70Len);
+            out.write(data, sec8TailStart, sec8TailLen);
+            out.write(data, sec8ValEnd, tailLen);
+            return out.toByteArray();
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
     /**
      * 诊断：dump MetaSec f4 加密前明文（UNIDBG_MS_DUMP_F4=1 时启用）。
      * 入口 Grace+0x133f5604，x3 = shared_ptr&lt;ByteBuf&gt;：obj+0x08 capacity / obj+0x0c length / obj+0x10 dataPtr。
@@ -5200,6 +5363,30 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                         java.nio.file.Files.write(out.toPath(), data);
                         log.info("[UNIDBG-TRACE][Engine#{}][MS-F4] mode={} len={} -> {}",
                             engineId, mode, len, out.getAbsolutePath());
+                        if ("1".equals(System.getenv("UNIDBG_MS_FILL_814"))) {
+                            byte[] patched = patchF4Sec8Field14Bytes(data);
+                            if (patched != null && patched.length != len) {
+                                int newLen = patched.length;
+                                long newPtr;
+                                int newCap = Math.max(cap, newLen);
+                                if (newLen <= cap) {
+                                    newPtr = dataPtr;
+                                } else {
+                                    com.github.unidbg.memory.MemoryBlock blk =
+                                        emu.getMemory().malloc(newLen, true);
+                                    f4PatchBlocks.add(blk);
+                                    newPtr = blk.getPointer().peer;
+                                }
+                                UnidbgPointer newData = UnidbgPointer.pointer(emu, newPtr);
+                                newData.write(0, patched, 0, newLen);
+                                UnidbgPointer objPtr = UnidbgPointer.pointer(emu, obj);
+                                objPtr.setInt(8, newCap);
+                                objPtr.setInt(12, newLen);
+                                objPtr.setLong(16, newPtr);
+                                log.info("[UNIDBG-TRACE][Engine#{}][MS-F4] FILL-814 patched len {} -> {} (cap={} ptr=0x{})",
+                                    engineId, len, newLen, newCap, Long.toHexString(newPtr));
+                            }
+                        }
                         scanNotSetCopies(emu);
                     } catch (Throwable t) {
                         log.warn("[UNIDBG-TRACE][Engine#{}][MS-F4] dump failed: {}", engineId, t.toString());

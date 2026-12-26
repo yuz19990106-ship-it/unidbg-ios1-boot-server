@@ -20,6 +20,7 @@
 
 import argparse
 import json
+import os
 import time
 import urllib.parse
 import uuid
@@ -890,6 +891,12 @@ class DouBaoChat:
         local_message_id = str(uuid.uuid4()).upper()
         block_id = str(uuid.uuid4()).upper()
         now_ms = int(time.time() * 1000)
+        _onboarding = bool(os.environ.get("DOUBAO_CHAT_ONBOARDING_SCENE"))
+        _msg_scene = "onboarding_first_met" if _onboarding else "keyboard"
+        _ext_source = "onboarding_first_met_sug" if _onboarding else ""
+        _ext_recommend = "first_met" if _onboarding else ""
+        _ext_douyin = "1" if _onboarding else "0"
+        _ext_tts = "1" if _onboarding else "0"
 
         chat_request = {
             "chat_ability": {
@@ -898,8 +905,8 @@ class DouBaoChat:
             },
             "ext": {
                 "commerce_credit_config_enable": "0",
-                "send_message_scene": "keyboard",
-                "tts": "0",
+                "send_message_scene": _msg_scene,
+                "tts": _ext_tts,
                 "agent_mode": str(cfg["agent_mode"]),
                 "is_app_background": "0",
                 "wiki": "2",
@@ -911,15 +918,15 @@ class DouBaoChat:
                 "is_luna_installed": "0",
                 "search_engine_type": "4",
                 "answer_with_suggest": "1",
-                "is_douyin_installed": "0",
+                "is_douyin_installed": _ext_douyin,
                 "record_status": "1",
                 # HAR #14 补齐：click_clear_context / delay_request_interval_ms /
                 # prompt_type / recommend_from / source（keyboard 场景值，非 onboarding 专属）
                 "click_clear_context": "true",
                 "delay_request_interval_ms": "",
                 "prompt_type": "multi_one_line",
-                "recommend_from": "",
-                "source": "",
+                "recommend_from": _ext_recommend,
+                "source": _ext_source,
             },
             "user_context": [],
             "client_meta": {
@@ -979,7 +986,7 @@ class DouBaoChat:
                 "history_messages": [],
                 "is_regen": False,
                 "unique_key": "0_" + str(uuid.uuid4()),
-                "send_message_scene": "keyboard",
+                "send_message_scene": _msg_scene,
                 "create_time_ms": now_ms,
                 "conversation_init_ext": {},
                 "start_seq": 0,
@@ -1047,12 +1054,16 @@ class DouBaoChat:
             ],
         }
 
-        # 最新真机 16.3.0 成功对话 guest2104（id=1022）实测带全部 6 个 bd-ticket-guard 头与 x-ss-dp
-        chat_btg_headers = self.device.build_bd_ticket_guard_headers(
-            path="/chat/completion",
-            include_cert=False,
-            use_local_ree_v3=True,
-        )
+        # 最新真机 16.3.0 成功对话 guest2104（id=1022）实测带全部 6 个 bd-ticket-guard 头与 x-ss-dp；
+        # 对照 12-09 16.0.0 HAR #14 成功首聊不带任何 bd-ticket-guard-* 头也不带 x-ss-dp（A/B 开关对齐）。
+        if os.environ.get("DOUBAO_CHAT_NO_BTG"):
+            chat_btg_headers = {}
+        else:
+            chat_btg_headers = self.device.build_bd_ticket_guard_headers(
+                path="/chat/completion",
+                include_cert=False,
+                use_local_ree_v3=True,
+            )
         response = self.device.call_api(
             method="POST",
             url="/chat/completion",
