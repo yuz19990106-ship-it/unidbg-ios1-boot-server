@@ -6982,7 +6982,8 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                 eventWaitLogCount.set(0);
                 virtualSteadyClockAdvanceBudgetMs = 60_000L;
                 suppressAutoreleasePopForBgThreads = true;
-                int maxRounds = (msRelayUrl != null) ? 4 : 2;
+                int maxRounds = (msRelayUrl != null) ? 6 : 2;
+                boolean tokenRelayed = false;
                 try {
                     for (int round = 0; round < maxRounds; round++) {
                         pumpDueDispatchAfterBlocks(emu);
@@ -7000,10 +7001,19 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                                 hasToken = true;
                             }
                         }
+                        // relay 路径：捕到 get_token 200 回灌后，给额外 2 轮让 MetaSec
+                        // 完成 f6 解密 → 写 section 12 token 块 → 再发 /ri/report
+                        if (msRelayUrl != null && hasToken && !tokenRelayed) {
+                            tokenRelayed = true;
+                            log.info("[UNIDBG-TRACE][Engine#{}][MS-HTTP-CAP] token relayed, running 2000ms for f6 decrypt before report",
+                                engineId);
+                            emu.getThreadDispatcher().runThreads(2000, java.util.concurrent.TimeUnit.MILLISECONDS);
+                            continue;
+                        }
                         if (hasReport && (hasToken || startIdx > 0)) {
                             if (msRelayUrl != null) {
-                                // 回灌 200 后额外推进后台线程，确保 MetaSec 完成 f6 解密与 .iphonems 落盘
-                                emu.getThreadDispatcher().runThreads(1500, java.util.concurrent.TimeUnit.MILLISECONDS);
+                                // relay 路径：report 发出后推进线程确保 .iphonems 落盘
+                                emu.getThreadDispatcher().runThreads(4000, java.util.concurrent.TimeUnit.MILLISECONDS);
                             }
                             break;
                         }
@@ -7148,6 +7158,16 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             ProcessBuilder pb = new ProcessBuilder(cmd);
             pb.redirectErrorStream(true);
             pb.redirectOutput(logFile.toFile());
+            // 透传 F4 dump 环境变量到子进程（非 relay 路径不影响，relay 路径下可观察 worker 内明文体积）
+            Map<String, String> pbEnv = pb.environment();
+            String dumpF4 = System.getenv("UNIDBG_MS_DUMP_F4");
+            if (dumpF4 != null && !dumpF4.trim().isEmpty()) {
+                pbEnv.put("UNIDBG_MS_DUMP_F4", dumpF4.trim());
+            }
+            String dumpF4Dir = System.getenv("UNIDBG_MS_DUMP_F4_DIR");
+            if (dumpF4Dir != null && !dumpF4Dir.trim().isEmpty()) {
+                pbEnv.put("UNIDBG_MS_DUMP_F4_DIR", dumpF4Dir.trim());
+            }
             Process proc = pb.start();
             boolean finished = proc.waitFor(waitTimeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS);
             if (!finished) {
