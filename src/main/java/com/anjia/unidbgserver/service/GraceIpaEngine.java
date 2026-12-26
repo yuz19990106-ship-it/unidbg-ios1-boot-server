@@ -2978,8 +2978,13 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
     private final AtomicLong dyldNameCalls = new AtomicLong();
     private final java.util.Set<Integer> dyldNameIndexes =
         java.util.Collections.synchronizedSet(new java.util.HashSet<>());
+    /** dyld image name 样本（诊断 8.67 / 2003.oc）。 */
     private final java.util.List<String> dyldNameSamples =
         java.util.Collections.synchronizedList(new java.util.ArrayList<>());
+
+    /** dladdr 日志计数（只打前 N 条）。 */
+    private final java.util.concurrent.atomic.AtomicInteger dladdrLogCount =
+        new java.util.concurrent.atomic.AtomicInteger();
 
     /**
      * 持久化 Grace 稀疏镜像缓存（Mach-O 头 + LC_CODE_SIGNATURE 段，其余为空洞），只生成一次。
@@ -5178,6 +5183,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                             return;
                         }
                         byte[] hdr = backend.mem_read(obj, 24);
+                        int cap = leInt(hdr, 8);
                         int len = leInt(hdr, 12);
                         long dataPtr = leLong(hdr, 16);
                         if (len <= 0 || len > 4 * 1024 * 1024 || dataPtr == 0L) {
@@ -5185,6 +5191,10 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                         }
                         byte[] data = backend.mem_read(dataPtr, len);
                         int n = seq.incrementAndGet();
+                        if (n <= 8) {
+                            log.info("[UNIDBG-TRACE][Engine#{}][MS-F4] buffer obj=0x{} capacity={} length={} data=0x{}",
+                                engineId, Long.toHexString(obj), cap, len, Long.toHexString(dataPtr));
+                        }
                         java.io.File out = new java.io.File(dir,
                             String.format("%d-%02d-mode%d-len%d.bin", System.currentTimeMillis(), n, mode, len));
                         java.nio.file.Files.write(out.toPath(), data);
@@ -6016,11 +6026,58 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             // 8.67 dylib 列表根因：MetaSec 对 _dyld_get_image_name 返回的路径还会调 access()/fstatat() 验证存在性。
             // 只有虚拟 FS 里真实存在的路径才通过第二道过滤。把真机常规系统框架路径作为 0 字节存根 seed 进去。
             seeded += seedDylibPathStubs(root);
+            // MobileGestalt plist：SDK 读取 /var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist
+            // 来填充 f4 sec6 (6.39 MSSI JSON / 6.19-21 UUIDs / 6.2000 PH hash)。
+            // 双路径：/var/... 与 /private/var/...（emulator 两个目录树均需存在）。
+            seedMobileGestaltPlist(root);
             log.info("[UNIDBG-TRACE][Engine#{}][SYSBASE] seeded {} baseline files under {}",
                 engineId, seeded, root.getAbsolutePath());
         } catch (Throwable t) {
             log.warn("[UNIDBG-TRACE][Engine#{}][SYSBASE] seed failed: {}", engineId, t.getMessage());
         }
+    }
+
+    /**
+     * 把 ms-baseline/MobileGestalt.plist（iPhone13,2 / iOS 16.1.1 画像，SIID/PH/BID 合法随机派生）
+     * 写入虚拟 FS 的 /var 与 /private/var 双路径，供 SDK sec6 6.39/6.19-21/6.2000 采集读取。
+     */
+    private void seedMobileGestaltPlist(File root) {
+        byte[] bytes;
+        try (java.io.InputStream in = getClass().getResourceAsStream("/ms-baseline/MobileGestalt.plist")) {
+            if (in == null) {
+                log.warn("[UNIDBG-TRACE][Engine#{}][MG-SEED] resource /ms-baseline/MobileGestalt.plist missing", engineId);
+                return;
+            }
+            bytes = readAllBytesCompat(in);
+        } catch (Throwable t) {
+            log.warn("[UNIDBG-TRACE][Engine#{}][MG-SEED] read failed: {}", engineId, t.toString());
+            return;
+        }
+        String relPath = "/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist";
+        int written = 0;
+        for (String target : new String[]{relPath, "/private" + relPath}) {
+            try {
+                File out = new File(root, target);
+                File parent = out.getParentFile();
+                if (parent != null && !parent.exists()) {
+                    parent.mkdirs();
+                }
+                java.nio.file.Files.write(out.toPath(), bytes);
+                written++;
+            } catch (Throwable ignored) {
+            }
+        }
+        log.info("[UNIDBG-TRACE][Engine#{}][MG-SEED] wrote MobileGestalt.plist {}B to {} path(s)", engineId, bytes.length, written);
+    }
+
+    private static byte[] readAllBytesCompat(java.io.InputStream in) throws java.io.IOException {
+        java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+        byte[] buf = new byte[8192];
+        int n;
+        while ((n = in.read(buf)) > 0) {
+            bos.write(buf, 0, n);
+        }
+        return bos.toByteArray();
     }
 
     /** 把真机常规系统框架/dylib 路径作为空文件存根 seed 进虚拟 FS，让 MetaSec access() 检测通过。 */
@@ -6368,8 +6425,156 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             });
             log.info("[UNIDBG-TRACE][Engine#{}][DYLD-FILTER] wrapped _dyld_* svcMap entries ({},{},{},{})",
                 engineId, svcCnt, svcName, svcHdr, svcSlide);
+            // dladdr: 原始实现能找到 module，但返回的 dli_fname 是 unidbg 内部的假路径
+            // （/System/Library/Frameworks/<Fw>.framework/<Fw> 之外的 libsystem_*、Grace 主可执行等）。
+            // 这里 wrap dladdr svc，把路径归一化成真机 iOS 规范路径后回填，并缓存 addr -> Dl_info
+            // 四元组，避免 Dyld64$19 反复在 SvcMemory 里分配字符串把 svc 池写爆。
+            installDladdrFallback(emu, svcMap);
         } catch (Throwable t) {
             log.warn("[UNIDBG-TRACE][Engine#{}][DYLD-FILTER] failed: {}", engineId, t.getMessage());
+        }
+    }
+
+    /**
+     * 拦截 dyld_dladdr svc：原始实现命中 module 后，把 infoPtr->dli_fname 指向的路径经
+     * {@link #mapDyldImagePath(String, String)} 归一化成真机 iOS 规范路径（libsystem_* →
+     * /usr/lib/system/、Grace 主可执行 → /private/var/containers/...）再回填，SDK 的 2003.oc
+     * ObjC 类 IMP → dladdr 查询就能拿到真实文件名。
+     *
+     * <p>同时按 addr 缓存 Dl_info 四元组：Dyld64$19 每次调用都会在 SvcMemory 里
+     * allocateSymbolName/createPathMemory 且从不释放，SDK 会对同一批 IMP 反复 dladdr
+     * （如 libsystem_* x7），把 svc 池写爆（mem_write address=0xffff0000）并杀死
+     * /ri/report 采集线程。命中缓存直接回填，不再进原始实现。
+     */
+    private void installDladdrFallback(final Emulator<DarwinFileIO> emu,
+                                       final Map<Integer, Svc> svcMap) {
+        try {
+            final Object dyldObj = emu.getDlfcn();
+            java.lang.reflect.Field fDladdr = dyldObj.getClass().getDeclaredField("__dyld_dladdr");
+            fDladdr.setAccessible(true);
+            Object ptrObj = fDladdr.get(dyldObj);
+            if (!(ptrObj instanceof UnidbgPointer)) return;
+            final int svcDladdr = (((UnidbgPointer) ptrObj).getInt(0) >> 5) & 0xffff;
+            final Svc original = svcMap.get(svcDladdr);
+            if (original == null) return;
+
+            // dladdr 结果缓存：Dyld64$19 每次调用都会在 SvcMemory 里 allocateSymbolName/createPathMemory
+            // 且从不释放；SDK 会对同一批 IMP 重复 dladdr（如 libsystem_* x7），把 svc 池写爆
+            // （mem_write address=0xffff0000）并杀死 /ri/report 采集线程。缓存 addr -> 四元组后，
+            // 同一地址只走一次原始实现，命中缓存直接回填 Dl_info。
+            final java.util.Map<Long, long[]> dladdrCache = new java.util.concurrent.ConcurrentHashMap<>();
+            // 归一化路径 -> svc 内存里的 C 字符串地址。同一路径只分配一次，任何路径都不重复拷贝。
+            final java.util.Map<String, Long> dladdrPathPeers = new java.util.concurrent.ConcurrentHashMap<>();
+            svcMap.put(svcDladdr, new Arm64Svc("dladdr_with_fallback") {
+                /** 把路径字符串写进 svc 内存（每个唯一路径只分配一次），返回可回填给 dli_fname 的 peer。 */
+                private long peerForMappedPath(String path) {
+                    Long known = dladdrPathPeers.get(path);
+                    if (known != null) {
+                        return known;
+                    }
+                    byte[] bytes = (path + "\0").getBytes(StandardCharsets.UTF_8);
+                    UnidbgPointer pm = emu.getSvcMemory().allocate(bytes.length, "dladdr_path");
+                    pm.write(0, bytes, 0, bytes.length);
+                    dladdrPathPeers.put(path, pm.peer);
+                    return pm.peer;
+                }
+
+                @Override
+                public long handle(Emulator<?> e) {
+                    long addr = e.getContext().getLongArg(0);
+                    UnidbgPointer infoPtr = e.getContext().getPointerArg(1);
+                    int n = dladdrLogCount.incrementAndGet();
+                    long[] cached = dladdrCache.get(addr);
+                    if (cached != null && infoPtr != null) {
+                        infoPtr.setLong(0, cached[0]);   // dli_fname
+                        infoPtr.setLong(8, cached[1]);   // dli_fbase
+                        infoPtr.setLong(16, cached[2]);  // dli_sname
+                        infoPtr.setLong(24, cached[3]);  // dli_saddr
+                        return 1L;
+                    }
+                    long origRet = 0L;
+                    try {
+                        origRet = original.handle(e);
+                    } catch (Throwable t) {
+                        // SvcMemory 耗尽等异常：不能让它杀死 MetaSec 采集线程，按未命中处理
+                        if (n <= 5) {
+                            log.warn("[UNIDBG-TRACE][Engine#{}][DLADDR] original threw for addr=0x{}: {}",
+                                engineId, Long.toHexString(addr), t.toString());
+                        }
+                        origRet = 0L;
+                    }
+                    if (infoPtr == null) {
+                        return origRet;
+                    }
+                    if (origRet == 0L) {
+                        // 未命中：不做区域兜底，按 not found 返回 0（Dl_info 保持调用方的初始状态）
+                        if (n <= 20) {
+                            log.info("[UNIDBG-TRACE][Engine#{}][DLADDR] addr=0x{} -> NOT FOUND in modules", engineId,
+                                Long.toHexString(addr));
+                        }
+                        return 0L;
+                    }
+                    long f0;
+                    long f1;
+                    long f2;
+                    long f3;
+                    try {
+                        f0 = infoPtr.getLong(0);   // dli_fname
+                        f1 = infoPtr.getLong(8);   // dli_fbase
+                        f2 = infoPtr.getLong(16);  // dli_sname
+                        f3 = infoPtr.getLong(24);  // dli_saddr
+                    } catch (Throwable thrown) {
+                        if (n <= 5) {
+                            log.warn("[UNIDBG-TRACE][Engine#{}][DLADDR] read Dl_info failed for addr=0x{}: {}",
+                                engineId, Long.toHexString(addr), thrown.toString());
+                        }
+                        return origRet;
+                    }
+                    String rawName = null;
+                    String mappedName = null;
+                    try {
+                        if (f0 != 0L) {
+                            UnidbgPointer rawNamePtr = UnidbgPointer.pointer(e, f0);
+                            if (rawNamePtr != null) {
+                                rawName = rawNamePtr.getString(0);
+                                mappedName = mapDyldImagePath(rawName, null);
+                            }
+                        }
+                    } catch (Throwable thrown) {
+                        if (n <= 5) {
+                            log.warn("[UNIDBG-TRACE][Engine#{}][DLADDR] read dli_fname failed for addr=0x{}: {}",
+                                engineId, Long.toHexString(addr), thrown.toString());
+                        }
+                    }
+                    // 只有路径确实需要归一化时才拷进 svc 内存；已是规范绝对路径就复用原指针，
+                    // 避免 svc 池被重复字符串写爆。
+                    if (mappedName != null && !mappedName.isEmpty() && !mappedName.equals(rawName)) {
+                        try {
+                            f0 = peerForMappedPath(mappedName);
+                            infoPtr.setLong(0, f0);
+                        } catch (Throwable thrown) {
+                            // 分配失败：保留原始指针，至少不让采集线程死掉
+                            if (n <= 5) {
+                                log.warn("[UNIDBG-TRACE][Engine#{}][DLADDR] path alloc failed for {}: {}",
+                                    engineId, mappedName, thrown.toString());
+                            }
+                            try {
+                                f0 = infoPtr.getLong(0);
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    }
+                    dladdrCache.put(addr, new long[]{f0, f1, f2, f3});
+                    if (n <= 20) {
+                        log.info("[UNIDBG-TRACE][Engine#{}][DLADDR] addr=0x{} -> fname={} (raw={})", engineId,
+                            Long.toHexString(addr), mappedName, rawName);
+                    }
+                    return origRet;
+                }
+            });
+            log.info("[UNIDBG-TRACE][Engine#{}][DLADDR-FALLBACK] installed path-normalizing dladdr wrapper", engineId);
+        } catch (Throwable t) {
+            log.warn("[UNIDBG-TRACE][Engine#{}][DLADDR-FALLBACK] failed: {}", engineId, t.getMessage());
         }
     }
 
