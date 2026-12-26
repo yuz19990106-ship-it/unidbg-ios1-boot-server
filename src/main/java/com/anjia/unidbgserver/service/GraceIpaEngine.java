@@ -12,6 +12,7 @@ import com.github.unidbg.arm.backend.BackendFactory;
 import com.github.unidbg.arm.backend.CodeHook;
 import com.github.unidbg.arm.backend.DynarmicFactory;
 import com.github.unidbg.arm.backend.EventMemHook;
+import com.github.unidbg.arm.backend.ReadHook;
 import com.github.unidbg.arm.backend.UnHook;
 import com.github.unidbg.arm.backend.Unicorn2Factory;
 import unicorn.Arm64Const;
@@ -244,6 +245,14 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
     private volatile Module graceModule;
     private Symbol autoreleasePoolPush;
     private Symbol autoreleasePoolPop;
+    /** f4 缺口诊断：未解析导入桩命中统计 symbol -> 次数，以及 symbol -> 调用方 LR -> 次数。 */
+    private final Map<String, AtomicLong> stubCallCounts = new ConcurrentHashMap<>();
+    private final Map<String, Map<String, AtomicLong>> stubCallerCounts = new ConcurrentHashMap<>();
+    /** f4 缺口诊断：sysctl/sysctlbyname 未处理或失败的键（mib/name）计数。 */
+    private final Map<String, AtomicLong> sysctlUnhandledCounts = new ConcurrentHashMap<>();
+    private final Map<String, AtomicLong> sysctlFailedCounts = new ConcurrentHashMap<>();
+    /** f4 缺口诊断："!notset!" 字符串读触发点 PC/LR 计数（key = pc -> caller 链描述）。 */
+    private final Map<String, AtomicLong> notSetReadCounts = new ConcurrentHashMap<>();
     /** MetaSec 内部 HTTP POST (Grace+0x134d5fbc) 捕获结果：供 /api/mssdk/report 与 /get-token 获取原生完整 protobuf 载荷。 */
     public static final class CapturedMsHttpRequest {
         public final String url;
@@ -884,6 +893,26 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                                             if (namePtr != null && namelen >= 2) {
                                                 int mib0 = namePtr.getInt(0);
                                                 int mib1 = namePtr.getInt(4);
+                                                // [0,3] = sysctl.name2oid（sysctlnametomib / sysctlbyname 底层）：
+                                                // newp = 键名字符串，oldp = 输出 mib int 数组。失败即该 sysctlbyname 键不存在。
+                                                if (mib0 == 0 && mib1 == 3) {
+                                                    try {
+                                                        @SuppressWarnings("unchecked")
+                                                        Emulator<DarwinFileIO> n2oEmu = (Emulator<DarwinFileIO>) user;
+                                                        UnidbgPointer newpPtr = ctx.getPointerArg(argBase + 4);
+                                                        long newlen = ctx.getLongArg(argBase + 5);
+                                                        String key = newpPtr != null && newlen > 0
+                                                            ? tryReadCString(n2oEmu, newpPtr.peer, (int) Math.min(newlen, 96))
+                                                            : "?";
+                                                        long seen = name2oidKeys.computeIfAbsent(key, k -> new AtomicLong()).incrementAndGet();
+                                                        if (seen <= 2L) {
+                                                            log.info("[UNIDBG-TRACE][Engine#{}][NAME2OID] key={} newlen={} oldlenCap={} count={}",
+                                                                engineId, key, newlen,
+                                                                oldlenp != null ? oldlenp.getLong(0) : -1L, seen);
+                                                        }
+                                                    } catch (Throwable ignored) {
+                                                    }
+                                                }
                                                 // CTL_KERN(1), KERN_HOSTNAME(10) -> "iPhone"
                                                 if (mib0 == 1 && mib1 == 10) {
                                                     byte[] bytes = (hostname + "\0").getBytes(StandardCharsets.UTF_8);
@@ -978,8 +1007,50 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                                                     backend.reg_write(Arm64Const.UC_ARM64_REG_NZCV, nzcv & ~(1L << 29));
                                                     return;
                                                 }
+                                                // 诊断：记录未由本引擎处理的 sysctl 键（交给 unidbg 默认实现，结果可能失败）
+                                                recordSysctlUnhandled(namePtr, namelen);
                                             }
                                         }
+                                        // 交给 unidbg 默认实现后检查 sysctl 失败返回（记录返回失败的键）
+                                        super.hook(backend, intno, swi, user);
+                                        if (nr == 202) {
+                                            long ret = backend.reg_read(Arm64Const.UC_ARM64_REG_X0).longValue();
+                                            if (ret != 0L) {
+                                                try {
+                                                    UnidbgPointer failNamePtr = ctx.getPointerArg(argBase);
+                                                    int failNamelen = ctx.getIntArg(argBase + 1);
+                                                    recordSysctlFailure(failNamePtr, failNamelen, ret);
+                                                } catch (Throwable ignored) {
+                                                }
+                                            }
+                                        }
+                                        // 诊断：capture 窗口内所有 carry 置位（失败）的 syscall Top 统计
+                                        try {
+                                            long nzcv = backend.reg_read(Arm64Const.UC_ARM64_REG_NZCV).longValue();
+                                            if (((nzcv >> 29) & 1L) == 1L) {
+                                                long retVal = backend.reg_read(Arm64Const.UC_ARM64_REG_X0).longValue();
+                                                String pathHint = "";
+                                                try {
+                                                    UnidbgPointer p = ctx.getPointerArg(argBase);
+                                                    if (p != null) {
+                                                        byte[] raw = backend.mem_read(p.peer, 128);
+                                                        int end = 0;
+                                                        while (end < raw.length && raw[end] != 0
+                                                            && raw[end] >= 0x20 && raw[end] < 0x7f) {
+                                                            end++;
+                                                        }
+                                                        if (end >= 3) {
+                                                            pathHint = new String(raw, 0, end,
+                                                                StandardCharsets.ISO_8859_1);
+                                                        }
+                                                    }
+                                                } catch (Throwable ignored) {
+                                                }
+                                                recordSyscallFailure(nr, retVal, pathHint);
+                                            }
+                                        } catch (Throwable ignored) {
+                                        }
+                                        return;
                                     }
                                     super.hook(backend, intno, swi, user);
                                 }
@@ -1011,6 +1082,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                     mem.setObjcRuntime(true);
                     mem.setCallInitFunction(true);
                     installBindSymbolShims(mem);
+                    installNotSetReadHook(emu);
                     log.info("[UNIDBG-TRACE][Engine#{}][CONFIGURE] bundleId={} bundlePath={} rootDir={} threadDispatcher=true",
                         engineId, bundleIdentifier, executableBundlePath, rootDir.getAbsolutePath());
                 }
@@ -1033,6 +1105,8 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             seedMsAppContainerFiles();
             seedCarrierBundlesDirs();
             seedBadgerContainerDirs();
+            seedSystemBaselineFiles();
+            seedLoadedModulePaths(emulator);
             installSystemVersionPlistResolver(emulator);
             scrubSyntheticEnvironVars(emulator);
 
@@ -1050,6 +1124,9 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
 
             installUnmappedMemoryDiagnostics(emulator);
             installMsF4DumpHook(emulator);
+            installNotSetReadHook(emulator);
+            installSysctlNameTraceHook(emulator);
+            installSysctlByNameRouter(emulator);
             installRandomHooks(emulator);
             // NOTE: a _SecItemCopyMatching keychain-registration shim used to live here. It was
             // removed: it would inject captured real-device keychain material (device_id / AES key /
@@ -1330,6 +1407,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                     log.info("[UNIDBG-TRACE][Engine#{}][SYM-STUB] patched _fstatat slots={} -> 0x{} (stat=0x{}, lstat=0x{})",
                         engineId, patched, Long.toHexString(tramp.peer),
                         Long.toHexString(statAddr), Long.toHexString(lstatAddr));
+                    installStubHitProbe(emu, tramp.peer, "_fstatat");
                 }
             }
             Symbol accessSym = libsys.findSymbolByName("_access");
@@ -1343,6 +1421,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                     tramp.setInt(0x0c, 0xd61f0200); // br x16
                     tramp.setLong(0x10, accessSym.getAddress());
                     slot.setLong(0, tramp.peer);
+                    installStubHitProbe(emu, tramp.peer, "_faccessat");
                 }
             }
             Symbol unlinkSym = libsys.findSymbolByName("_unlink");
@@ -1356,6 +1435,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                     tramp.setInt(0x0c, 0xd61f0200); // br x16
                     tramp.setLong(0x10, unlinkSym.getAddress());
                     slot.setLong(0, tramp.peer);
+                    installStubHitProbe(emu, tramp.peer, "_unlinkat");
                 }
             }
         } catch (Throwable t) {
@@ -1383,6 +1463,8 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                     long a1 = ctx.getLongArg(1);
                     long a2 = ctx.getLongArg(2);
                     long a3 = ctx.getLongArg(3);
+                    recordStubCall(e, symbolName, ctx.getLRPointer() != null ? ctx.getLRPointer().peer : 0L,
+                        "seckey_stub");
                     log.info("[UNIDBG-TRACE][Engine#{}][SEC-STUB] {} called arg0=0x{} arg1=0x{} arg2=0x{} arg3=0x{}",
                         engineId, symbolName, Long.toHexString(a0), Long.toHexString(a1),
                         Long.toHexString(a2), Long.toHexString(a3));
@@ -1431,8 +1513,10 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             long peer = emu.getSvcMemory().registerSvc(new Arm64Svc("bd_log_write_OC_stub") {
                 @Override
                 public long handle(Emulator<?> e) {
+                    EditableArm64RegisterContext ctx = e.getContext();
+                    recordStubCall(e, "_bd_log_write_OC",
+                        ctx.getLRPointer() != null ? ctx.getLRPointer().peer : 0L, "bd_log_stub");
                     if (Boolean.getBoolean("dtrait.traceDispatch")) {
-                        EditableArm64RegisterContext ctx = e.getContext();
                         String file = tryReadAsciiString(emu, ctx.getLongArg(0), 128);
                         String func = tryReadAsciiString(emu, ctx.getLongArg(1), 128);
                         long level = ctx.getLongArg(3);
@@ -1470,6 +1554,8 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             public long handle(Emulator<?> e) {
                 long data = e.getContext().getLongArg(0);
                 long handle = securityKeyHandlePeer;
+                recordStubCall(e, "SecKeyCreateWithData",
+                    e.getContext().getLRPointer() != null ? e.getContext().getLRPointer().peer : 0L, "compat_stub");
                 if (securityCreateKeyCalls.incrementAndGet() <= 3) {
                     log.info("[UNIDBG-TRACE][Engine#{}][SEC-STUB] SecKeyCreateWithData(data=0x{}) -> key=0x{}",
                         engineId, Long.toHexString(data), Long.toHexString(handle));
@@ -1481,6 +1567,8 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             @Override
             public long handle(Emulator<?> e) {
                 long key = e.getContext().getLongArg(0);
+                recordStubCall(e, "SecKeyGetBlockSize",
+                    e.getContext().getLRPointer() != null ? e.getContext().getLRPointer().peer : 0L, "compat_stub");
                 if (securityGetBlockSizeCalls.incrementAndGet() <= 3) {
                     log.info("[UNIDBG-TRACE][Engine#{}][SEC-STUB] SecKeyGetBlockSize(key=0x{}) -> 256",
                         engineId, Long.toHexString(key));
@@ -1492,6 +1580,8 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             @Override
             public long handle(Emulator<?> e) {
                 EditableArm64RegisterContext ctx = e.getContext();
+                recordStubCall(e, "SecKeyEncrypt",
+                    ctx.getLRPointer() != null ? ctx.getLRPointer().peer : 0L, "compat_stub");
                 long key = ctx.getLongArg(0);
                 long padding = ctx.getLongArg(1);
                 long inPtr = ctx.getLongArg(2);
@@ -1690,7 +1780,67 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                 long stubPeer = emu.getSvcMemory().registerSvc(new Arm64Svc("badger_" + symName) {
                     @Override
                     public long handle(Emulator<?> e) {
-                        return "_SecItemCopyMatching".equals(symName) ? -25300L : 0L;
+                        long qPtr = e.getContext().getLongArg(0);
+                        long rPtr = e.getContext().getLongArg(1);
+                        String sig = keychainQuerySignature(e, qPtr);
+                        recordStubCall(e, symName,
+                            e.getContext().getLRPointer() != null ? e.getContext().getLRPointer().peer : 0L,
+                            "secitem_stub sig=" + sig);
+                        // x0 字典内容（前 2 次打印，便于定位 Keychain 缺口根因）
+                        try {
+                            long seen = secitemDumpCalls.computeIfAbsent(symName, k -> new AtomicLong()).incrementAndGet();
+                            if (seen <= 2L) {
+                                String ascii = extractAscii(e.getBackend().mem_read(qPtr, 512), 300);
+                                log.info("[UNIDBG-TRACE][Engine#{}][SECITEM] {} query=0x{} resultPtr=0x{} ascii={}",
+                                    engineId, symName, Long.toHexString(qPtr), Long.toHexString(rPtr), ascii);
+                                for (long p1 : readPointers(e, qPtr, 512)) {
+                                    String s1 = extractAscii(e.getBackend().mem_read(p1, 256), 160);
+                                    if (!s1.isEmpty()) {
+                                        log.info("[UNIDBG-TRACE][Engine#{}][SECITEM-PTR] {} -> 0x{} ascii={}",
+                                            engineId, symName, Long.toHexString(p1), s1);
+                                    }
+                                }
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                        // 内存 Keychain 存储：Add/Update 记账，CopyMatching 按 service/account 命中回放
+                        if ("_SecItemAdd".equals(symName) || "_SecItemUpdate".equals(symName)) {
+                            java.util.List<long[]> cands = readPointersRaw(e, qPtr, 512);
+                            for (long[] pArr : cands) {
+                                try {
+                                    long p = pArr[0];
+                                    byte[] hdr = e.getBackend().mem_read(p, 32);
+                                    long len = readLittleEndian(hdr, 16);
+                                    long dataPtr = readLittleEndian(hdr, 24);
+                                    if (len > 0 && len < 4096 && dataPtr > 0x100000000L && dataPtr < 0x200000000L) {
+                                        memKeychainStore.put(sig, new long[]{p, len});
+                                        log.info("[UNIDBG-TRACE][Engine#{}][SECITEM] stored sig={} dataPeer=0x{} len={}",
+                                            engineId, sig, Long.toHexString(p), len);
+                                        break;
+                                    }
+                                } catch (Throwable ignored) {
+                                }
+                            }
+                            return 0L;
+                        }
+                        if ("_SecItemCopyMatching".equals(symName)) {
+                            for (Map.Entry<String, long[]> ent : memKeychainStore.entrySet()) {
+                                if (keychainSigMatches(ent.getKey(), sig)) {
+                                    try {
+                                        UnidbgPointer rp = UnidbgPointer.pointer(emu, rPtr);
+                                        if (rp != null) {
+                                            rp.setLong(0, ent.getValue()[0]);
+                                        }
+                                        log.info("[UNIDBG-TRACE][Engine#{}][SECITEM] copy hit sig={} -> peer=0x{} len={}",
+                                            engineId, sig, Long.toHexString(ent.getValue()[0]), ent.getValue()[1]);
+                                        return 0L; // errSecSuccess
+                                    } catch (Throwable ignored) {
+                                    }
+                                }
+                            }
+                            return -25300L; // errSecItemNotFound
+                        }
+                        return 0L;
                     }
                 }).peer;
                 for (long slotAddr = 0x11dd27400L; slotAddr < 0x11dd27600L; slotAddr += 8L) {
@@ -2642,6 +2792,627 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             : String.format("0x%x(unmapped)", address);
     }
 
+    // ===== f4 缺口诊断（UNIDBG_MS_DIAG=1 或 -Dunidbg.ms.diag=true 时启用） =====
+    private static boolean msDiagEnabled() {
+        return "1".equals(System.getenv("UNIDBG_MS_DIAG")) || Boolean.getBoolean("unidbg.ms.diag");
+    }
+
+    /** 记录一次未解析导入桩命中（符号名 + 调用方 LR 偏移 + 次数）；同一调用方仅首次打日志。 */
+    private void recordStubCall(Emulator<?> emu, String symbolName, long lr, String detail) {
+        if (!msDiagEnabled()) {
+            return;
+        }
+        try {
+            stubCallCounts.computeIfAbsent(symbolName, k -> new AtomicLong()).incrementAndGet();
+            String caller = describeAddress(emu, lr);
+            Map<String, AtomicLong> callers = stubCallerCounts.computeIfAbsent(symbolName,
+                k -> new ConcurrentHashMap<>());
+            long n = callers.computeIfAbsent(caller, k -> new AtomicLong()).incrementAndGet();
+            if (n == 1L) {
+                log.info("[UNIDBG-TRACE][Engine#{}][STUB-HIT] {} caller={} detail={}",
+                    engineId, symbolName, caller, detail);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 在桩/跳板地址上挂只读 CodeHook，用于统计命中（不修改被 Hook 的代码）。 */
+    private void installStubHitProbe(Emulator<DarwinFileIO> emu, long addr, String symbolName) {
+        if (!msDiagEnabled() || addr == 0L) {
+            return;
+        }
+        try {
+            emu.getBackend().hook_add_new(new CodeHook() {
+                @Override
+                public void onAttach(UnHook unHook) {
+                }
+
+                @Override
+                public void detach() {
+                }
+
+                @Override
+                public void hook(Backend backend, long address, int size, Object user) {
+                    try {
+                        EditableArm64RegisterContext ctx = emu.getContext();
+                        long lr = ctx.getLRPointer() != null ? ctx.getLRPointer().peer : 0L;
+                        String detail = "tramp@0x" + Long.toHexString(address);
+                        try {
+                            long pathArg = ctx.getLongArg(1);
+                            if (pathArg != 0L) {
+                                String p = tryReadAsciiString(emu, pathArg, 160);
+                                if (!p.isEmpty()) {
+                                    detail += " path=" + p;
+                                }
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                        recordStubCall(emu, symbolName, lr, detail);
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }, addr, addr + 4, null);
+        } catch (Throwable t) {
+            log.warn("[UNIDBG-TRACE][Engine#{}][STUB-PROBE] install failed for {} @0x{}: {}",
+                engineId, symbolName, Long.toHexString(addr), t.getMessage());
+        }
+    }
+
+    private static String mibKey(UnidbgPointer namePtr, int namelen) {
+        if (namePtr == null || namelen <= 0) {
+            return "?";
+        }
+        try {
+            int words = namelen; // Darwin sysctl namelen 是 int 个数，不是字节数
+            int n = Math.min(words, 8);
+            StringBuilder sb = new StringBuilder("[");
+            for (int i = 0; i < n; i++) {
+                if (i > 0) sb.append(',');
+                sb.append(namePtr.getInt(i * 4L));
+            }
+            if (words > n) sb.append("...(namelen=").append(namelen).append(')');
+            sb.append(']');
+            return sb.toString();
+        } catch (Throwable t) {
+            return "[unreadable namelen=" + namelen + "]";
+        }
+    }
+
+    private void recordSysctlUnhandled(UnidbgPointer namePtr, int namelen) {
+        if (!msDiagEnabled()) {
+            return;
+        }
+        String key = mibKey(namePtr, namelen);
+        long n = sysctlUnhandledCounts.computeIfAbsent(key, k -> new AtomicLong()).incrementAndGet();
+        if (n <= 3L) {
+            log.info("[UNIDBG-TRACE][Engine#{}][SYSCTL] unhandled mib={} namelen={} count={}", engineId, key, namelen, n);
+        }
+    }
+
+    private void recordSysctlFailure(UnidbgPointer namePtr, int namelen, long ret) {
+        if (!msDiagEnabled()) {
+            return;
+        }
+        String key = mibKey(namePtr, namelen);
+        long n = sysctlFailedCounts.computeIfAbsent(key, k -> new AtomicLong()).incrementAndGet();
+        if (n <= 3L) {
+            log.info("[UNIDBG-TRACE][Engine#{}][SYSCTL] failed mib={} ret={} count={}", engineId, key, ret, n);
+        }
+    }
+
+    /** 诊断：capture 窗口内失败 syscall（carry 置位）的 Top 统计，key=nr/path 摘要。 */
+    private final Map<String, AtomicLong> syscallFailCounts = new ConcurrentHashMap<>();
+    /** 内存 Keychain 存储：query 签名 -> CFData peer/len（SecItemAdd 写入，CopyMatching 回放）。 */
+    private final Map<String, long[]> memKeychainStore = new ConcurrentHashMap<>();
+    private final Map<String, AtomicLong> secitemDumpCalls = new ConcurrentHashMap<>();
+    /** sysctl.name2oid（[0,3]）请求的键名计数：sysctlbyname 失败键的全量清单来源。 */
+    private final Map<String, AtomicLong> name2oidKeys = new ConcurrentHashMap<>();
+    private final Map<String, AtomicLong> sysctlNameHits = new ConcurrentHashMap<>();
+    /** DYLD 画像：_dyld_image_count / _dyld_get_image_name 调用统计（诊断 8.67 只露出 8 个 dylib）。 */
+    private final AtomicLong dyldCountCalls = new AtomicLong();
+    /** dyld_get_image_name 路径字符串缓存：避免每次调用都耗尽 SvcMemory（从不 free）。 */
+    private final Map<String, Long> dyldPathCache = new ConcurrentHashMap<>();
+    private final AtomicLong dyldNameCalls = new AtomicLong();
+    private final java.util.Set<Integer> dyldNameIndexes =
+        java.util.Collections.synchronizedSet(new java.util.HashSet<>());
+    private final java.util.List<String> dyldNameSamples =
+        java.util.Collections.synchronizedList(new java.util.ArrayList<>());
+
+    /** 由 seed 派生稳定的 UUID v4 大写串（版本位=4，变体位=8..b），同 seed 恒定且合法。 */
+    private static String deterministicUuidV4(String seed) {
+        try {
+            String base = UUID.nameUUIDFromBytes(("bootsession-" + (seed == null ? "default" : seed))
+                .getBytes(StandardCharsets.UTF_8)).toString().toUpperCase();
+            // nameUUIDFromBytes 生成 v3（版本位=3）；改写版本位与变体位得到合法 v4 形态
+            char[] ch = base.toCharArray();
+            ch[14] = '4';
+            int variantBits = Integer.parseInt(String.valueOf(ch[19]), 16);
+            ch[19] = "89AB".charAt(variantBits & 3);
+            return new String(ch);
+        } catch (Throwable t) {
+            return UUID.randomUUID().toString().toUpperCase();
+        }
+    }
+
+    /**
+     * 把模块裸名/相对路径映射成真机 dyld image name 形态：
+     *   libsystem_*.dylib   -> /usr/lib/system/<name>
+     *   其它 lib*.dylib     -> /usr/lib/<name>
+     *   <Fw>（无扩展名）    -> /System/Library/Frameworks/<Fw>.framework/<Fw>
+     *   Grace 主可执行      -> /private/var/containers/Bundle/Application/<UUID>/Grace.app/Grace
+     * 已带绝对路径的原样返回（/var/containers 前缀补 /private）。
+     */
+    private static String mapDyldImagePath(String rawPath, String name) {
+        String p = rawPath != null ? rawPath : name;
+        if (p == null || p.isEmpty()) {
+            return p;
+        }
+        if (p.startsWith("/private/")) {
+            return p;
+        }
+        if (p.startsWith("/var/containers/Bundle/Application/")) {
+            return "/private" + p;
+        }
+        if (p.startsWith("/")) {
+            return p;
+        }
+        String tail = p.substring(p.lastIndexOf('/') + 1);
+        if (tail.endsWith(".dylib")) {
+            if (tail.startsWith("libsystem_")) {
+                return "/usr/lib/system/" + tail;
+            }
+            return "/usr/lib/" + tail;
+        }
+        if ("Grace".equals(tail)) {
+            return "/private/var/containers/Bundle/Application/ED4E0DC9-902A-3666-8199-9E461B89C35A/Grace.app/Grace";
+        }
+        // 系统框架（CoreFoundation / Foundation / UIKit ...）
+        return "/System/Library/Frameworks/" + tail + ".framework/" + tail;
+    }
+
+    /** 按已加载模块的映射后路径在虚拟 FS 里创建空存根，保证 access()/fstatat() 能通过。 */
+    private void seedLoadedModulePaths(Emulator<DarwinFileIO> emu) {
+        try {
+            String rel = System.getProperty("unidbg.fsTopDir", "16000047");
+            File root = new File(workDir, rel);
+            int seeded = 0;
+            for (Module m : emu.getMemory().getLoadedModules()) {
+                if (!(m instanceof MachOModule)) {
+                    continue;
+                }
+                MachOModule mm = (MachOModule) m;
+                String mapped = mapDyldImagePath(mm.getPath(), mm.name);
+                if (mapped == null || !mapped.startsWith("/")) {
+                    continue;
+                }
+                File out = new File(root, mapped);
+                if (out.exists()) {
+                    continue;
+                }
+                File parent = out.getParentFile();
+                if (parent != null && !parent.exists() && !parent.mkdirs()) {
+                    continue;
+                }
+                try {
+                    out.createNewFile();
+                    seeded++;
+                } catch (Throwable ignored) {
+                }
+            }
+            log.info("[UNIDBG-TRACE][Engine#{}][DYLD-SEED] created {} module path stubs under {}",
+                engineId, seeded, root.getAbsolutePath());
+        } catch (Throwable t) {
+            log.warn("[UNIDBG-TRACE][Engine#{}][DYLD-SEED] failed: {}", engineId, t.getMessage());
+        }
+    }
+
+    private static String tryReadCString(Emulator<DarwinFileIO> emu, long addr, int maxLen) {
+        try {
+            byte[] raw = emu.getBackend().mem_read(addr, maxLen);
+            int end = 0;
+            while (end < raw.length && raw[end] != 0) {
+                end++;
+            }
+            return new String(raw, 0, end, StandardCharsets.ISO_8859_1);
+        } catch (Throwable t) {
+            return "?";
+        }
+    }
+
+    private static long readLittleEndian(byte[] b, int off) {
+        long v = 0L;
+        for (int j = 0; j < 8 && off + j < b.length; j++) {
+            v |= (long) (b[off + j] & 0xff) << (8 * j);
+        }
+        return v;
+    }
+
+    /** 读取一段内存里所有疑似指针（宽过滤，不做堆区间收敛，供 CFData 探测）。 */
+    private static java.util.List<long[]> readPointersRaw(Emulator<?> e, long addr, int len) {
+        java.util.List<long[]> out = new java.util.ArrayList<>();
+        byte[] raw;
+        try {
+            raw = e.getBackend().mem_read(addr, len);
+        } catch (Throwable t) {
+            return out;
+        }
+        for (int i = 0; i + 8 <= raw.length; i += 8) {
+            long p = readLittleEndian(raw, i);
+            if (p > 0x100000000L && p < 0x300000000L && (p & 7) == 0) {
+                out.add(new long[]{p});
+            }
+        }
+        return out;
+    }
+
+    /** 从 Keychain query CFDictionary 原始内存提取 ASCII 签名（含 service/account/value 特征）。 */
+    private String keychainQuerySignature(Emulator<?> e, long qPtr) {
+        try {
+            String ascii = extractAscii(e.getBackend().mem_read(qPtr, 512), 240);
+            for (long p1 : readPointers(e, qPtr, 512)) {
+                String s1 = extractAscii(e.getBackend().mem_read(p1, 256), 160);
+                if (!s1.isEmpty()) {
+                    ascii += "|" + s1;
+                }
+            }
+            return ascii.replaceAll("[^A-Za-z0-9_:\\-/=+\\.]", "");
+        } catch (Throwable t) {
+            return "?";
+        }
+    }
+
+    /** 宽松匹配：stored 签名包含 copy 签名中的关键 token（如 service/account）即视为命中。 */
+    private static boolean keychainSigMatches(String storedSig, String querySig) {
+        if (storedSig == null || querySig == null || querySig.length() < 8) {
+            return false;
+        }
+        return storedSig.contains(querySig.substring(Math.max(0, querySig.length() / 3)))
+            || querySig.contains(storedSig.substring(Math.max(0, storedSig.length() / 3)))
+            || storedSig.equals(querySig);
+    }
+
+    private void recordSyscallFailure(int nr, long ret, String pathHint) {
+        if (!msDiagEnabled()) {
+            return;
+        }
+        String key = "nr=" + nr + (pathHint != null && !pathHint.isEmpty() ? " path=" + pathHint : "");
+        long n = syscallFailCounts.computeIfAbsent(key, k -> new AtomicLong()).incrementAndGet();
+        if (n <= 2L) {
+            log.info("[UNIDBG-TRACE][Engine#{}][SYSCALL-FAIL] {} ret={} count={}", engineId, key, ret, n);
+        }
+    }
+
+    /**
+     * 诊断：在 "!notset!" 字符串常量（Grace+0x20b3a9c0 -> 运行地址 0x120b3a9c0）上挂只读 ReadHook，
+     * 打印所有读取该占位符的 PC/LR 偏移（去重 + 计数），用于定位哪些采集器在模拟器里取不到值。
+     */
+    private final AtomicBoolean notSetHookInstalled = new AtomicBoolean(false);
+    private final AtomicBoolean notSetCopyScanDone = new AtomicBoolean(false);
+
+    private void installNotSetReadHook(Emulator<DarwinFileIO> emu) {
+        if (!msDiagEnabled()) {
+            return;
+        }
+        if (!notSetHookInstalled.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            long base = graceModule != null && graceModule.base >= 0x100000000L ? graceModule.base : 0x100000000L;
+            final long target = base + 0x20b3a9c0L;
+            String probe = "";
+            try {
+                byte[] b = emu.getBackend().mem_read(target, 9);
+                probe = new String(b, StandardCharsets.ISO_8859_1);
+            } catch (Throwable ignored) {
+            }
+            if (!probe.isEmpty() && !probe.startsWith("!notset!")) {
+                log.warn("[UNIDBG-TRACE][Engine#{}][NOTSET] probe@0x{} unexpected='{}' (expect !notset!), skip",
+                    engineId, Long.toHexString(target), probe);
+                return;
+            }
+            emu.getBackend().hook_add_new(new ReadHook() {
+                @Override
+                public void onAttach(UnHook unHook) {
+                }
+
+                @Override
+                public void detach() {
+                }
+
+                @Override
+                public void hook(Backend backend, long address, int size, Object user) {
+                    try {
+                        long pc = 0L;
+                        long lr = 0L;
+                        try {
+                            Number pcNum = backend.reg_read(Arm64Const.UC_ARM64_REG_PC);
+                            Number lrNum = backend.reg_read(Arm64Const.UC_ARM64_REG_LR);
+                            pc = pcNum != null ? pcNum.longValue() : 0L;
+                            lr = lrNum != null ? lrNum.longValue() : 0L;
+                        } catch (Throwable t) {
+                            log.info("[UNIDBG-TRACE][Engine#{}][NOTSET] reg_read failed: {}", engineId, t.toString());
+                        }
+                        String key = "pc=0x" + Long.toHexString(pc) + " lr=0x" + Long.toHexString(lr);
+                        long n = notSetReadCounts.computeIfAbsent(key, k -> new AtomicLong()).incrementAndGet();
+                        if (n == 1L) {
+                            log.info("[UNIDBG-TRACE][Engine#{}][NOTSET] read@0x{} size={} {}",
+                                engineId, Long.toHexString(address), size, key);
+                        }
+                    } catch (Throwable t) {
+                        log.info("[UNIDBG-TRACE][Engine#{}][NOTSET] hook error: {}", engineId, t.toString());
+                    }
+                }
+            }, target, target + 8, null);
+            log.info("[UNIDBG-TRACE][Engine#{}][NOTSET] read hook installed at 0x{} (probe='{}')",
+                engineId, Long.toHexString(target), probe);
+        } catch (Throwable t) {
+            log.warn("[UNIDBG-TRACE][Engine#{}][NOTSET] install failed: {}", engineId, t.toString());
+        }
+    }
+
+    /** 诊断：在可写内存（堆/数据段）里搜 "!notset!" 副本，判断占位符是否来自 init 期拷贝。 */
+    private void scanNotSetCopies(Emulator<DarwinFileIO> emu) {
+        if (!msDiagEnabled() || !notSetCopyScanDone.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            final byte[] needle = "!notset!".getBytes(StandardCharsets.ISO_8859_1);
+            int found = 0;
+            StringBuilder hits = new StringBuilder();
+            for (com.github.unidbg.memory.MemoryMap map : emu.getMemory().getMemoryMap()) {
+                if ((map.prot & 2) == 0 || map.size <= 0 || map.size > 512L * 1024 * 1024) {
+                    continue;
+                }
+                long step = 1024L * 1024;
+                for (long off = 0; off < map.size && found < 40; off += step) {
+                    int chunk = (int) Math.min(step, map.size - off);
+                    byte[] data;
+                    try {
+                        data = emu.getBackend().mem_read(map.base + off, chunk);
+                    } catch (Throwable t) {
+                        break;
+                    }
+                    for (int i = 0; i + needle.length <= data.length && found < 40; i++) {
+                        boolean ok = true;
+                        for (int j = 0; j < needle.length; j++) {
+                            if (data[i + j] != needle[j]) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if (ok) {
+                            long addr = map.base + off + i;
+                            hits.append(String.format(" 0x%x", addr));
+                            found++;
+                        }
+                    }
+                }
+            }
+            log.info("[UNIDBG-TRACE][Engine#{}][NOTSET-SCAN] writable copies={}{}", engineId, found,
+                found > 0 ? hits.toString() : "");
+        } catch (Throwable t) {
+            log.warn("[UNIDBG-TRACE][Engine#{}][NOTSET-SCAN] failed: {}", engineId, t.toString());
+        }
+    }
+
+    /** 诊断：在 libc _sysctlbyname 入口挂只读 CodeHook，记录被查询的键名（含失败键）。 */
+    private void installSysctlNameTraceHook(Emulator<DarwinFileIO> emu) {
+        if (!msDiagEnabled()) {
+            return;
+        }
+        try {
+            for (Module m : emu.getMemory().getLoadedModules()) {
+                Symbol sym = m.findSymbolByName("_sysctlbyname", false);
+                if (sym == null) {
+                    continue;
+                }
+                final long addr = sym.getAddress();
+                emu.getBackend().hook_add_new(new CodeHook() {
+                    @Override
+                    public void onAttach(UnHook unHook) {
+                    }
+
+                    @Override
+                    public void detach() {
+                    }
+
+                    @Override
+                    public void hook(Backend backend, long address, int size, Object user) {
+                        try {
+                            EditableArm64RegisterContext ctx = emu.getContext();
+                            long namePtr = ctx.getLongArg(0);
+                            String name = tryReadAsciiString(emu, namePtr, 64);
+                            if (name != null && !name.isEmpty()) {
+                                long n = sysctlNameHits.computeIfAbsent(name, k -> new AtomicLong()).incrementAndGet();
+                                if (n == 1L) {
+                                    log.info("[UNIDBG-TRACE][Engine#{}][SYSCTL-NAME] {} caller={}",
+                                        engineId, name,
+                                        describeAddress(emu, ctx.getLRPointer() != null ? ctx.getLRPointer().peer : 0L));
+                                }
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }, addr, addr + 4, null);
+                log.info("[UNIDBG-TRACE][Engine#{}][SYSCTL-NAME] _sysctlbyname trace installed @0x{} ({})",
+                    engineId, Long.toHexString(addr), m.name);
+                break;
+            }
+        } catch (Throwable t) {
+            log.warn("[UNIDBG-TRACE][Engine#{}][SYSCTL-NAME] install failed: {}", engineId, t.getMessage());
+        }
+    }
+
+    /**
+     * sysctlbyname 名字路由：把 NAME2OID 实测的 22 个失败键直接在本层应答（不再落到 unidbg 默认实现返回 -1）。
+     * 值全部对齐真机 iPhone13,2 / iOS 16.1.1：hw.machine=iPhone13,2、hw.model=D53gAP、ncpu=6、
+     * pagesize=16384、tbfrequency=24MHz、cputype=CPU_TYPE_ARM64(0x0100000C)、cpusubtype=0(ARM64_ALL)。
+     * 未知名（如 security.mac.sandbox.sentinel / unidbg.debug 之外的）仍透传原实现。
+     */
+    private void installSysctlByNameRouter(Emulator<DarwinFileIO> emu) {
+        try {
+            Symbol sym = null;
+            Module symMod = null;
+            for (Module m : emu.getMemory().getLoadedModules()) {
+                sym = m.findSymbolByName("_sysctlbyname", false);
+                if (sym != null) {
+                    symMod = m;
+                    break;
+                }
+            }
+            if (sym == null) {
+                log.info("[UNIDBG-TRACE][Engine#{}][SYSCTL-BYNAME] _sysctlbyname not found, skip", engineId);
+                return;
+            }
+            final String hwMachine = System.getProperty("dtrait.hwMachine", "iPhone13,2");
+            final String hwModel = System.getProperty("dtrait.hwModel", "D53gAP");
+            final String hostname2 = System.getProperty("dtrait.hostname", "iPhone");
+            final String osVersion = System.getProperty("dtrait.osVersion", "16.1.1");
+            final String osBuild = System.getProperty("dtrait.osBuild", "20B101");
+            // iOS 16.1.1 Darwin 内核版本（uname -r）= 22.1.0，不是构建号
+            final String osRelease = System.getProperty("dtrait.osRelease", "22.1.0");
+            final long hwMemSize2 = Long.getLong("dtrait.hwMemSize", 4L * 1024L * 1024L * 1024L);
+            final long hwPhysMem2 = 0x80000000L; // 2147483648：32 位 int 上限（真机 hw.physmem）
+            final long hwCpuCount = Long.getLong("dtrait.hwCpuCount", 6L);
+            // kern.bootsessionuuid：合法的随机大写 UUID v4，同设备（seed）保持一致，绝不能全零
+            final String bootSessionUuid = deterministicUuidV4(
+                System.getProperty("dtrait.bootSessionSeed",
+                    System.getProperty("dtrait.deviceId", workDir.getAbsolutePath())));
+            IHookZz hookZz = HookZz.getInstance(emu);
+            hookZz.replace(sym, new ReplaceCallback() {
+                @Override
+                public HookStatus onCall(Emulator<?> e, long originFunction) {
+                    EditableArm64RegisterContext ctx = e.getContext();
+                    UnidbgPointer namePtr = ctx.getPointerArg(0);
+                    UnidbgPointer oldp = ctx.getPointerArg(1);
+                    UnidbgPointer oldlenp = ctx.getPointerArg(2);
+                    String name = namePtr != null ? tryReadAsciiString(emu, namePtr.peer, 64) : "";
+                    if (name == null || name.isEmpty()) {
+                        return HookStatus.RET(e, originFunction);
+                    }
+                    // kind: 0=string, 1=int32, 2=int64
+                    int kind = -1;
+                    String strOut = null;
+                    long intOut = 0L;
+                    switch (name) {
+                        case "hw.machine": kind = 0; strOut = hwMachine; break;
+                        case "hw.model": kind = 0; strOut = hwModel; break;
+                        case "kern.hostname": kind = 0; strOut = hostname2; break;
+                        case "kern.osrelease": kind = 0; strOut = osRelease; break;
+                        case "kern.osversion": kind = 0; strOut = osBuild; break;
+                        case "kern.osproductversion": kind = 0; strOut = osVersion; break;
+                        case "kern.bootsessionuuid": kind = 0; strOut = bootSessionUuid; break;
+                        case "hw.memsize": kind = 2; intOut = hwMemSize2; break;
+                        case "hw.physmem": kind = 2; intOut = hwPhysMem2; break;
+                        case "hw.usermem": kind = 2; intOut = hwMemSize2 * 3L / 4L; break;
+                        case "hw.pagesize": kind = 2; intOut = 16384L; break;
+                        case "hw.tbfrequency": kind = 2; intOut = 24000000L; break;
+                        case "hw.l1dcachesize": kind = 2; intOut = 131072L; break;
+                        case "hw.l2cachesize": kind = 2; intOut = 4194304L; break;
+                        case "hw.ncpu":
+                        case "hw.activecpu":
+                        case "hw.availcpu":
+                        case "hw.logicalcpu":
+                        case "hw.logicalcpu_max":
+                        case "hw.physicalcpu":
+                        case "hw.physicalcpu_max": kind = 1; intOut = hwCpuCount; break;
+                        case "hw.cputype": kind = 1; intOut = 16777228L; break; // 0x0100000C = CPU_TYPE_ARM64
+                        case "hw.cpusubtype": kind = 1; intOut = 2L; break; // CPU_SUBTYPE_ARM64E
+                        case "hw.byteorder": kind = 1; intOut = 1234L; break;
+                        case "unidbg.debug": kind = 1; intOut = 0L; break;
+                        default: break;
+                    }
+                    if (kind < 0) {
+                        return HookStatus.RET(e, originFunction);
+                    }
+                    try {
+                        if (oldlenp != null) {
+                            if (kind == 0) {
+                                byte[] bytes = (strOut + "\0").getBytes(StandardCharsets.UTF_8);
+                                long cap = oldlenp.getLong(0);
+                                if (oldp != null && cap > 0) {
+                                    oldp.write(0, bytes, 0, (int) Math.min(cap, bytes.length));
+                                }
+                                oldlenp.setLong(0, bytes.length);
+                            } else if (kind == 1) {
+                                long cap = oldlenp.getLong(0);
+                                if (oldp != null && cap >= 4) {
+                                    oldp.setInt(0, (int) intOut);
+                                }
+                                oldlenp.setLong(0, 4L);
+                            } else {
+                                long cap = oldlenp.getLong(0);
+                                if (oldp != null && cap >= 8) {
+                                    oldp.setLong(0, intOut);
+                                }
+                                oldlenp.setLong(0, 8L);
+                            }
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                    return HookStatus.LR(e, 0L);
+                }
+            });
+            log.info("[UNIDBG-TRACE][Engine#{}][SYSCTL-BYNAME] router installed @0x{} ({})",
+                engineId, Long.toHexString(sym.getAddress()), symMod != null ? symMod.name : "?");
+        } catch (Throwable t) {
+            log.warn("[UNIDBG-TRACE][Engine#{}][SYSCTL-BYNAME] install failed: {}", engineId, t.getMessage());
+        }
+    }
+
+    /** 打印本轮诊断全量清单（未解析桩命中 / sysctl 未处理与失败键 / "!notset!" 读触发点）。 */
+    public void logDiagSummary(String reason) {
+        if (!msDiagEnabled()) {
+            return;
+        }
+        try {
+            StringBuilder sb = new StringBuilder();
+            if (!stubCallCounts.isEmpty()) {
+                sb.append("\n[STUB-HITS]");
+                for (Map.Entry<String, AtomicLong> e : stubCallCounts.entrySet()) {
+                    sb.append("\n  ").append(e.getKey()).append(" x").append(e.getValue().get());
+                    Map<String, AtomicLong> callers = stubCallerCounts.get(e.getKey());
+                    if (callers != null) {
+                        for (Map.Entry<String, AtomicLong> c : callers.entrySet()) {
+                            sb.append("\n    caller=").append(c.getKey()).append(" x").append(c.getValue().get());
+                        }
+                    }
+                }
+            }
+            if (!sysctlUnhandledCounts.isEmpty() || !sysctlFailedCounts.isEmpty() || !sysctlNameHits.isEmpty()) {
+                sb.append("\n[SYSCTL]");
+                if (!sysctlNameHits.isEmpty()) {
+                    sb.append("\n  names=").append(sysctlNameHits);
+                }
+                if (!sysctlUnhandledCounts.isEmpty()) {
+                    sb.append("\n  unhandled=").append(sysctlUnhandledCounts);
+                }
+                if (!sysctlFailedCounts.isEmpty()) {
+                    sb.append("\n  failed=").append(sysctlFailedCounts);
+                }
+            }
+            if (!notSetReadCounts.isEmpty()) {
+                sb.append("\n[NOTSET-READS]");
+                for (Map.Entry<String, AtomicLong> e : notSetReadCounts.entrySet()) {
+                    sb.append("\n  ").append(e.getKey()).append(" x").append(e.getValue().get());
+                }
+            }
+            if (!name2oidKeys.isEmpty()) {
+                sb.append("\n[NAME2OID] ").append(name2oidKeys);
+            }
+            if (dyldCountCalls.get() > 0 || dyldNameCalls.get() > 0) {
+                sb.append("\n[DYLD] count_calls=").append(dyldCountCalls.get())
+                    .append(" name_calls=").append(dyldNameCalls.get())
+                    .append(" unique_indexes=").append(dyldNameIndexes.size())
+                    .append(" samples=").append(dyldNameSamples.subList(0, Math.min(50, dyldNameSamples.size())));
+            }
+            log.info("[UNIDBG-TRACE][Engine#{}][DIAG-SUMMARY] {} {}", engineId, reason,
+                sb.length() == 0 ? "(no hits)" : sb.toString());
+        } catch (Throwable t) {
+            log.warn("[UNIDBG-TRACE][Engine#{}][DIAG-SUMMARY] failed: {}", engineId, t.toString());
+        }
+    }
+
     private void installObjcTelemetryBypasses(Emulator<DarwinFileIO> emu, ObjC objc) {
         installModernFoundationShims(emu, objc);
         try {
@@ -2983,6 +3754,58 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                         floatTypes.getPointer().setString(0, "f16@0:8");
                         classReplace.call(emu, uiDeviceCls.getPointer(),
                             objc.registerName("batteryLevel"), batteryLevelImp, floatTypes.getPointer());
+                        // -[UIDevice identifierForVendor] -> 自定义 _DTrIDFV 实例（section 3 占位符根因）
+                        // 注意：不能全局 replace [NSUUID UUIDString]——MetaSec 内部大量使用 NSUUID 生成 session/request ID，
+                        // 全局替换会让所有 UUID 返回固定值，导致 SDK 认为是重复请求而跳过 /ri/report 上报。
+                        // 正确做法：创建 _DTrIDFV 子类，只在该类上添加 UUIDString，返回其实例。
+                        String idfvStr = System.getProperty("dtrait.idfv",
+                            UUID.nameUUIDFromBytes(("idfv-" + workDir.getAbsolutePath()).getBytes(StandardCharsets.UTF_8))
+                                .toString().toUpperCase());
+                        NSString idfvNS = objc.newString(idfvStr);
+                        if (idfvNS != null && classAddMethod != null) {
+                            long idfvPeer = UnidbgPointer.nativeValue(idfvNS.getPointer());
+                            if (cfRetain != null) {
+                                for (int r = 0; r < 8; r++) cfRetain.call(emu, idfvPeer);
+                            }
+                            // 创建私有子类 _DTrIDFV : NSObject，只给该类添加 UUIDString 方法
+                            ObjcClass nsObj2 = objc.lookUpClass("NSObject");
+                            Symbol allocPairS = libobjc.findSymbolByName("_objc_allocateClassPair");
+                            Symbol regPairS = libobjc.findSymbolByName("_objc_registerClassPair");
+                            if (allocPairS != null && regPairS != null && nsObj2 != null) {
+                                com.github.unidbg.memory.MemoryBlock nameBlk = emu.getMemory().malloc(32, true);
+                                nameBlk.getPointer().setString(0, "_DTrIDFV");
+                                long fakeCls = allocPairS.call(emu, nsObj2.getPointer(), nameBlk.getPointer(), 0L).longValue();
+                                if (fakeCls != 0L) {
+                                    regPairS.call(emu, fakeCls);
+                                    ObjcClass idfvCls = objc.lookUpClass("_DTrIDFV");
+                                    if (idfvCls != null) {
+                                        // -[_DTrIDFV UUIDString] -> 固定 NSString（只影响 _DTrIDFV 实例）
+                                        UnidbgPointer uuidStrImp = emu.getSvcMemory().allocate(24, "dtridfv_uuidstring");
+                                        uuidStrImp.setInt(0, 0x58000040);  // ldr x0, [pc, #8]
+                                        uuidStrImp.setInt(4, 0xd65f03c0);  // ret
+                                        uuidStrImp.setLong(8, idfvPeer);
+                                        classAddMethod.call(emu, idfvCls.getPointer(),
+                                            objc.registerName("UUIDString"), uuidStrImp, objTypes.getPointer());
+                                        // 实例化 _DTrIDFV，以 idfv-alloc 保活
+                                        ObjcObject idfvInst = idfvCls.callObjc("alloc");
+                                        if (idfvInst != null) {
+                                            long instPeer = UnidbgPointer.nativeValue(idfvInst.getPointer());
+                                            if (cfRetain != null) {
+                                                for (int r = 0; r < 8; r++) cfRetain.call(emu, instPeer);
+                                            }
+                                            UnidbgPointer idfvImp = emu.getSvcMemory().allocate(24, "uidevice_idfv");
+                                            idfvImp.setInt(0, 0x58000040);
+                                            idfvImp.setInt(4, 0xd65f03c0);
+                                            idfvImp.setLong(8, instPeer);
+                                            classReplace.call(emu, uiDeviceCls.getPointer(),
+                                                objc.registerName("identifierForVendor"), idfvImp, objTypes.getPointer());
+                                            log.info("[UNIDBG-TRACE][Engine#{}][UIKIT-SHIM] UIDevice identifierForVendor -> _DTrIDFV(UUIDString={})",
+                                                engineId, idfvStr);
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 log.info("[UNIDBG-TRACE][Engine#{}][UIKIT-SHIM] UIDevice isMultitaskingSupported=YES added={}", engineId, addedMulti);
@@ -3929,6 +4752,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                         java.nio.file.Files.write(out.toPath(), data);
                         log.info("[UNIDBG-TRACE][Engine#{}][MS-F4] mode={} len={} -> {}",
                             engineId, mode, len, out.getAbsolutePath());
+                        scanNotSetCopies(emu);
                     } catch (Throwable t) {
                         log.warn("[UNIDBG-TRACE][Engine#{}][MS-F4] dump failed: {}", engineId, t.toString());
                     }
@@ -4613,7 +5437,145 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         }
     }
 
-    /** Ensure Documents/bbox_acc exists inside the app container so Badger +p_b_init creates bbox_store_rk.bin cleanly. */
+    /**
+     * 系统基线文件：补齐 SYS_access(nr=338/open) 实测缺失的真机文件（hosts / 系统 plist / 容器元数据），
+     * 让 MetaSec 沙盒与环境采集不再拿到 ENOENT（对应 f4 section 8 / section 6 占位符）。
+     */
+    private void seedSystemBaselineFiles() {
+        try {
+            String rel = System.getProperty("unidbg.fsTopDir", "16000047");
+            File root = new File(workDir, rel);
+            String hosts = "127.0.0.1\tlocalhost\n::1\tlocalhost\n";
+            String plist = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                + "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+                + "<plist version=\"1.0\"><dict/></plist>\n";
+            String[][] files = new String[][]{
+                {"/etc/hosts", hosts},
+                {"/private/etc/hosts", hosts},
+                {"/var/mobile/Library/UserConfigurationProfiles/PublicInfo/PublicEffectiveUserSettings.plist", plist},
+                {"/var/mobile/Library/Preferences/com.apple.carrier.plist", plist},
+                {"/private/var/mobile/Library/Caches/GeoServices/networkDefaults.plist", plist},
+                {"/System/Library/ApplePTP/PTPDeviceInfoDataset.plist", plist},
+                {"/var/containers/Data/System/com.apple.geod/.com.apple.mobile_container_manager.metadata.plist", plist},
+                {"/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/.com.apple.mobile_container_manager.metadata.plist", plist},
+            };
+            int seeded = 0;
+            for (String[] f : files) {
+                File out = new File(root, f[0]);
+                if (out.exists()) {
+                    continue;
+                }
+                File parent = out.getParentFile();
+                if (parent != null && !parent.exists() && !parent.mkdirs()) {
+                    continue;
+                }
+                try {
+                    java.nio.file.Files.write(out.toPath(), f[1].getBytes(StandardCharsets.UTF_8));
+                    seeded++;
+                } catch (Throwable ignored) {
+                }
+            }
+            // 8.67 dylib 列表根因：MetaSec 对 _dyld_get_image_name 返回的路径还会调 access()/fstatat() 验证存在性。
+            // 只有虚拟 FS 里真实存在的路径才通过第二道过滤。把真机常规系统框架路径作为 0 字节存根 seed 进去。
+            seeded += seedDylibPathStubs(root);
+            log.info("[UNIDBG-TRACE][Engine#{}][SYSBASE] seeded {} baseline files under {}",
+                engineId, seeded, root.getAbsolutePath());
+        } catch (Throwable t) {
+            log.warn("[UNIDBG-TRACE][Engine#{}][SYSBASE] seed failed: {}", engineId, t.getMessage());
+        }
+    }
+
+    /** 把真机常规系统框架/dylib 路径作为空文件存根 seed 进虚拟 FS，让 MetaSec access() 检测通过。 */
+    private int seedDylibPathStubs(File root) {
+        // 真机 iOS 16.x 豆包 8.67 收录路径（从真机 HAR f4 解码后提取的 190 条子集，按类型分组）
+        String[] paths = new String[]{
+            // /usr/lib - libsystem_* 已由 unidbg 内置虚拟 FS 覆盖，重点补 Frameworks
+            "/System/Library/Frameworks/Foundation.framework/Foundation",
+            "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation",
+            "/System/Library/Frameworks/UIKit.framework/UIKit",
+            "/System/Library/Frameworks/Security.framework/Security",
+            "/System/Library/Frameworks/CFNetwork.framework/CFNetwork",
+            "/System/Library/Frameworks/CoreData.framework/CoreData",
+            "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics",
+            "/System/Library/Frameworks/CoreImage.framework/CoreImage",
+            "/System/Library/Frameworks/CoreServices.framework/CoreServices",
+            "/System/Library/Frameworks/CoreTelephony.framework/CoreTelephony",
+            "/System/Library/Frameworks/CoreText.framework/CoreText",
+            "/System/Library/Frameworks/ImageIO.framework/ImageIO",
+            "/System/Library/Frameworks/MediaPlayer.framework/MediaPlayer",
+            "/System/Library/Frameworks/MessageUI.framework/MessageUI",
+            "/System/Library/Frameworks/MobileCoreServices.framework/MobileCoreServices",
+            "/System/Library/Frameworks/QuartzCore.framework/QuartzCore",
+            "/System/Library/Frameworks/StoreKit.framework/StoreKit",
+            "/System/Library/Frameworks/SystemConfiguration.framework/SystemConfiguration",
+            "/System/Library/Frameworks/UserNotifications.framework/UserNotifications",
+            "/System/Library/Frameworks/WebKit.framework/WebKit",
+            "/System/Library/Frameworks/AVFoundation.framework/AVFoundation",
+            "/System/Library/Frameworks/ARKit.framework/ARKit",
+            "/System/Library/Frameworks/Accelerate.framework/Accelerate",
+            "/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox",
+            "/System/Library/Frameworks/AuthenticationServices.framework/AuthenticationServices",
+            "/System/Library/Frameworks/Contacts.framework/Contacts",
+            "/System/Library/Frameworks/ContactsUI.framework/ContactsUI",
+            "/System/Library/Frameworks/CoreBluetooth.framework/CoreBluetooth",
+            "/System/Library/Frameworks/CoreLocation.framework/CoreLocation",
+            "/System/Library/Frameworks/CoreMotion.framework/CoreMotion",
+            "/System/Library/Frameworks/CoreNFC.framework/CoreNFC",
+            "/System/Library/Frameworks/CoreVideo.framework/CoreVideo",
+            "/System/Library/Frameworks/EventKit.framework/EventKit",
+            "/System/Library/Frameworks/FileProvider.framework/FileProvider",
+            "/System/Library/Frameworks/GameKit.framework/GameKit",
+            "/System/Library/Frameworks/LocalAuthentication.framework/LocalAuthentication",
+            "/System/Library/Frameworks/MapKit.framework/MapKit",
+            "/System/Library/Frameworks/Metal.framework/Metal",
+            "/System/Library/Frameworks/NetworkExtension.framework/NetworkExtension",
+            "/System/Library/Frameworks/PassKit.framework/PassKit",
+            "/System/Library/Frameworks/Photos.framework/Photos",
+            "/System/Library/Frameworks/PhotosUI.framework/PhotosUI",
+            "/System/Library/Frameworks/SafariServices.framework/SafariServices",
+            "/System/Library/Frameworks/SpriteKit.framework/SpriteKit",
+            "/System/Library/Frameworks/VideoSubscriberAccount.framework/VideoSubscriberAccount",
+            "/System/Library/Frameworks/VideoToolbox.framework/VideoToolbox",
+            "/System/Library/Frameworks/WatchConnectivity.framework/WatchConnectivity",
+            // /usr/lib - 额外系统库
+            "/usr/lib/libicucore.A.dylib",
+            "/usr/lib/libc++.1.dylib",
+            "/usr/lib/libc++abi.dylib",
+            "/usr/lib/libobjc.A.dylib",
+            "/usr/lib/libz.1.dylib",
+            "/usr/lib/libsqlite3.dylib",
+            "/usr/lib/libxml2.2.dylib",
+            "/usr/lib/libbz2.1.0.dylib",
+            "/usr/lib/libnetwork.dylib",
+            "/usr/lib/libMobileGestalt.dylib",
+            "/usr/lib/libAccessibility.dylib",
+            "/usr/lib/swift/libswiftCore.dylib",
+            "/usr/lib/swift/libswiftFoundation.dylib",
+            "/usr/lib/swift/libswiftObjectiveC.dylib",
+            "/usr/lib/swift/libswift_Concurrency.dylib",
+            "/usr/lib/swift/libswiftUIKit.dylib",
+            "/usr/lib/swift/libswiftCoreFoundation.dylib",
+            "/usr/lib/swift/libswiftCoreGraphics.dylib",
+            "/usr/lib/swift/libswiftDarwin.dylib",
+            "/usr/lib/swift/libswiftDispatch.dylib",
+            "/usr/lib/swift/libswiftos.dylib",
+            "/usr/lib/swift/libswiftXPC.dylib",
+        };
+        int seeded = 0;
+        for (String path : paths) {
+            File out = new File(root, path);
+            if (out.exists()) continue;
+            File parent = out.getParentFile();
+            if (parent != null && !parent.exists() && !parent.mkdirs()) continue;
+            try {
+                out.createNewFile();
+                seeded++;
+            } catch (Throwable ignored) {
+            }
+        }
+        return seeded;
+    }
+
     private void seedBadgerContainerDirs() {
         try {
             File appsDir = new File(workDir, workDirRelativeContainersPath());
@@ -4743,16 +5705,67 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                 return out;
             };
 
+            // 真机豆包 8.67 通常有 190 条以上系统框架/dylib；unidbg 只加载了 ~163 个模块且大多是 Grace 私有 dylib。
+            // MetaSec 在这一步调 access()/fstatat() 验证路径存在性，只有实际存在于虚拟 FS 的路径才会被收录。
+            // 注入额外的系统框架名单（路径已由 seedDylibPathStubs 在虚拟 FS 中创建存根），使 8.67 条数接近真机。
+            final List<String> extraSysPaths;
+            {
+                // 2026-12-26 决定：暂不注入假 dyld 模块。163 个真实模块里 MetaSec 也只收了 8 个
+                // libsystem_*，说明 8.67 的收录判据不是简单的路径存在性/假头问题（可能是
+                // “非共享缓存镜像/异常镜像检测”语义）。等 IDA 单点确认 8.67 真实含义后再决定是否注入。
+                extraSysPaths = java.util.Collections.emptyList();
+            }
+
             svcMap.put(svcCnt, new Arm64Svc("filtered_dyld_image_count") {
-                @Override public long handle(Emulator<?> e) { return cleanMods.get().size(); }
+                @Override public long handle(Emulator<?> e) {
+                    long c = dyldCountCalls.incrementAndGet();
+                    int size = cleanMods.get().size() + extraSysPaths.size();
+                    if (c <= 5L) {
+                        log.info("[UNIDBG-TRACE][Engine#{}][DYLD-DIAG] image_count -> {} (call#{})", engineId, size, c);
+                    }
+                    return size;
+                }
             });
             svcMap.put(svcName, new Arm64Svc("filtered_dyld_get_image_name") {
                 @Override
                 public long handle(Emulator<?> e) {
                     int idx = e.getContext().getIntArg(0);
                     List<MachOModule> mods = cleanMods.get();
-                    if (idx < 0 || idx >= mods.size()) return 0L;
-                    return mods.get(idx).createPathMemory(e.getSvcMemory()).peer;
+                    int totalReal = mods.size();
+                    dyldNameIndexes.add(idx);
+                    long c = dyldNameCalls.incrementAndGet();
+                    // 先查真实模块
+                    if (idx >= 0 && idx < totalReal) {
+                        String nm = mods.get(idx).name;
+                        if (dyldNameSamples.size() < 200) {
+                            dyldNameSamples.add(idx + ":" + nm);
+                        }
+                        if (c <= 8L) {
+                            log.info("[UNIDBG-TRACE][Engine#{}][DYLD-DIAG] image_name[{}] -> {} (call#{})", engineId, idx, nm, c);
+                        }
+                        // 真机 dyld image name 形态映射（libsystem_* -> /usr/lib/system/，其它 lib -> /usr/lib/，
+                        // 系统框架 -> /System/Library/Frameworks/<Fw>.framework/<Fw>，Grace -> /private/var/containers/...）
+                        // 注意：SvcMemory.allocate 从不 free，必须按路径字符串缓存，避免每次调用都耗尽 SvcMemory
+                        final String fp2 = mapDyldImagePath(mods.get(idx).getPath(), mods.get(idx).name);
+                        return dyldPathCache.computeIfAbsent(fp2, p -> {
+                            byte[] pb = (p + "\0").getBytes(StandardCharsets.UTF_8);
+                            UnidbgPointer pm = e.getSvcMemory().allocate(pb.length + 1, "dyld_path");
+                            pm.write(0, pb, 0, pb.length);
+                            return pm.peer;
+                        });
+                    }
+                    // 再查额外系统框架注入列表
+                    int extraIdx = idx - totalReal;
+                    if (extraIdx >= 0 && extraIdx < extraSysPaths.size()) {
+                        String sysPath = extraSysPaths.get(extraIdx);
+                        return dyldPathCache.computeIfAbsent(sysPath, p -> {
+                            byte[] pb = (p + "\0").getBytes(StandardCharsets.UTF_8);
+                            UnidbgPointer pm = e.getSvcMemory().allocate(pb.length + 1, "dyld_syspath");
+                            pm.write(0, pb, 0, pb.length);
+                            return pm.peer;
+                        });
+                    }
+                    return 0L;
                 }
             });
             svcMap.put(svcHdr, new Arm64Svc("filtered_dyld_get_image_header") {
@@ -4760,8 +5773,19 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                 public long handle(Emulator<?> e) {
                     int idx = e.getContext().getIntArg(0);
                     List<MachOModule> mods = cleanMods.get();
-                    if (idx < 0 || idx >= mods.size()) return 0L;
-                    return mods.get(idx).machHeader;
+                    if (idx >= 0 && idx < mods.size()) {
+                        return mods.get(idx).machHeader;
+                    }
+                    // 注入的额外系统框架：复用任一真实模块的 machHeader（SDK 只验证非 0/可读）
+                    int extraIdx = idx - mods.size();
+                    if (extraIdx >= 0 && extraIdx < extraSysPaths.size() && !mods.isEmpty()) {
+                        for (MachOModule m : mods) {
+                            if (m.machHeader != 0L) {
+                                return m.machHeader;
+                            }
+                        }
+                    }
+                    return 0L;
                 }
             });
             svcMap.put(svcSlide, new Arm64Svc("filtered_dyld_get_image_vmaddr_slide") {
@@ -4769,8 +5793,18 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                 public long handle(Emulator<?> e) {
                     int idx = e.getContext().getIntArg(0);
                     List<MachOModule> mods = cleanMods.get();
-                    if (idx < 0 || idx >= mods.size()) return 0L;
-                    return mods.get(idx).slide;
+                    if (idx >= 0 && idx < mods.size()) {
+                        return mods.get(idx).slide;
+                    }
+                    int extraIdx = idx - mods.size();
+                    if (extraIdx >= 0 && extraIdx < extraSysPaths.size() && !mods.isEmpty()) {
+                        for (MachOModule m : mods) {
+                            if (m.slide != 0L) {
+                                return m.slide;
+                            }
+                        }
+                    }
+                    return 0L;
                 }
             });
             log.info("[UNIDBG-TRACE][Engine#{}][DYLD-FILTER] wrapped _dyld_* svcMap entries ({},{},{},{})",
@@ -6005,6 +7039,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         Map<String, Integer> iphonemsFiles = collectAndExportIphonems(exportIphonemsDir);
         String actualExport = (!iphonemsFiles.isEmpty() && exportIphonemsDir != null && !exportIphonemsDir.trim().isEmpty())
             ? new File(exportIphonemsDir.trim()).getAbsolutePath() : null;
+        logDiagSummary("ms-capture-inproc");
         return new MsCaptureOutcome(reqs, iphonemsFiles, actualExport, postMedusaChars);
     }
 
@@ -6049,6 +7084,15 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             String traceFiles = System.getProperty("unidbg.ms.traceFiles");
             if (traceFiles != null && !traceFiles.trim().isEmpty()) {
                 cmd.add("-Dunidbg.ms.traceFiles=" + traceFiles.trim());
+            }
+            // 诊断开关（dtrait.*）透传给捕获子进程：ObjC/Keychain/File 等 trace 钩子在子进程里同样生效
+            for (String propName : System.getProperties().stringPropertyNames()) {
+                if (propName.startsWith("dtrait.")) {
+                    String v = System.getProperty(propName);
+                    if (v != null && !v.trim().isEmpty()) {
+                        cmd.add("-D" + propName + "=" + v.trim());
+                    }
+                }
             }
             if (isSpringBootFatJar(classpath)) {
                 cmd.add("-jar");
@@ -6135,7 +7179,15 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             }
             if (logFile != null) {
                 try {
-                    java.nio.file.Files.deleteIfExists(logFile);
+                    String keepPath = System.getenv("UNIDBG_MS_WORKER_LOG");
+                    if (keepPath != null && !keepPath.trim().isEmpty()) {
+                        java.nio.file.Files.copy(logFile, java.nio.file.Paths.get(keepPath.trim()),
+                            java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                        log.info("[UNIDBG-TRACE][Engine#{}][MS-CAPTURE-WORKER] kept worker log -> {}",
+                            engineId, keepPath.trim());
+                    } else {
+                        java.nio.file.Files.deleteIfExists(logFile);
+                    }
                 } catch (IOException ignored) {
                 }
             }
@@ -6320,6 +7372,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             }
             MsCaptureOutcome outcome = worker.triggerMsReportAndCaptureWithOptions(
                 deviceId, installId, scene, host, relayUrl, freshSeed, exportIphonemsDir);
+            worker.logDiagSummary("ms-capture-worker");
             java.util.List<Map<String, Object>> rows = new java.util.ArrayList<>();
             for (CapturedMsHttpRequest req : outcome.requests) {
                 if (req == null) {
