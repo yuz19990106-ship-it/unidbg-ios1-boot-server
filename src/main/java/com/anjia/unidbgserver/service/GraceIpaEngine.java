@@ -646,6 +646,12 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                                 }
 
                                 @Override
+                                protected String getKernelVersion() {
+                                    // iPhone13,2 (A14/T8101) iOS 16.1.1 20B101 的真实 uname -v
+                                    return "Darwin Kernel Version 22.1.0: Thu Oct 6 19:32:38 PDT 2022; root:xnu-8792.42.7~1/RELEASE_ARM64_T8101";
+                                }
+
+                                @Override
                                 protected String getKernelHostName() {
                                     return hostname;
                                 }
@@ -877,6 +883,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                                                     if (st.st_mtimespec != null) { st.st_mtimespec.tv_sec = histTs[0]; st.st_mtimespec.tv_nsec = histTs[1]; }
                                                     if (st.st_ctimespec != null) { st.st_ctimespec.tv_sec = histTs[0]; st.st_ctimespec.tv_nsec = histTs[1]; }
                                                     if (st.st_birthtimespec != null) { st.st_birthtimespec.tv_sec = histTs[0]; st.st_birthtimespec.tv_nsec = histTs[1]; }
+                                                    st.st_ino = apfsInodeForPath(stPath);
                                                     st.pack();
                                                 }
                                                 return;
@@ -948,6 +955,26 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                                                                 engineId, key, newlen,
                                                                 oldlenp != null ? oldlenp.getLong(0) : -1L, seen);
                                                         }
+                                                        // 补齐 unidbg 默认 name2oid 表缺失的 hw.* 键，避免 sysctlnametomib 失败
+                                                        // 导致 f4 10.10 d2/d4/d8/d9/d10 溢出为 2^64-1（真机 6/6/16384/1234/24000000）
+                                                        int customMib1 = -1;
+                                                        if ("hw.pagesize".equals(key)) customMib1 = 7;
+                                                        else if ("hw.byteorder".equals(key)) customMib1 = 4;
+                                                        else if ("hw.tbfrequency".equals(key)) customMib1 = 32768;
+                                                        else if ("hw.activecpu".equals(key)) customMib1 = 25;
+                                                        else if ("hw.logicalcpu".equals(key)) customMib1 = 103;
+                                                        else if ("hw.logicalcpu_max".equals(key)) customMib1 = 104;
+                                                        else if ("hw.physicalcpu_max".equals(key)) customMib1 = 102;
+                                                        if (customMib1 >= 0 && oldp != null && oldlenp != null
+                                                                && oldlenp.getLong(0) >= 8) {
+                                                            oldp.setInt(0, 6);
+                                                            oldp.setInt(4, customMib1);
+                                                            oldlenp.setLong(0, 8L);
+                                                            backend.reg_write(Arm64Const.UC_ARM64_REG_X0, 0);
+                                                            long nzcv = backend.reg_read(Arm64Const.UC_ARM64_REG_NZCV).longValue();
+                                                            backend.reg_write(Arm64Const.UC_ARM64_REG_NZCV, nzcv & ~(1L << 29));
+                                                            return;
+                                                        }
                                                     } catch (Throwable ignored) {
                                                     }
                                                 }
@@ -987,19 +1014,25 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                                                 // hw.pagesize(7) / hw.byteorder(4) / hw.tbfrequency(32768) —— 真机 10.10 实测值：
                                                 // d6=16777228(ARM64) d7=2(ARM64E) d8=16384 d9=1234 d10=24000000
                                                 if (mib0 == 6 && (mib1 == 3 || mib1 == 105 || mib1 == 106
-                                                        || mib1 == 7 || mib1 == 4 || mib1 == 32768)) {
+                                                        || mib1 == 7 || mib1 == 4 || mib1 == 32768
+                                                        || mib1 == 25 || mib1 == 101 || mib1 == 102
+                                                        || mib1 == 103 || mib1 == 104)) {
                                                     int val;
-                                                    if (mib1 == 3) val = hwNcpu;
+                                                    if (mib1 == 3 || mib1 == 25 || mib1 == 101 || mib1 == 102
+                                                            || mib1 == 103 || mib1 == 104) val = hwNcpu;
                                                     else if (mib1 == 105) val = 16777228;
                                                     else if (mib1 == 106) val = 2;
                                                     else if (mib1 == 7) val = 16384;
                                                     else if (mib1 == 4) val = 1234;
-                                                    else val = hwNcpu; // 32768: 真机 10.10 d3/d5=6（CPU 计数类）
+                                                    else val = 24000000; // 32768: hw.tbfrequency = 24MHz
                                                     if (oldlenp != null) {
-                                                        if (oldp != null && oldlenp.getLong(0) >= 4) {
+                                                        long cap = oldlenp.getLong(0);
+                                                        if (oldp != null && cap >= 8) {
+                                                            oldp.setLong(0, val);
+                                                        } else if (oldp != null && cap >= 4) {
                                                             oldp.setInt(0, val);
                                                         }
-                                                        oldlenp.setLong(0, 4L);
+                                                        oldlenp.setLong(0, cap >= 8 ? 8L : 4L);
                                                     }
                                                     backend.reg_write(Arm64Const.UC_ARM64_REG_X0, 0);
                                                     long nzcv = backend.reg_read(Arm64Const.UC_ARM64_REG_NZCV).longValue();
@@ -1110,6 +1143,38 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                                                 recordSyscallFailure(nr, retVal, pathHint);
                                             }
                                         } catch (Throwable ignored) {
+                                        }
+                                        // 10.11 s0..s11：unidbg SimpleFileIO.fstat 硬编码 st_ino=7，
+                                        // stat(338)/fstat(339)/lstat(340) 成功后按路径重写为稳定 APFS inode。
+                                        if (nr == 338 || nr == 339 || nr == 340) {
+                                            try {
+                                                long retVal = backend.reg_read(Arm64Const.UC_ARM64_REG_X0).longValue();
+                                                long carry = (backend.reg_read(Arm64Const.UC_ARM64_REG_NZCV).longValue() >> 29) & 1L;
+                                                if (retVal == 0L && carry == 0L) {
+                                                    UnidbgPointer stBuf = ctx.getPointerArg(argBase + 1);
+                                                    String stPath = null;
+                                                    if (nr != 339) {
+                                                        UnidbgPointer p = ctx.getPointerArg(argBase);
+                                                        if (p != null) stPath = p.getString(0);
+                                                    }
+                                                    if (stBuf != null) {
+                                                        com.github.unidbg.ios.struct.kernel.Stat64 st =
+                                                            new com.github.unidbg.ios.struct.kernel.Stat64(stBuf);
+                                                        st.unpack();
+                                                        long oldIno = st.st_ino;
+                                                        long newIno = stPath != null
+                                                            ? apfsInodeForPath(stPath)
+                                                            : (0x0FFFFFFF00000000L | (oldIno & 0xFFFFL));
+                                                        st.st_ino = newIno;
+                                                        st.pack();
+                                                        if (statInoLogCount.incrementAndGet() <= 24L) {
+                                                            log.info("[UNIDBG-TRACE][Engine#{}][STAT-INO] nr={} path={} ino {} -> {}",
+                                                                engineId, nr, stPath, oldIno, newIno);
+                                                        }
+                                                    }
+                                                }
+                                            } catch (Throwable ignored) {
+                                            }
                                         }
                                         return;
                                     }
@@ -2970,6 +3035,8 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
     private final Map<String, AtomicLong> secitemDumpCalls = new ConcurrentHashMap<>();
     /** sysctl.name2oid（[0,3]）请求的键名计数：sysctlbyname 失败键的全量清单来源。 */
     private final Map<String, AtomicLong> name2oidKeys = new ConcurrentHashMap<>();
+    /** stat/fstat/lstat 重写 inode 的日志计数。 */
+    private final AtomicLong statInoLogCount = new AtomicLong();
     private final Map<String, AtomicLong> sysctlNameHits = new ConcurrentHashMap<>();
     /** DYLD 画像：_dyld_image_count / _dyld_get_image_name 调用统计（诊断 8.67 只露出 8 个 dylib）。 */
     private final AtomicLong dyldCountCalls = new AtomicLong();
@@ -5141,6 +5208,30 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         } catch (Throwable t) {
             log.warn("[UNIDBG-TRACE][Engine#{}][GFCOLL] hook install failed: {}", engineId, t.getMessage());
         }
+    }
+
+    /**
+     * 10.11 s0..s11 inode：按路径生成稳定的 APFS 风格 st_ino（真机系统卷 inode 形如 0x0FFFFFFF000xxxxx，
+     * 数据卷为小整数）。unidbg SimpleFileIO.fstat 把 st_ino 硬编码为 7，需在 stat/fstat/lstat 后重写。
+     */
+    private static long apfsInodeForPath(String path) {
+        if (path == null || path.isEmpty()) {
+            return -1L;
+        }
+        long h = 0xcbf29ce484222325L;
+        for (int i = 0; i < path.length(); i++) {
+            h ^= (long) path.charAt(i);
+            h *= 0x100000001b3L;
+        }
+        boolean systemVol = path.startsWith("/System/") || path.startsWith("/usr/")
+            || path.startsWith("/private/preboot/") || path.startsWith("/private/var/containers/Shared/")
+            || path.startsWith("/var/containers/Shared/") || path.startsWith("/private/var/db/")
+            || path.startsWith("/var/db/") || path.startsWith("/AppleInternal")
+            || path.startsWith("/sbin/") || path.startsWith("/bin/");
+        if (systemVol) {
+            return 0x0FFFFFFF00000000L | (h & 0xFFFFFFFFL);
+        }
+        return (h & 0x7FFFFFFL) + 2L;
     }
 
     /** A/B 实验用：UNIDBG_MS_FILL_814=1 时，把 sec8.14(!noperm!) 替换成 sec8.70(真实 2128B entitlements XML)。 */
