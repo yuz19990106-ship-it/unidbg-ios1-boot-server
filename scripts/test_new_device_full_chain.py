@@ -13,8 +13,10 @@
 import argparse
 import json
 import os
+import subprocess
 import sys
 import time
+import requests
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -27,11 +29,20 @@ def persist_device(flow, path):
     info = dict(flow.device.device_info)
     for k in ("device_id", "install_id", "device_token", "klink_egdi",
               "odin_tt", "odin_tt_v2", "ttreq", "dtrait_pk1", "dtrait_pk2",
+              "dtrait_pk1_version", "dtrait_pk2_version",
+              "device_type", "os_version",
               "badger_sec_ts", "badger_sec_ts_v2", "badger_signal", "badger_payload_data",
               "encrypted_dtrait", "x_ms_token"):
         v = getattr(flow.device, k, None)
         if v:
             info[k] = v
+    rebuilt_cookie = ""
+    try:
+        rebuilt_cookie = flow.device.build_cookie_header() or getattr(flow.device, "cookie", "") or ""
+    except Exception:
+        rebuilt_cookie = getattr(flow.device, "cookie", "") or ""
+    if rebuilt_cookie:
+        info["cookie"] = rebuilt_cookie
     # 兼容并行改动中的设备契约字段（device_info 内也可能有，取并集）
     for k in ("encrypted_dtrait", "x_ms_token"):
         v = flow.device.device_info.get(k)
@@ -109,6 +120,14 @@ def main() -> int:
                     help="开启 mssdk 本机回灌：把真实 76B/56B 响应写回 MetaSec x3 并导出该设备专属 .iphonems")
     ap.add_argument("--mssdk-fresh-seed", action="store_true",
                     help="配合 --mssdk-relay：在空白容器（不灌旧种子 .iphonems）下驱动 MetaSec 签发新设备 .iphonems")
+    ap.add_argument("--pin-proxy", action="store_true",
+                    help="全链路锁定同一出口代理，遇到断连仅同出口重试，禁止中途切换 IP")
+    ap.add_argument("--per-device-signer", action="store_true",
+                    help="配合 --mssdk-relay：导出本设备 .iphonems 后自动拉起独立 Phase-2 签名服并切换后半段签名")
+    ap.add_argument("--per-device-port", type=int, default=19998,
+                    help="Phase-2 本设备专属签名服监听端口（默认 19998）")
+    ap.add_argument("--signer-jar", default=None,
+                    help="Phase-2 签名服 JAR 路径（默认 target/unidbg-boot-server-0.0.1-SNAPSHOT.jar）")
     ap.add_argument("--stats-collect-delay-seconds", type=float, default=None,
                     help="覆盖 stats_collect 服务端 delay_sec（默认读取服务端值，缺省 10s）")
     args = ap.parse_args()
@@ -118,6 +137,7 @@ def main() -> int:
         device_file=args.device_file,
         proxy=args.proxy,
         stats_collect_delay_seconds=args.stats_collect_delay_seconds,
+        pin_proxy=args.pin_proxy,
     )
     report = {"started_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "steps": {}}
 
@@ -125,6 +145,65 @@ def main() -> int:
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     new_device_file = os.path.join(root, "data", "devices",
                                    f"device_chain_{time.strftime('%Y%m%d%H%M%S')}.json")
+    phase2_proc = [None]
+    phase2_log_fp = [None]
+
+    def _start_per_device_signer(exported_dir: str, _mssdk_res: dict):
+        jar_path = args.signer_jar or os.path.join(root, "target", "unidbg-boot-server-0.0.1-SNAPSHOT.jar")
+        if not os.path.exists(jar_path):
+            print(f"  ⚠️ 找不到签名服 JAR: {jar_path}，跳过切换 Phase-2 签名服")
+            return None
+        port = int(args.per_device_port)
+        log_path = f"/tmp/unidbg_phase2_{port}.log"
+        fp = open(log_path, "w", encoding="utf-8")
+        phase2_log_fp[0] = fp
+        env = dict(os.environ)
+        env["UNIDBG_MS_FILL_MODE2"] = env.get("UNIDBG_MS_FILL_MODE2", "1")
+        cmd = [
+            "java",
+            "-Xmx2g",
+            f"-Dunidbg.ms.seedDir={exported_dir}",
+            "-jar",
+            jar_path,
+            f"--server.port={port}",
+        ]
+        print(f"\n  🚀 启动本设备专属 Phase-2 签名服 (port={port}, seedDir={exported_dir})...")
+        proc = subprocess.Popen(cmd, cwd=root, env=env, stdout=fp, stderr=subprocess.STDOUT)
+        phase2_proc[0] = proc
+        url = f"http://127.0.0.1:{port}"
+        deadline = time.time() + 120
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                print(f"  ❌ Phase-2 签名服异常退出 rc={proc.returncode}，日志: {log_path}")
+                return None
+            try:
+                r = requests.get(f"{url}/api/unified/ready", timeout=2)
+                if r.status_code == 200:
+                    print(f"  ✓ Phase-2 签名服就绪: {url}")
+                    report["phase2_signer"] = {"url": url, "seed_dir": exported_dir, "log": log_path}
+                    return url
+            except Exception:
+                pass
+            time.sleep(1.5)
+        print(f"  ❌ Phase-2 签名服启动超时，日志: {log_path}")
+        return None
+
+    def _cleanup_phase2():
+        proc = phase2_proc[0]
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=5)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        if phase2_log_fp[0] is not None:
+            try:
+                phase2_log_fp[0].close()
+            except Exception:
+                pass
 
     def _persist_new_device():
         try:
@@ -133,94 +212,98 @@ def main() -> int:
         except Exception as exc:  # noqa: BLE001
             print(f"⚠️ 设备落盘失败: {exc}")
 
-    if args.chat_only:
-        if not flow.device.device_id:
-            report["result"] = "FAIL: --chat-only 需要带 device_id 的 --device-file"
-            return finish(report)
-        report["steps"]["device_register"] = True
-        report["steps"]["app_log_batch1"] = True
-        report["steps"]["alice_launch"] = True
-        report["steps"]["app_log_batch2_stats_collect"] = True
-        chat = DouBaoChat(flow.device)
-        sse = chat.chat(
-            args.message,
-            close_after=True,
-            sinr_wait_seconds=args.sinr_wait,
-            retry_on_710022002_delay=args.retry_chat_delay,
-        )
-        chat_conv_id = chat.conversation_id
-    else:
-        # 非 chat-only 路径完全复用单一编排入口 run_full_flow（真机冷启动时序）
-        ok = flow.run_full_flow(
-            message=args.message,
-            close_after=True,
-            sinr_wait_seconds=args.sinr_wait,
-            retry_chat_delay=args.retry_chat_delay,
-            mssdk_live_relay=args.mssdk_relay,
-            mssdk_fresh_seed=args.mssdk_fresh_seed,
-            on_device_ready=_persist_new_device,
-        )
-        step_results = dict(getattr(flow, "step_results", {}) or {})
-        report["flow_steps"] = step_results
-        report["steps"]["device_register"] = bool(step_results.get("device_register"))
-        report["steps"]["mssdk_report_and_token"] = bool(step_results.get("mssdk_report_and_token"))
-        report["steps"]["app_log_batch1"] = bool(step_results.get("app_log_batch1"))
-        report["steps"]["alice_launch"] = bool(step_results.get("alice_launch"))
-        report["steps"]["app_log_batch2_stats_collect"] = bool(
-            step_results.get("app_log_batch2") and step_results.get("stats_collect_second")
-        )
-        if getattr(flow, "last_mssdk_result", None):
-            report["mssdk"] = flow.last_mssdk_result
-        report["device"] = {
-            "device_id": flow.device.device_id,
-            "install_id": flow.device.install_id,
-            "has_device_token": bool(flow.device.device_token),
-            "new_user": flow.device.device_info.get("new_user"),
-            "has_encrypted_dtrait": bool(
-                getattr(flow.device, "encrypted_dtrait", "")
-                or flow.device.device_info.get("encrypted_dtrait")
-            ),
-            "has_x_ms_token": bool(
-                getattr(flow.device, "x_ms_token", "")
-                or flow.device.device_info.get("x_ms_token")
-            ),
+    try:
+        if args.chat_only:
+            if not flow.device.device_id:
+                report["result"] = "FAIL: --chat-only 需要带 device_id 的 --device-file"
+                return finish(report)
+            report["steps"]["device_register"] = True
+            report["steps"]["app_log_batch1"] = True
+            report["steps"]["alice_launch"] = True
+            report["steps"]["app_log_batch2_stats_collect"] = True
+            chat = DouBaoChat(flow.device)
+            sse = chat.chat(
+                args.message,
+                close_after=True,
+                sinr_wait_seconds=args.sinr_wait,
+                retry_on_710022002_delay=args.retry_chat_delay,
+            )
+            chat_conv_id = chat.conversation_id
+        else:
+            # 非 chat-only 路径完全复用单一编排入口 run_full_flow（真机冷启动时序）
+            ok = flow.run_full_flow(
+                message=args.message,
+                close_after=True,
+                sinr_wait_seconds=args.sinr_wait,
+                retry_chat_delay=args.retry_chat_delay,
+                mssdk_live_relay=args.mssdk_relay,
+                mssdk_fresh_seed=args.mssdk_fresh_seed,
+                on_device_ready=_persist_new_device,
+                on_mssdk_ready=_start_per_device_signer if (args.per_device_signer and args.mssdk_relay) else None,
+            )
+            step_results = dict(getattr(flow, "step_results", {}) or {})
+            report["flow_steps"] = step_results
+            report["steps"]["device_register"] = bool(step_results.get("device_register"))
+            report["steps"]["mssdk_report_and_token"] = bool(step_results.get("mssdk_report_and_token"))
+            report["steps"]["app_log_batch1"] = bool(step_results.get("app_log_batch1"))
+            report["steps"]["alice_launch"] = bool(step_results.get("alice_launch"))
+            report["steps"]["app_log_batch2_stats_collect"] = bool(
+                step_results.get("app_log_batch2") and step_results.get("stats_collect_second")
+            )
+            if getattr(flow, "last_mssdk_result", None):
+                report["mssdk"] = flow.last_mssdk_result
+            report["device"] = {
+                "device_id": flow.device.device_id,
+                "install_id": flow.device.install_id,
+                "has_device_token": bool(flow.device.device_token),
+                "new_user": flow.device.device_info.get("new_user"),
+                "has_encrypted_dtrait": bool(
+                    getattr(flow.device, "encrypted_dtrait", "")
+                    or flow.device.device_info.get("encrypted_dtrait")
+                ),
+                "has_x_ms_token": bool(
+                    getattr(flow.device, "x_ms_token", "")
+                    or flow.device.device_info.get("x_ms_token")
+                ),
+            }
+            print(f"device_id={flow.device.device_id} install_id={flow.device.install_id}")
+            # 日志阶段已刷新 odin_tt / encrypted_dtrait / x_ms_token 等，落盘更新后的设备态以便复用
+            if flow.device.device_id:
+                _persist_new_device()
+            if not flow.device.device_id or flow.device.device_id == "0":
+                report["result"] = "FAIL: device_register"
+                return finish(report)
+            sse = flow.last_sse_result
+            chat = getattr(flow, "last_chat", None)
+            chat_conv_id = getattr(chat, "conversation_id", None) if chat is not None else None
+            if sse is None:
+                report["result"] = "FAIL: run_full_flow 未产出对话结果"
+                return finish(report)
+
+        report["chat"] = {
+            "error": sse.error, "finished": sse.finished, "text": sse.text[:500],
+            "conversation_id": sse.conversation_id or chat_conv_id,
+            "reply_message_id": sse.reply_message_id,
+            "event_counts": sse.event_counts,
         }
-        print(f"device_id={flow.device.device_id} install_id={flow.device.install_id}")
-        # 日志阶段已刷新 odin_tt / encrypted_dtrait / x_ms_token 等，落盘更新后的设备态以便复用
-        if flow.device.device_id:
-            _persist_new_device()
-        if not flow.device.device_id or flow.device.device_id == "0":
-            report["result"] = "FAIL: device_register"
-            return finish(report)
-        sse = flow.last_sse_result
-        chat = getattr(flow, "last_chat", None)
-        chat_conv_id = getattr(chat, "conversation_id", None) if chat is not None else None
-        if sse is None:
-            report["result"] = "FAIL: run_full_flow 未产出对话结果"
-            return finish(report)
+        report["steps"]["chat"] = sse.error is None and sse.finished
+        report.setdefault("device", {
+            "device_id": flow.device.device_id, "install_id": flow.device.install_id,
+            "has_device_token": bool(flow.device.device_token),
+        })
+        if "device_file" not in report and os.path.exists(new_device_file):
+            report["device_file"] = new_device_file
 
-    report["chat"] = {
-        "error": sse.error, "finished": sse.finished, "text": sse.text[:500],
-        "conversation_id": sse.conversation_id or chat_conv_id,
-        "reply_message_id": sse.reply_message_id,
-        "event_counts": sse.event_counts,
-    }
-    report["steps"]["chat"] = sse.error is None and sse.finished
-    report.setdefault("device", {
-        "device_id": flow.device.device_id, "install_id": flow.device.install_id,
-        "has_device_token": bool(flow.device.device_token),
-    })
-    if "device_file" not in report and os.path.exists(new_device_file):
-        report["device_file"] = new_device_file
+        share = step_share(flow, sse, chat_conv_id=chat_conv_id)
+        report["share"] = share
+        report["steps"]["share"] = share["ok"]
 
-    share = step_share(flow, sse, chat_conv_id=chat_conv_id)
-    report["share"] = share
-    report["steps"]["share"] = share["ok"]
-
-    all_ok = all(report["steps"].values()) and share["ok"]
-    report["result"] = "PASS" if all_ok else "FAIL"
-    report["share_url"] = share.get("share_url")
-    return finish(report)
+        all_ok = all(report["steps"].values()) and share["ok"]
+        report["result"] = "PASS" if all_ok else "FAIL"
+        report["share_url"] = share.get("share_url")
+        return finish(report)
+    finally:
+        _cleanup_phase2()
 
 
 def finish(report: dict) -> int:

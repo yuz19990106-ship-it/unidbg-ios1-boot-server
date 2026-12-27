@@ -138,11 +138,13 @@ class DouBaoFullFlow:
         proxy: Optional[str] = None,
         allow_static_stats_collect_frame: bool = False,
         stats_collect_delay_seconds: Optional[float] = None,
+        pin_proxy: bool = False,
     ):
         self.sign_service = sign_service
         self.device_file = device_file
         self.base_url = base_url.rstrip("/")
         self._proxy = proxy
+        self.pin_proxy = bool(pin_proxy)
         # stats_collect 下发的加密 GF 采集配置（base64），供 dtrait 生成使用
         self._stats_collect_gf_config: Optional[str] = None
         # 是否允许在缺少原生 Sword 帧时回退 HAR #43 静态引导帧（注意：静态帧内含老设备指纹）
@@ -160,7 +162,13 @@ class DouBaoFullFlow:
         self.step_results: Dict[str, bool] = {}
 
         if device_file:
-            self.device = DouBaoDevice(device_file=device_file, sign_service=sign_service, base_url=base_url, proxy=proxy)
+            self.device = DouBaoDevice(
+                device_file=device_file,
+                sign_service=sign_service,
+                base_url=base_url,
+                proxy=proxy,
+                pin_proxy=self.pin_proxy,
+            )
         else:
             # 对齐 iOS BDInstall registerDeviceWithCompletionHandler (0x1003889a8-0x100388a2c)：
             # 全新设备注册前 device_id / install_id 为空串，绝不预造随机假 ID。
@@ -169,6 +177,7 @@ class DouBaoFullFlow:
                 base_url=base_url,
                 proxy=proxy,
                 device_info={},
+                pin_proxy=self.pin_proxy,
             )
         # 本进程是否为全新设备冷启动：无设备文件或设备文件内无 device_id（见 step1_device_register）。
         # 决定 /alice/user/launch/core 的 is_first_*_cold_start 与首包事件数。
@@ -1778,7 +1787,10 @@ class DouBaoFullFlow:
                 "events": [],
             }
             resp = self.device.call_api(
-                method="POST", url="/monitor/collect/batch/", body=monitor_body,
+                method="POST",
+                url="https://mon.doubao.com/monitor/collect/batch/",
+                body=monitor_body,
+                log_service=True,
                 params={"language": "zh", "host_aid": "482431", "device_performance_level": "3",
                         "is_upgrade_user": "0", "region": "CN", "mcc_mnc": ""},
             )
@@ -1868,6 +1880,7 @@ class DouBaoFullFlow:
         mssdk_fresh_seed: bool = False,
         export_iphonems_dir: Optional[str] = None,
         on_device_ready: Optional[Any] = None,
+        on_mssdk_ready: Optional[Any] = None,
     ) -> bool:
         """运行完整端到端流程（唯一编排入口，真机 16.3.0 冷启动时序）。
 
@@ -1930,6 +1943,17 @@ class DouBaoFullFlow:
         )
         self.last_mssdk_result = mssdk_res
         self.step_results["mssdk_report_and_token"] = bool(mssdk_res.get("ok"))
+        if callable(on_mssdk_ready) and mssdk_res.get("exported_iphonems_dir"):
+            try:
+                new_signer = on_mssdk_ready(str(mssdk_res["exported_iphonems_dir"]), mssdk_res)
+                if new_signer:
+                    new_signer = str(new_signer).rstrip("/")
+                    self.sign_service = new_signer
+                    self.device.sign_service = new_signer
+                    print(f"  ✓ 已切换后半段签名服到本设备专属 .iphonems 实例: {new_signer}")
+                    self._sync_device_timing(force=True)
+            except Exception as exc:
+                print(f"  ⚠️ on_mssdk_ready 回调异常（继续使用原签名服）: {exc}")
         time.sleep(0.5)
 
         # g. 配置中心 / AB 实验 / 风控策略 + Alice 启动模块

@@ -228,10 +228,12 @@ class DouBaoDevice:
         base_url: str = DEFAULT_BASE_URL,
         proxy: Optional[str] = None,
         bd_ticket_guard_from_sign_service: bool = False,
+        pin_proxy: bool = False,
     ):
         # bd-ticket-guard 材料取材开关：默认关闭。签名服当前无 App Attest 原生路径
         # （见 BdTicketGuardController 的 501 缺口契约），开启也只会拿到 available=false。
         self.bd_ticket_guard_from_sign_service = bd_ticket_guard_from_sign_service
+        self.pin_proxy = bool(pin_proxy)
         self._bd_ticket_guard_unavailable = False
         # 设备时间上下文已同步到签名服的 device_id（仅在变更/force 时重新 POST，避免刷屏）
         self._timing_synced_device_id = ""
@@ -344,7 +346,10 @@ class DouBaoDevice:
         }
 
     def refresh_proxy(self) -> bool:
-        """刷新自动取 IP 的出口代理（仅当构造时传了 auto/巨量取IP链接）；失败返回 False。"""
+        """刷新自动取 IP 的出口代理（仅当构造时传了 auto/巨量取IP链接且未 pin_proxy）；失败返回 False。"""
+        if self.pin_proxy:
+            print("  🔒 已锁定出口代理（pin_proxy=True），跳过中途换 IP")
+            return False
         if not self._proxy_auto_url:
             return False
         try:
@@ -1516,13 +1521,21 @@ class DouBaoDevice:
             else:
                 raise ValueError(f"不支持的 HTTP 方法: {method}")
         except requests.exceptions.ConnectionError:
-            # 自动取 IP 的短效代理 TTL 到期会断连：刷新一次出口代理后重试同一请求
-            if not self.refresh_proxy():
-                raise
-            if upper_method == "GET":
-                _resp = self.session.get(full_url, headers=headers, timeout=timeout, stream=stream)
+            if self.pin_proxy:
+                # 锁定单出口模式：不换 IP，短暂退避后同出口重试一次
+                time.sleep(1.0)
+                if upper_method == "GET":
+                    _resp = self.session.get(full_url, headers=headers, timeout=timeout, stream=stream)
+                else:
+                    _resp = self.session.post(full_url, data=body_bytes, headers=headers, timeout=timeout, stream=stream)
             else:
-                _resp = self.session.post(full_url, data=body_bytes, headers=headers, timeout=timeout, stream=stream)
+                # 自动取 IP 的短效代理 TTL 到期会断连：刷新一次出口代理后重试同一请求
+                if not self.refresh_proxy():
+                    raise
+                if upper_method == "GET":
+                    _resp = self.session.get(full_url, headers=headers, timeout=timeout, stream=stream)
+                else:
+                    _resp = self.session.post(full_url, data=body_bytes, headers=headers, timeout=timeout, stream=stream)
         try:
             self.sync_cookies_from_response(_resp)
         except Exception:
