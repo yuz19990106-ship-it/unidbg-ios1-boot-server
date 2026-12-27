@@ -225,6 +225,9 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
     private final Map<String, DeviceTiming> deviceTimings = new ConcurrentHashMap<>();
     /** 当前 emulator 线程正在执行的设备时间上下文（由各设备级入口激活）。 */
     private volatile DeviceTiming activeTiming;
+    /** 当前捕获/签名线程激活的 deviceId（worker 场景兜底）与真实 vendor_id (IDFV)。 */
+    private volatile String activeCaptureDeviceId;
+    private volatile String activeVendorId;
     /** 未注册设备时的进程级兜底时间上下文（保持旧行为）。 */
     private volatile DeviceTiming legacyTiming;
     /** deviceId → 该设备专属 .iphonems 种子目录（MetaSec 激活态回流）。 */
@@ -5670,55 +5673,85 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
      */
     private String currentDeviceId() {
         DeviceTiming t = activeTiming;
-        return t != null ? t.deviceId : null;
+        if (t != null && t.deviceId != null && !t.deviceId.isEmpty()) {
+            return t.deviceId;
+        }
+        return activeCaptureDeviceId;
+    }
+
+    public void setActiveVendorId(String vendorId) {
+        if (vendorId != null && !vendorId.trim().isEmpty()) {
+            this.activeVendorId = vendorId.trim().toUpperCase();
+        }
     }
 
     /**
-     * 为 mode=2 补全构建 per-device 的确定性字段值（按真实物理语义，而非硬编码旧设备常量）：
+     * 为 mode=2 补全构建 per-device 的确定性字段值（严格按真机 HAR 基准物理语义）：
      * <ul>
-     * <li>1.20 / 1.47 / 1.139 — 设备画像设备 ID，与 vendor_id（activeTiming.deviceId）对齐，保持一致</li>
-     * <li>1.137 — 96 位大写 SHA-384 长哈希摘要，按 device_id 派生</li>
-     * <li>1.26 / 1.109 / 1.110 / 1.111 / 1.138 — per-device UUID 字段</li>
-     * <li>1.29 / 1.30 / 1.140 / 1.141 — 开机相对时间（mach_absolute_time 同源：now - bootTimeSec），ms / ns</li>
-     * <li>1.116 / 1.117 — 合理磁盘空间：5~8 GB，与 fillStatFsBuf 的 f_bfree/f_bavail 一致</li>
-     * <li>1.50 — 应用标识后缀 ".sb-<8hex>"</li>
+     * <li>1.20 / 1.47 / 1.139 — 36 位标准大写 UUID（优先与真实 vendor_id / IDFV 对齐，三者相等）</li>
+     * <li>1.137 — 96 位大写 SHA-384 hex</li>
+     * <li>1.26 / 1.109 / 1.110 / 1.111 / 1.138 — per-device 36 位大写 UUID</li>
+     * <li>1.29 / 1.30 — 开机相对秒数（对齐真机 6880 / 6872，29 > 30）</li>
+     * <li>1.140 / 1.141 — 开机相对微秒数（对齐真机 146549694 / 78547682，140 > 141）</li>
+     * <li>1.116 / 1.117 — 合理磁盘空间字节数（对齐真机 5.7GB / 8.0GB，4096 对齐且 116 < 117）</li>
+     * <li>1.50 — 应用沙盒后缀 ".sb-<8位小写hex>"</li>
      * </ul>
      */
     private java.util.Map<Integer, Object> buildMode2FieldValues(String deviceId) {
         java.util.Map<Integer, Object> all = new java.util.LinkedHashMap<>();
-        String base = (deviceId == null || deviceId.isEmpty()) ? "" : deviceId;
+        String base = (deviceId == null || deviceId.isEmpty()) ? "default-device" : deviceId;
 
-        // 1.20 / 1.47 / 1.139 — 设备画像设备 ID，与 vendor_id 对齐，保持一致
-        all.put(20, base.isEmpty() ? "" : base);
-        all.put(47, base.isEmpty() ? "" : base);
-        all.put(139, base.isEmpty() ? "" : base);
+        // 1.20 / 1.47 / 1.139 — 必须是 36 位标准大写 UUID（优先真实 vendor_id，确保与 device_register / _DTrIDFV 同源）
+        String idfv = activeVendorId;
+        if (idfv == null || idfv.length() != 36 || !idfv.contains("-")) {
+            String propIdfv = System.getProperty("dtrait.idfv");
+            if (propIdfv != null && propIdfv.trim().length() == 36 && propIdfv.contains("-")) {
+                idfv = propIdfv.trim().toUpperCase();
+            } else {
+                idfv = derivedUuid(base, 20);
+            }
+        }
+        all.put(20, idfv);
+        all.put(47, idfv);
+        all.put(139, idfv);
 
-        // 1.137 — 96 位大写 SHA-384 长哈希摘要
-        all.put(137, sha384HexUpper(base.isEmpty() ? "apfs" : base));
+        // 1.137 — 96 位大写 SHA-384 hex
+        all.put(137, sha384HexUpper(base + ":137"));
 
-        // 1.26 / 1.109 / 1.110 / 1.111 / 1.138 — per-device UUID 字段
+        // 1.26 / 1.109 / 1.110 / 1.111 / 1.138 — per-device 36 位大写 UUID
         all.put(26, derivedUuid(base, 26));
         all.put(109, derivedUuid(base, 109));
         all.put(110, derivedUuid(base, 110));
         all.put(111, derivedUuid(base, 111));
         all.put(138, derivedUuid(base, 138));
 
-        // 1.29 / 1.30 / 1.140 / 1.141 — 开机相对时间（ms / ns，与 clock_gettime 单调时钟同源）
-        long nowMs = System.currentTimeMillis();
-        long upSec = Math.max(0L, nowMs / 1000L - (activeTiming != null ? activeTiming.bootTimeSec : 0L));
-        long upMs = upSec * 1000L + (nowMs % 1000L);
-        long upNs = upSec * 1000000000L + (nowMs % 1000L) * 1000000L + (System.nanoTime() % 1000000L);
-        all.put(29, upMs);
-        all.put(30, upMs);
-        all.put(140, upNs);
-        all.put(141, upNs);
+        // 1.29 / 1.30 — 开机相对秒数（真机 ~6880 / 6872，单位：秒；29 > 30）
+        long nowSec = System.currentTimeMillis() / 1000L;
+        DeviceTiming timing = currentTiming();
+        long bootSec = timing != null ? timing.bootTimeSec : 0L;
+        long upSec = (bootSec > 1_600_000_000L && nowSec > bootSec) ? (nowSec - bootSec) : 0L;
+        if (upSec < 600L || upSec > 864_000L) {
+            long h = Math.abs(java.util.UUID.nameUUIDFromBytes((base + ":upSec").getBytes(StandardCharsets.UTF_8))
+                .getLeastSignificantBits());
+            upSec = 3600L + (h % 18000L);
+        }
+        all.put(29, upSec);
+        all.put(30, Math.max(1L, upSec - 8L));
 
-        // 1.116 / 1.117 — 合理磁盘空间：5~8 GB，与 fillStatFsBuf 的 f_bfree/f_bavail 一致
-        all.put(116, 5708709888L);   // ~5.3 GB avail (real 1.116)
-        all.put(117, 8077672448L);   // ~7.5 GB free (real 1.117)
+        // 1.140 / 1.141 — 开机相对微秒数（真机 146549694 / 78547682，单位：微秒；140 > 141）
+        java.util.UUID uTime = java.util.UUID.nameUUIDFromBytes((base + ":usec").getBytes(StandardCharsets.UTF_8));
+        long baseUsec = 65_000_000L + (Math.abs(uTime.getLeastSignificantBits()) % 45_000_000L);
+        long deltaUsec = 55_000_000L + (Math.abs(uTime.getMostSignificantBits()) % 35_000_000L);
+        all.put(140, baseUsec + deltaUsec);
+        all.put(141, baseUsec);
 
-        // 1.50 — 应用标识后缀
-        all.put(50, ".sb-" + derivedHex(base, 50, 8));
+        // 1.116 / 1.117 — 磁盘可用/空闲字节数（真机 5708709888 / 8077672448，4096 字节对齐且 116 < 117）
+        long diskJitter = (Math.abs(uTime.getLeastSignificantBits() >>> 16) % 262_144L) * 4096L; // 0 ~ 1GB
+        all.put(116, 5_708_709_888L + diskJitter);
+        all.put(117, 8_077_672_448L + diskJitter);
+
+        // 1.50 — 应用标识后缀 ".sb-<8位小写hex>"
+        all.put(50, ".sb-" + sha384HexUpper(base + ":50").substring(0, 8).toLowerCase());
 
         return all;
     }
@@ -5728,18 +5761,11 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             .toString().toUpperCase();
     }
 
-    private String derivedHex(String base, int field, int chars) {
-        java.util.UUID u = java.util.UUID.nameUUIDFromBytes((base + ":" + field + ":hex").getBytes(StandardCharsets.UTF_8));
-        String hex = Long.toHexString(u.getMostSignificantBits()) + Long.toHexString(u.getLeastSignificantBits());
-        StringBuilder sb = new StringBuilder();
-        while (sb.length() < chars) {
-            sb.append(hex);
-        }
-        return sb.substring(0, chars);
-    }
-
     private void installMsF4DumpHook(Emulator<DarwinFileIO> emu) {
-        if (!"1".equals(System.getenv("UNIDBG_MS_DUMP_F4")) || graceModule == null) {
+        boolean dumpEnabled = "1".equals(System.getenv("UNIDBG_MS_DUMP_F4"));
+        boolean fillMode2Enabled = "1".equals(System.getenv("UNIDBG_MS_FILL_MODE2"));
+        boolean fill814Enabled = "1".equals(System.getenv("UNIDBG_MS_FILL_814"));
+        if ((!dumpEnabled && !fillMode2Enabled && !fill814Enabled) || graceModule == null) {
             return;
         }
         try {
@@ -8328,6 +8354,14 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         String deviceId, String installId, String scene, String host,
         String relayUrl, boolean freshSeed, String exportIphonemsDir
     ) {
+        return triggerMsReportAndCaptureWithOptions(
+            deviceId, installId, scene, host, relayUrl, freshSeed, exportIphonemsDir, null);
+    }
+
+    public MsCaptureOutcome triggerMsReportAndCaptureWithOptions(
+        String deviceId, String installId, String scene, String host,
+        String relayUrl, boolean freshSeed, String exportIphonemsDir, String vendorId
+    ) {
         if (!isIpaAvailable()) {
             return new MsCaptureOutcome(java.util.Collections.emptyList(), java.util.Collections.emptyMap(), null, -1);
         }
@@ -8339,8 +8373,15 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         if (!msHttpCaptureMode) {
             synchronized (msCaptureLock) {
                 return runMsCaptureInSubprocess(
-                    deviceId, installId, scene, host, relayUrl, freshSeed, exportIphonemsDir);
+                    deviceId, installId, scene, host, relayUrl, freshSeed, exportIphonemsDir, vendorId);
             }
+        }
+        if (deviceId != null && !deviceId.trim().isEmpty()) {
+            this.activeCaptureDeviceId = deviceId.trim();
+            activateDeviceTiming(deviceId.trim());
+        }
+        if (vendorId != null && !vendorId.trim().isEmpty()) {
+            setActiveVendorId(vendorId);
         }
         java.util.List<CapturedMsHttpRequest> reqs = executeOnEmulatorThread("MSManagerML.triggerReportCapture", () -> {
             Emulator<DarwinFileIO> emu = ensureEmulatorLoaded();
@@ -8448,7 +8489,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
 
     private MsCaptureOutcome runMsCaptureInSubprocess(
         String deviceId, String installId, String scene, String host,
-        String relayUrl, boolean freshSeed, String exportIphonemsDir
+        String relayUrl, boolean freshSeed, String exportIphonemsDir, String vendorId
     ) {
         long t0 = System.currentTimeMillis();
         java.nio.file.Path outFile = null;
@@ -8531,6 +8572,10 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                 cmd.add("--export-iphonems-dir");
                 cmd.add(exportIphonemsDir.trim());
             }
+            if (vendorId != null && !vendorId.trim().isEmpty()) {
+                cmd.add("--vendor-id");
+                cmd.add(vendorId.trim());
+            }
             DeviceTiming capTiming = (deviceId != null && !deviceId.trim().isEmpty())
                 ? deviceTimings.get(deviceId.trim()) : null;
             if (capTiming != null) {
@@ -8551,15 +8596,19 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             ProcessBuilder pb = new ProcessBuilder(cmd);
             pb.redirectErrorStream(true);
             pb.redirectOutput(logFile.toFile());
-            // 透传 F4 dump 环境变量到子进程（非 relay 路径不影响，relay 路径下可观察 worker 内明文体积）
+            // 透传 F4 dump / mode=2 补丁环境变量到子进程
             Map<String, String> pbEnv = pb.environment();
-            String dumpF4 = System.getenv("UNIDBG_MS_DUMP_F4");
-            if (dumpF4 != null && !dumpF4.trim().isEmpty()) {
-                pbEnv.put("UNIDBG_MS_DUMP_F4", dumpF4.trim());
-            }
-            String dumpF4Dir = System.getenv("UNIDBG_MS_DUMP_F4_DIR");
-            if (dumpF4Dir != null && !dumpF4Dir.trim().isEmpty()) {
-                pbEnv.put("UNIDBG_MS_DUMP_F4_DIR", dumpF4Dir.trim());
+            for (String envKey : new String[]{
+                "UNIDBG_MS_DUMP_F4",
+                "UNIDBG_MS_DUMP_F4_DIR",
+                "UNIDBG_MS_FILL_MODE2",
+                "UNIDBG_MS_FILL_MODE2_FIELDS",
+                "UNIDBG_MS_FILL_814"
+            }) {
+                String envVal = System.getenv(envKey);
+                if (envVal != null && !envVal.trim().isEmpty()) {
+                    pbEnv.put(envKey, envVal.trim());
+                }
             }
             Process proc = pb.start();
             boolean finished = proc.waitFor(waitTimeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS);
@@ -8705,6 +8754,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         String host = "";
         String relayUrl = null;
         String exportIphonemsDir = null;
+        String vendorId = null;
         boolean freshSeed = false;
         long timeoutMs = 45_000L;
         Long sysInstallSec = null;
@@ -8739,6 +8789,9 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                 i++;
             } else if ("--export-iphonems-dir".equals(key) && val != null) {
                 exportIphonemsDir = val;
+                i++;
+            } else if ("--vendor-id".equals(key) && val != null) {
+                vendorId = val;
                 i++;
             } else if ("--fresh-seed".equals(key)) {
                 freshSeed = true;
@@ -8777,14 +8830,21 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         workerProps.setPreload(false);
         workerProps.setAsync(false);
         workerProps.setOpTimeoutMs(Math.max(45_000L, timeoutMs));
+        if (vendorId != null && !vendorId.trim().isEmpty()) {
+            System.setProperty("dtrait.idfv", vendorId.trim().toUpperCase());
+        }
         try (GraceIpaEngine worker = GraceIpaEngine.forMsCapture(workerProps, freshSeed, relayUrl)) {
             if (sysInstallSec != null || bootTimeSec != null || mcmetaNsec != null
                 || carrierNsec != null || overlayNsec != null || bootUsec != null) {
                 worker.registerDeviceTiming(deviceId, null, sysInstallSec, bootTimeSec,
                     mcmetaNsec, carrierNsec, overlayNsec, bootUsec);
             }
+            worker.activateDeviceTiming(deviceId);
+            if (vendorId != null && !vendorId.trim().isEmpty()) {
+                worker.setActiveVendorId(vendorId);
+            }
             MsCaptureOutcome outcome = worker.triggerMsReportAndCaptureWithOptions(
-                deviceId, installId, scene, host, relayUrl, freshSeed, exportIphonemsDir);
+                deviceId, installId, scene, host, relayUrl, freshSeed, exportIphonemsDir, vendorId);
             worker.logDiagSummary("ms-capture-worker");
             java.util.List<Map<String, Object>> rows = new java.util.ArrayList<>();
             for (CapturedMsHttpRequest req : outcome.requests) {

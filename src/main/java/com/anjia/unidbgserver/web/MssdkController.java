@@ -107,11 +107,12 @@ public class MssdkController {
         @RequestParam(required = false) String scene,
         @RequestParam(required = false) String relayUrl,
         @RequestParam(required = false, defaultValue = "false") boolean freshSeed,
-        @RequestParam(required = false) String exportIphonemsDir
+        @RequestParam(required = false) String exportIphonemsDir,
+        @RequestParam(required = false) String vendorId
     ) {
         long t0 = System.currentTimeMillis();
         Map<String, Object> result = mssdkService.captureAll(
-            deviceId, installId, scene, relayUrl, freshSeed, exportIphonemsDir);
+            deviceId, installId, scene, relayUrl, freshSeed, exportIphonemsDir, vendorId);
         // 回灌后导出的新设备 .iphonems 自动登记到主引擎：首次 MSManagerML 初始化前灌入沙盒
         // 才生效；本进程已初始化后无法热切换（按设备种子需走独立 worker 进程）。
         Object exportedDir = result.get("exported_iphonems_dir");

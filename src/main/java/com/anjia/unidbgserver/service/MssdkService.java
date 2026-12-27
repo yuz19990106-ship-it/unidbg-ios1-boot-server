@@ -121,11 +121,18 @@ public class MssdkService {
     }
 
     /**
-     * 支持可选本机回灌（relayUrl）、空白容器（freshSeed）与 .iphonems 导出目录的原生捕获入口。
+     * 支持可选本机回灌（relayUrl）、空白容器（freshSeed）、.iphonems 导出目录与设备 vendorId 的原生捕获入口。
      */
     public Map<String, Object> captureAll(
         String deviceId, String installId, String scene,
         String relayUrl, boolean freshSeed, String exportIphonemsDir
+    ) {
+        return captureAll(deviceId, installId, scene, relayUrl, freshSeed, exportIphonemsDir, null);
+    }
+
+    public Map<String, Object> captureAll(
+        String deviceId, String installId, String scene,
+        String relayUrl, boolean freshSeed, String exportIphonemsDir, String vendorId
     ) {
         long t0 = System.currentTimeMillis();
         Map<String, Object> out = new LinkedHashMap<>();
@@ -141,12 +148,13 @@ public class MssdkService {
             String effectiveScene = (scene != null && !scene.trim().isEmpty()) ? scene.trim() : "did-iid-update";
             boolean useExtended = (relayUrl != null && !relayUrl.trim().isEmpty())
                 || freshSeed
-                || (exportIphonemsDir != null && !exportIphonemsDir.trim().isEmpty());
+                || (exportIphonemsDir != null && !exportIphonemsDir.trim().isEmpty())
+                || (vendorId != null && !vendorId.trim().isEmpty());
             List<GraceIpaEngine.CapturedMsHttpRequest> captured;
             GraceIpaEngine.MsCaptureOutcome outcome = null;
             if (useExtended) {
                 outcome = graceIpaEngine.triggerMsReportAndCaptureWithOptions(
-                    deviceId, installId, effectiveScene, "", relayUrl, freshSeed, exportIphonemsDir);
+                    deviceId, installId, effectiveScene, "", relayUrl, freshSeed, exportIphonemsDir, vendorId);
                 captured = outcome != null ? outcome.requests : Collections.emptyList();
             } else {
                 captured = graceIpaEngine.triggerMsReportAndCapture(deviceId, installId, effectiveScene, "");

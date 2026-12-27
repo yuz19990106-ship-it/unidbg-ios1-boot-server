@@ -1276,15 +1276,18 @@ class DouBaoFullFlow:
             if is_ri_report and "mssdk.bytedance.com" in target_url:
                 target_url = target_url.replace("mssdk.bytedance.com", "mssdk.doubao.com")
             if is_ri_report:
-                # P1-5：/ri/report 保留 .doubao.com Cookie 并显式携带 x-ss-dp
+                # P1-5：/ri/report 保留 .doubao.com Cookie 并显式携带 x-ss-dp 与 bd-ticket-guard-*
                 extra_headers["x-ss-dp"] = "482431"
-            extra_headers.update(
-                self.device.build_bd_ticket_guard_headers(
-                    path=btg_path,
-                    include_cert=False,
-                    use_local_ree_v3=True,
+                extra_headers.update(
+                    self.device.build_bd_ticket_guard_headers(
+                        path=btg_path,
+                        include_cert=False,
+                        use_local_ree_v3=True,
+                    )
                 )
-            )
+            else:
+                # 对齐真机 HAR #66 /sdi/get_token：不带 bd-ticket-guard-*，仅带 sessionid= 空 Cookie
+                extra_headers["Cookie"] = "sessionid="
             return self.device.call_api(
                 method="POST",
                 url=target_url,
@@ -1302,6 +1305,9 @@ class DouBaoFullFlow:
         params: Dict[str, str] = {"deviceId": str(self.device.device_id), "scene": scene}
         if self.device.install_id:
             params["installId"] = str(self.device.install_id)
+        vendor_id = str(self.device.device_info.get("vendor_id") or "").strip()
+        if vendor_id:
+            params["vendorId"] = vendor_id
         if fresh_seed:
             params["freshSeed"] = "true"
         if export_iphonems_dir:
