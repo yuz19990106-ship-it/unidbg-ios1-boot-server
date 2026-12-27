@@ -659,34 +659,62 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                                 @Override
                                 protected int statfs64(Emulator<DarwinFileIO> emuRef) {
                                     UnidbgPointer buf = emuRef.getContext().getPointerArg(1);
-                                    if (fillStatFsBuf(buf)) {
+                                    UnidbgPointer pathPtr = emuRef.getContext().getPointerArg(0);
+                                    String sfPath = pathPtr != null ? pathPtr.getString(0) : null;
+                                    if (fillStatFsBuf(buf, sfPath)) {
                                         return 0;
                                     }
                                     return super.statfs64(emuRef);
                                 }
 
                                 private boolean fillStatFsBuf(UnidbgPointer buf) {
+                                    return fillStatFsBuf(buf, "/");
+                                }
+
+                                /**
+                                 * 填标准 iOS 16 APFS statfs（MetaSec f4 1.2000/1.2001/1.2002、1.116/1.117 来源）。
+                                 * f_mntfromname: 系统卷 "com.apple.os.update-<96hex>@/dev/disk1s1"，
+                                 * 数据卷 "com.apple.os.update-<96hex>@/dev/disk1s2"。
+                                 */
+                                private boolean fillStatFsBuf(UnidbgPointer buf, String path) {
                                     try {
                                         if (buf != null) {
+                                            boolean dataVol = path != null && !path.isEmpty()
+                                                && !"/".equals(path) && !path.startsWith("/System/")
+                                                && !path.startsWith("/usr/") && !path.startsWith("/private/preboot");
                                             StatFS statFS = new StatFS(buf);
                                             statFS.f_bsize = 4096;
                                             statFS.f_iosize = 1048576;
                                             statFS.f_blocks = 31218432L; // 121947 MB (matches real iPhone13,2 128GB APFS)
-                                            statFS.f_bfree = 22300000L;
-                                            statFS.f_bavail = 22270000L; // used ~34946 MB (matches real HAR fid=14.2)
+                                            statFS.f_bfree = 1972088L;   // ~7.5 GB free (real 1.117=8077672448 / 4096)
+                                            statFS.f_bavail = 1393728L;  // ~5.3 GB avail (real 1.116=5708709888 / 4096)
                                             statFS.f_files = 125000000L;
                                             statFS.f_ffree = 124800000L;
                                             statFS.f_type = 22;
                                             statFS.f_flags = 0x04809000;
                                             statFS.setFsTypeName("apfs");
                                             statFS.setMntOnName("/");
-                                            statFS.setMntFromName("/dev/disk0s1s1");
+                                            statFS.setMntFromName(apfsMntFromName(dataVol));
                                             statFS.pack();
                                             return true;
                                         }
                                     } catch (Throwable ignored) {
                                     }
                                     return false;
+                                }
+
+                                /** "com.apple.os.update-<96hex>@/dev/disk1s1|s2"，96hex 按 deviceId 确定性派生（SHA-384）。 */
+                                private String apfsMntFromName(boolean dataVol) {
+                                    String dev = "apfs";
+                                    try {
+                                        DeviceTiming t = currentTiming();
+                                        if (t != null && t.deviceId != null && !t.deviceId.isEmpty()) {
+                                            dev = t.deviceId;
+                                        }
+                                    } catch (Throwable ignored) {
+                                    }
+                                    String hex = sha384HexUpper("com.apple.os.update:" + dev);
+                                    return "com.apple.os.update-" + hex + (dataVol ? "@/dev/disk1s2" : "@/dev/disk1s1");
                                 }
 
                                 @Override
@@ -793,15 +821,57 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                                                 return;
                                             }
                                         }
-                                        // indirect statfs64: x16=0, x0=345, x1=path, x2=buf
-                                        if (argBase == 1 && nr == 345) {
-                                            UnidbgPointer buf = ctx.getPointerArg(2);
-                                            if (fillStatFsBuf(buf)) {
-                                                backend.reg_write(Arm64Const.UC_ARM64_REG_X0, 0);
-                                                long nzcv = backend.reg_read(Arm64Const.UC_ARM64_REG_NZCV).longValue();
-                                                backend.reg_write(Arm64Const.UC_ARM64_REG_NZCV, nzcv & ~(1L << 29));
-                                                return;
+                                        // SYS_statfs64(345) / fstatfs64(346) / getfsstat64(347)：
+                                        // MetaSec 采集磁盘信息（f4 1.2000/1.2001/1.2002 与 1.116/1.117）走这三条；
+                                        // unidbg 默认只填 f_iosize，f_mntfromname 等留栈垃圾（1.2000="999"）。
+                                        // 在 syscall 出口直接覆盖为标准 iOS 16 APFS statfs。
+                                        if (nr == 345 || nr == 346 || nr == 347) {
+                                            try {
+                                                String sfPath = null;
+                                                UnidbgPointer sfBuf;
+                                                if (nr == 347) {
+                                                    sfBuf = ctx.getPointerArg(argBase);
+                                                    int buflen = ctx.getIntArg(argBase + 1);
+                                                    if (sfBuf == null || buflen < 2000) {
+                                                        backend.reg_write(Arm64Const.UC_ARM64_REG_X0, 1L);
+                                                        long nzcv = backend.reg_read(Arm64Const.UC_ARM64_REG_NZCV).longValue();
+                                                        backend.reg_write(Arm64Const.UC_ARM64_REG_NZCV, nzcv & ~(1L << 29));
+                                                        return;
+                                                    }
+                                                } else {
+                                                    sfBuf = ctx.getPointerArg(argBase + 1);
+                                                    if (nr == 345) {
+                                                        UnidbgPointer pp = ctx.getPointerArg(argBase);
+                                                        if (pp != null) {
+                                                            sfPath = pp.getString(0);
+                                                        }
+                                                    }
+                                                }
+                                                if (fillStatFsBuf(sfBuf, sfPath)) {
+                                                    long seen = statfsLogCount.incrementAndGet();
+                                                    if (seen <= 12L) {
+                                                        log.info("[UNIDBG-TRACE][Engine#{}][STATFS] nr={} argBase={} path={} mnt={}",
+                                                            engineId, nr, argBase, sfPath,
+                                                            apfsMntFromName(sfPath != null && !"/".equals(sfPath)));
+                                                    }
+                                                    backend.reg_write(Arm64Const.UC_ARM64_REG_X0, nr == 347 ? 1L : 0L);
+                                                    long nzcv = backend.reg_read(Arm64Const.UC_ARM64_REG_NZCV).longValue();
+                                                    backend.reg_write(Arm64Const.UC_ARM64_REG_NZCV, nzcv & ~(1L << 29));
+                                                    return;
+                                                }
+                                            } catch (Throwable ignored) {
                                             }
+                                        }
+                                        // SYS_mach_absolute_time(-3)：unidbg 返回宿主 System.nanoTime()（宿主开机纳秒），
+                                        // 使 f4 1.29/1.30（ms）与 1.140/1.141（ns）成为宿主 uptime。
+                                        // 改为与 clock_gettime 单调时钟同源：now - bootTimeSec。
+                                        if (nr == -3) {
+                                            long nowMs = System.currentTimeMillis();
+                                            long upSec = Math.max(0L, nowMs / 1000L - currentTiming().bootTimeSec);
+                                            long ns = upSec * 1000000000L + (nowMs % 1000L) * 1000000L
+                                                + (System.nanoTime() % 1000000L);
+                                            backend.reg_write(Arm64Const.UC_ARM64_REG_X0, ns);
+                                            return;
                                         }
                                         // SYS_psynch_cvsignal (304): 直接返回 0（不抛 ThreadContextSwitchException，
                                         // 避免主线程初始化阶段被提前切走导致死锁）
@@ -3079,6 +3149,8 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
     private final Map<String, AtomicLong> name2oidKeys = new ConcurrentHashMap<>();
     /** stat/fstat/lstat 重写 inode 的日志计数。 */
     private final AtomicLong statInoLogCount = new AtomicLong();
+    /** statfs64/fstatfs64/getfsstat64 磁盘信息重写的日志计数。 */
+    private final AtomicLong statfsLogCount = new AtomicLong();
     private final Map<String, AtomicLong> sysctlNameHits = new ConcurrentHashMap<>();
     /** DYLD 画像：_dyld_image_count / _dyld_get_image_name 调用统计（诊断 8.67 只露出 8 个 dylib）。 */
     private final AtomicLong dyldCountCalls = new AtomicLong();
@@ -3341,6 +3413,21 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             sb.append(String.format("%02x", b[i]));
         }
         return sb.toString();
+    }
+
+    /** SHA-384 大写十六进制（96 位 hex），用于 iOS 16 APFS 卷名 "com.apple.os.update-<96hex>@/dev/disk1s1"。 */
+    private static String sha384HexUpper(String s) {
+        try {
+            java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-384");
+            byte[] dig = md.digest(s.getBytes(StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder(dig.length * 2);
+            for (byte x : dig) {
+                sb.append(String.format("%02X", x));
+            }
+            return sb.toString();
+        } catch (Throwable t) {
+            return hex(new byte[48], 48).toUpperCase(java.util.Locale.ROOT);
+        }
     }
 
     /** 把 /private/var/containers/.../Grace.app 的目录结构与关键文件镜像到 /var/containers/... 侧。 */
@@ -5439,10 +5526,218 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         }
     }
 
+    /** protobuf 叶子/消息容器（保留原始字节，便于无损重排）。 */
+    private static final class PbField {
+        int field;
+        int wire;
+        long varint;
+        byte[] bytes;
+
+        PbField(int field, int wire, long varint, byte[] bytes) {
+            this.field = field;
+            this.wire = wire;
+            this.varint = varint;
+            this.bytes = bytes;
+        }
+    }
+
+    private static java.util.List<PbField> pbParseFields(byte[] b) {
+        java.util.List<PbField> out = new java.util.ArrayList<>();
+        int i = 0;
+        while (i < b.length) {
+            long[] kr = readVarintAt(b, i);
+            if (kr[0] <= 0 || kr[1] <= i) return null;
+            int f = (int) (kr[0] >>> 3);
+            int wt = (int) (kr[0] & 7);
+            i = (int) kr[1];
+            if (wt == 0) {
+                long[] vr = readVarintAt(b, i);
+                if (vr[1] <= i) return null;
+                i = (int) vr[1];
+                out.add(new PbField(f, 0, vr[0], null));
+            } else if (wt == 2) {
+                long[] lr = readVarintAt(b, i);
+                if (lr[0] < 0 || lr[1] + lr[0] > b.length) return null;
+                int start = (int) lr[1];
+                int len = (int) lr[0];
+                out.add(new PbField(f, 2, 0, java.util.Arrays.copyOfRange(b, start, start + len)));
+                i = start + len;
+            } else if (wt == 1) {
+                if (i + 8 > b.length) return null;
+                out.add(new PbField(f, 1, 0, java.util.Arrays.copyOfRange(b, i, i + 8)));
+                i += 8;
+            } else if (wt == 5) {
+                if (i + 4 > b.length) return null;
+                out.add(new PbField(f, 5, 0, java.util.Arrays.copyOfRange(b, i, i + 4)));
+                i += 4;
+            } else {
+                return null;
+            }
+        }
+        return out;
+    }
+
+    private static byte[] pbSerializeFields(java.util.List<PbField> fs) {
+        java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+        for (PbField f : fs) {
+            writeVarintTo(bo, ((long) f.field << 3) | f.wire);
+            if (f.wire == 0) {
+                writeVarintTo(bo, f.varint);
+            } else if (f.wire == 2) {
+                writeVarintTo(bo, f.bytes == null ? 0 : f.bytes.length);
+                if (f.bytes != null) {
+                    bo.write(f.bytes, 0, f.bytes.length);
+                }
+            } else if (f.bytes != null) {
+                bo.write(f.bytes, 0, f.bytes.length);
+            }
+        }
+        return bo.toByteArray();
+    }
+
+    private static void writeVarintTo(java.io.ByteArrayOutputStream bo, long v) {
+        while ((v & ~0x7FL) != 0L) {
+            bo.write((int) ((v & 0x7FL) | 0x80L));
+            v >>>= 7;
+        }
+        bo.write((int) v);
+    }
+
     /**
-     * 诊断：dump MetaSec f4 加密前明文（UNIDBG_MS_DUMP_F4=1 时启用）。
-     * 入口 Grace+0x133f5604，x3 = shared_ptr&lt;ByteBuf&gt;：obj+0x08 capacity / obj+0x0c length / obj+0x10 dataPtr。
+     * mode=2（/sdi/get_token）快速 A/B：把明文顶层 field 1（设备画像）里的剩余缺口字段
+     * （1.29/1.30/1.140/1.141、1.116/1.117、1.109–1.111、1.137–1.139、1.26、1.50、1.20==1.47）
+     * 替换为当前设备按 device_id 确定性派生的值，避免使用已被连坐的旧设备硬编码常量，
+     * 并确保与当前设备 vendor_id 出自同一身份源。仅 UNIDBG_MS_FILL_MODE2=1 时启用。
      */
+    private byte[] patchMode2Gaps(byte[] data) {
+        try {
+            java.util.List<PbField> top = pbParseFields(data);
+            if (top == null) return null;
+            java.util.Map<Integer, Object> all = buildMode2FieldValues(currentDeviceId());
+            java.util.Map<Integer, Object> subs = all;
+            String only = System.getenv("UNIDBG_MS_FILL_MODE2_FIELDS");
+            if (only != null && !only.trim().isEmpty()) {
+                subs = new java.util.LinkedHashMap<>();
+                for (String s : only.split(",")) {
+                    try {
+                        int k = Integer.parseInt(s.trim());
+                        if (all.containsKey(k)) subs.put(k, all.get(k));
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+            boolean changed = false;
+            for (PbField f : top) {
+                if (f.field != 1 || f.wire != 2 || f.bytes == null) continue;
+                java.util.List<PbField> inner = pbParseFields(f.bytes);
+                if (inner == null) continue;
+                java.util.Set<Integer> present = new java.util.HashSet<>();
+                for (PbField c : inner) {
+                    Object v = subs.get(c.field);
+                    if (v == null) continue;
+                    present.add(c.field);
+                    if (v instanceof Long) {
+                        c.wire = 0;
+                        c.varint = (Long) v;
+                        c.bytes = null;
+                    } else {
+                        c.wire = 2;
+                        c.varint = 0;
+                        c.bytes = ((String) v).getBytes(StandardCharsets.UTF_8);
+                    }
+                    changed = true;
+                }
+                for (java.util.Map.Entry<Integer, Object> e : subs.entrySet()) {
+                    if (present.contains(e.getKey())) continue;
+                    Object v = e.getValue();
+                    inner.add(v instanceof Long
+                        ? new PbField(e.getKey(), 0, (Long) v, null)
+                        : new PbField(e.getKey(), 2, 0, ((String) v).getBytes(StandardCharsets.UTF_8)));
+                    changed = true;
+                }
+                f.bytes = pbSerializeFields(inner);
+            }
+            return changed ? pbSerializeFields(top) : null;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /**
+     * 当前 emulator 线程激活的设备 ID（由 generateNativeSecurityHeaders / badger 等入口在调用前
+     * 通过 activateDeviceTiming 设置）。mode=2 补全按此 device_id 确定性派生 16 个字段，确保
+     * 与当前设备的 vendor_id/device_id 对齐。
+     */
+    private String currentDeviceId() {
+        DeviceTiming t = activeTiming;
+        return t != null ? t.deviceId : null;
+    }
+
+    /**
+     * 为 mode=2 补全构建 per-device 的确定性字段值（按真实物理语义，而非硬编码旧设备常量）：
+     * <ul>
+     * <li>1.20 / 1.47 / 1.139 — 设备画像设备 ID，与 vendor_id（activeTiming.deviceId）对齐，保持一致</li>
+     * <li>1.137 — 96 位大写 SHA-384 长哈希摘要，按 device_id 派生</li>
+     * <li>1.26 / 1.109 / 1.110 / 1.111 / 1.138 — per-device UUID 字段</li>
+     * <li>1.29 / 1.30 / 1.140 / 1.141 — 开机相对时间（mach_absolute_time 同源：now - bootTimeSec），ms / ns</li>
+     * <li>1.116 / 1.117 — 合理磁盘空间：5~8 GB，与 fillStatFsBuf 的 f_bfree/f_bavail 一致</li>
+     * <li>1.50 — 应用标识后缀 ".sb-<8hex>"</li>
+     * </ul>
+     */
+    private java.util.Map<Integer, Object> buildMode2FieldValues(String deviceId) {
+        java.util.Map<Integer, Object> all = new java.util.LinkedHashMap<>();
+        String base = (deviceId == null || deviceId.isEmpty()) ? "" : deviceId;
+
+        // 1.20 / 1.47 / 1.139 — 设备画像设备 ID，与 vendor_id 对齐，保持一致
+        all.put(20, base.isEmpty() ? "" : base);
+        all.put(47, base.isEmpty() ? "" : base);
+        all.put(139, base.isEmpty() ? "" : base);
+
+        // 1.137 — 96 位大写 SHA-384 长哈希摘要
+        all.put(137, sha384HexUpper(base.isEmpty() ? "apfs" : base));
+
+        // 1.26 / 1.109 / 1.110 / 1.111 / 1.138 — per-device UUID 字段
+        all.put(26, derivedUuid(base, 26));
+        all.put(109, derivedUuid(base, 109));
+        all.put(110, derivedUuid(base, 110));
+        all.put(111, derivedUuid(base, 111));
+        all.put(138, derivedUuid(base, 138));
+
+        // 1.29 / 1.30 / 1.140 / 1.141 — 开机相对时间（ms / ns，与 clock_gettime 单调时钟同源）
+        long nowMs = System.currentTimeMillis();
+        long upSec = Math.max(0L, nowMs / 1000L - (activeTiming != null ? activeTiming.bootTimeSec : 0L));
+        long upMs = upSec * 1000L + (nowMs % 1000L);
+        long upNs = upSec * 1000000000L + (nowMs % 1000L) * 1000000L + (System.nanoTime() % 1000000L);
+        all.put(29, upMs);
+        all.put(30, upMs);
+        all.put(140, upNs);
+        all.put(141, upNs);
+
+        // 1.116 / 1.117 — 合理磁盘空间：5~8 GB，与 fillStatFsBuf 的 f_bfree/f_bavail 一致
+        all.put(116, 5708709888L);   // ~5.3 GB avail (real 1.116)
+        all.put(117, 8077672448L);   // ~7.5 GB free (real 1.117)
+
+        // 1.50 — 应用标识后缀
+        all.put(50, ".sb-" + derivedHex(base, 50, 8));
+
+        return all;
+    }
+
+    private String derivedUuid(String base, int field) {
+        return java.util.UUID.nameUUIDFromBytes((base + ":" + field).getBytes(StandardCharsets.UTF_8))
+            .toString().toUpperCase();
+    }
+
+    private String derivedHex(String base, int field, int chars) {
+        java.util.UUID u = java.util.UUID.nameUUIDFromBytes((base + ":" + field + ":hex").getBytes(StandardCharsets.UTF_8));
+        String hex = Long.toHexString(u.getMostSignificantBits()) + Long.toHexString(u.getLeastSignificantBits());
+        StringBuilder sb = new StringBuilder();
+        while (sb.length() < chars) {
+            sb.append(hex);
+        }
+        return sb.substring(0, chars);
+    }
+
     private void installMsF4DumpHook(Emulator<DarwinFileIO> emu) {
         if (!"1".equals(System.getenv("UNIDBG_MS_DUMP_F4")) || graceModule == null) {
             return;
@@ -5496,29 +5791,43 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                         java.nio.file.Files.write(out.toPath(), data);
                         log.info("[UNIDBG-TRACE][Engine#{}][MS-F4] mode={} len={} -> {}",
                             engineId, mode, len, out.getAbsolutePath());
+                        byte[] patched = null;
+                        String patchTag = null;
                         if ("1".equals(System.getenv("UNIDBG_MS_FILL_814"))) {
-                            byte[] patched = patchF4Sec8Field14Bytes(data);
-                            if (patched != null && patched.length != len) {
-                                int newLen = patched.length;
-                                long newPtr;
-                                int newCap = Math.max(cap, newLen);
-                                if (newLen <= cap) {
-                                    newPtr = dataPtr;
-                                } else {
-                                    com.github.unidbg.memory.MemoryBlock blk =
-                                        emu.getMemory().malloc(newLen, true);
-                                    f4PatchBlocks.add(blk);
-                                    newPtr = blk.getPointer().peer;
-                                }
-                                UnidbgPointer newData = UnidbgPointer.pointer(emu, newPtr);
-                                newData.write(0, patched, 0, newLen);
-                                UnidbgPointer objPtr = UnidbgPointer.pointer(emu, obj);
-                                objPtr.setInt(8, newCap);
-                                objPtr.setInt(12, newLen);
-                                objPtr.setLong(16, newPtr);
-                                log.info("[UNIDBG-TRACE][Engine#{}][MS-F4] FILL-814 patched len {} -> {} (cap={} ptr=0x{})",
-                                    engineId, len, newLen, newCap, Long.toHexString(newPtr));
+                            patched = patchF4Sec8Field14Bytes(data);
+                            patchTag = "FILL-814";
+                        }
+                        if (patched == null && "1".equals(System.getenv("UNIDBG_MS_FILL_MODE2"))) {
+                            patched = patchMode2Gaps(data);
+                            patchTag = "FILL-MODE2";
+                        }
+                        if (patched != null) {
+                            try {
+                                java.nio.file.Files.write(
+                                    new java.io.File(dir, out.getName() + ".patched.bin").toPath(), patched);
+                            } catch (Throwable ignored) {
                             }
+                        }
+                        if (patched != null && patched.length != len) {
+                            int newLen = patched.length;
+                            long newPtr;
+                            int newCap = Math.max(cap, newLen);
+                            if (newLen <= cap) {
+                                newPtr = dataPtr;
+                            } else {
+                                com.github.unidbg.memory.MemoryBlock blk =
+                                    emu.getMemory().malloc(newLen, true);
+                                f4PatchBlocks.add(blk);
+                                newPtr = blk.getPointer().peer;
+                            }
+                            UnidbgPointer newData = UnidbgPointer.pointer(emu, newPtr);
+                            newData.write(0, patched, 0, newLen);
+                            UnidbgPointer objPtr = UnidbgPointer.pointer(emu, obj);
+                            objPtr.setInt(8, newCap);
+                            objPtr.setInt(12, newLen);
+                            objPtr.setLong(16, newPtr);
+                            log.info("[UNIDBG-TRACE][Engine#{}][MS-F4] {} patched len {} -> {} (cap={} ptr=0x{})",
+                                engineId, patchTag, len, newLen, newCap, Long.toHexString(newPtr));
                         }
                         scanNotSetCopies(emu);
                     } catch (Throwable t) {

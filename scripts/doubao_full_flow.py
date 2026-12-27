@@ -1987,6 +1987,10 @@ def main():
                         help="覆盖 stats_collect 服务端 delay_sec（默认读取服务端值，缺省 10s）")
     parser.add_argument("--proxy", nargs="?", const="auto", default=None,
                         help="出口代理：不传直连；--proxy 自动取巨量IP；--proxy <巨量取IP链接|ip:port|socks5h://user:passip:port>；环境变量 DOUBAO_PROXY 同效（取IP链接会自动现取新IP，TTL约50秒）")
+    parser.add_argument("--mssdk-live-relay", action="store_true", default=False,
+                        help="mssdk 步骤启用真实中继（POST mssdk.bytedance.com /sdi/get_token + /ri/report，触发 mode=2 补全）")
+    parser.add_argument("--mssdk-fresh-seed", action="store_true", default=False,
+                        help="mssdk 步骤启用 fresh-seed（导出该设备专属 .iphonems 种子）")
     args = parser.parse_args()
 
     flow = DouBaoFullFlow(
@@ -1996,7 +2000,11 @@ def main():
         allow_static_stats_collect_frame=args.allow_static_stats_collect_frame,
         stats_collect_delay_seconds=args.stats_collect_delay_seconds,
     )
-    flow.run_full_flow(message=args.message)
+    flow.run_full_flow(
+        message=args.message,
+        mssdk_live_relay=args.mssdk_live_relay,
+        mssdk_fresh_seed=args.mssdk_fresh_seed,
+    )
 
 
 if __name__ == "__main__":
