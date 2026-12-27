@@ -691,6 +691,48 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
 
                                 @Override
                                 public void hook(Backend backend, int intno, int swi, Object user) {
+                                    // DarwinResolver 的 _clock_gettime / _clock_gettime_nsec_np 走 svc（swi != 0x80）。
+                                    // unidbg 默认：clk_id 0/8 返回 currentTimeMillis*1e6，4/6 返回 nanoTime-引擎起点，
+                                    // 其它直接抛异常 -> SDK 得到 epoch 微秒/18s 这类异常值（f4 10.10 d18/d26/d27）。
+                                    // 这里统一：REALTIME(0) 给 epoch，其余单调时钟给 now - bootTimeSec（与 d14 对齐）。
+                                    if (intno == 2 && swi != 0x80) {
+                                        try {
+                                            com.github.unidbg.Svc svc = svcMemory.getSvc(swi);
+                                            String svcName = svc != null ? svc.getName() : null;
+                                            if (svcName != null && svcName.contains("clock_gettime")) {
+                                                EditableArm64RegisterContext c = getContext();
+                                                int clkId = c.getIntArg(0);
+                                                long nowMs = System.currentTimeMillis();
+                                                long nowSec = nowMs / 1000L;
+                                                if (svcName.contains("nsec_np")) {
+                                                    long ns;
+                                                    if (clkId == 0) {
+                                                        ns = nowMs * 1000000L;
+                                                    } else {
+                                                        long upSec = Math.max(0L, nowSec - currentTiming().bootTimeSec);
+                                                        ns = upSec * 1000000000L + (nowMs % 1000L) * 1000000L;
+                                                    }
+                                                    backend.reg_write(Arm64Const.UC_ARM64_REG_X0, ns);
+                                                    return;
+                                                }
+                                                UnidbgPointer tp = c.getPointerArg(1);
+                                                long sec;
+                                                long nsec = (nowMs % 1000L) * 1000000L + (System.nanoTime() % 1000000L);
+                                                if (clkId == 0) {
+                                                    sec = nowSec;
+                                                } else {
+                                                    sec = Math.max(0L, nowSec - currentTiming().bootTimeSec);
+                                                }
+                                                if (tp != null) {
+                                                    tp.setLong(0, sec);
+                                                    tp.setLong(8, nsec);
+                                                }
+                                                backend.reg_write(Arm64Const.UC_ARM64_REG_X0, 0);
+                                                return;
+                                            }
+                                        } catch (Throwable ignored) {
+                                        }
+                                    }
                                     if (intno == 2 && swi == 0x80) {
                                         EditableArm64RegisterContext ctx = getContext();
                                         int x16 = (int) ctx.getXLong(16);
