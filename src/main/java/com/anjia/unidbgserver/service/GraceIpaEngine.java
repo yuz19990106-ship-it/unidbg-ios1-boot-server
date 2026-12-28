@@ -5712,6 +5712,42 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                         f.bytes = pbSerializeFields(sec12);
                         changed = true;
                     }
+                } else if ((f.field == 8 || f.field == 10) && f.wire == 2 && f.bytes != null && f.bytes.length > 0) {
+                    // /ri/report sec8 (8.47/8.61) & sec10 (10.12): 替换跨设备写死的 Bundle/Container UUID 与 IPA 静态 mtime
+                    java.util.List<PbField> secFields = pbParseFields(f.bytes);
+                    if (secFields == null) continue;
+                    String baseId = (currentDeviceId() == null || currentDeviceId().isEmpty())
+                        ? "default-device" : currentDeviceId();
+                    String perBundleUuid = derivedUuid(baseId, 861);
+                    String perContainerUuid = derivedUuid(baseId, 847);
+                    DeviceTiming timing = currentTiming();
+                    long appInstallSec = (timing != null && timing.sysInstallSec > 1_600_000_000L)
+                        ? (timing.sysInstallSec + 120L)
+                        : (System.currentTimeMillis() / 1000L - 86400L * 30L);
+                    boolean secChanged = false;
+                    for (PbField sf : secFields) {
+                        if (sf.wire != 2 || sf.bytes == null || sf.bytes.length == 0) continue;
+                        if ((f.field == 8 && (sf.field == 47 || sf.field == 61))
+                            || (f.field == 10 && sf.field == 12)) {
+                            String orig = new String(sf.bytes, StandardCharsets.UTF_8);
+                            String upd = orig
+                                .replace("ED4E0DC9-902A-3666-8199-9E461B89C35A", perBundleUuid)
+                                .replace("B4947DAE-CF0F-32D8-8142-40E7F97FE5DC", perContainerUuid);
+                            if (f.field == 10 && sf.field == 12) {
+                                upd = upd
+                                    .replace("1796297688", Long.toString(appInstallSec))
+                                    .replace("1796297689", Long.toString(appInstallSec + 1L));
+                            }
+                            if (!upd.equals(orig)) {
+                                sf.bytes = upd.getBytes(StandardCharsets.UTF_8);
+                                secChanged = true;
+                            }
+                        }
+                    }
+                    if (secChanged) {
+                        f.bytes = pbSerializeFields(secFields);
+                        changed = true;
+                    }
                 }
             }
             return changed ? pbSerializeFields(top) : null;
@@ -6771,9 +6807,73 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         }
     }
 
+    private static final byte[] MG_DEFAULT_SIID = "D9445696-AE95-4BE0-BB4D-B25803F49D92".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] MG_DEFAULT_BID = "79DC07EB-BA41-4D48-9ADF-354B00C8B7C7".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] MG_DEFAULT_CACHE_UUID = "113D1E7E-F608-433D-95CA-D090AD96469D".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] MG_DEFAULT_PH = new byte[]{
+        (byte) 0x53, (byte) 0xA2, (byte) 0xD7, (byte) 0x87, (byte) 0xB6,
+        (byte) 0xD6, (byte) 0x99, (byte) 0xE5, (byte) 0xCE, (byte) 0x0A,
+        (byte) 0xE6, (byte) 0x0B, (byte) 0x40, (byte) 0xB7, (byte) 0x63,
+        (byte) 0xA6, (byte) 0x20, (byte) 0xD4, (byte) 0x13, (byte) 0x7E
+    };
+
     /**
-     * 把 ms-baseline/MobileGestalt.plist（iPhone13,2 / iOS 16.1.1 画像，SIID/PH/BID 合法随机派生）
-     * 写入虚拟 FS 的 /var 与 /private/var 双路径，供 SDK sec6 6.39/6.19-21/6.2000 采集读取。
+     * 按设备种子对 binary plist（MobileGestalt.plist）中的 4 个硬件唯一 ID 原地等长替换
+     * （SIID / BID / CacheUUID 各 36B ASCII，PH 为 20B SHA-1 字节），避免跨设备指纹碰撞且不破坏 bplist00 偏移表。
+     */
+    static byte[] personalizeMobileGestaltPlist(byte[] raw, String deviceSeed) {
+        if (raw == null || raw.length == 0) {
+            return raw;
+        }
+        String seed = (deviceSeed == null || deviceSeed.trim().isEmpty()) ? "default-mg" : deviceSeed.trim();
+        byte[] out = java.util.Arrays.copyOf(raw, raw.length);
+        byte[] siid = java.util.UUID.nameUUIDFromBytes((seed + ":mg:siid").getBytes(StandardCharsets.UTF_8))
+            .toString().toUpperCase(java.util.Locale.ROOT).getBytes(StandardCharsets.US_ASCII);
+        byte[] bid = java.util.UUID.nameUUIDFromBytes((seed + ":mg:bid").getBytes(StandardCharsets.UTF_8))
+            .toString().toUpperCase(java.util.Locale.ROOT).getBytes(StandardCharsets.US_ASCII);
+        byte[] cacheUuid = java.util.UUID.nameUUIDFromBytes((seed + ":mg:cacheUuid").getBytes(StandardCharsets.UTF_8))
+            .toString().toUpperCase(java.util.Locale.ROOT).getBytes(StandardCharsets.US_ASCII);
+        byte[] ph;
+        try {
+            java.security.MessageDigest sha1 = java.security.MessageDigest.getInstance("SHA-1");
+            ph = sha1.digest((seed + ":mg:ph").getBytes(StandardCharsets.UTF_8));
+        } catch (Throwable t) {
+            ph = java.util.Arrays.copyOf(MG_DEFAULT_PH, MG_DEFAULT_PH.length);
+        }
+        replaceBytesInPlace(out, MG_DEFAULT_SIID, siid);
+        replaceBytesInPlace(out, MG_DEFAULT_BID, bid);
+        replaceBytesInPlace(out, MG_DEFAULT_CACHE_UUID, cacheUuid);
+        replaceBytesInPlace(out, MG_DEFAULT_PH, ph);
+        return out;
+    }
+
+    private static int replaceBytesInPlace(byte[] buf, byte[] target, byte[] replacement) {
+        if (buf == null || target == null || replacement == null
+            || target.length == 0 || target.length != replacement.length || buf.length < target.length) {
+            return 0;
+        }
+        int hits = 0;
+        int limit = buf.length - target.length;
+        for (int i = 0; i <= limit; i++) {
+            boolean match = true;
+            for (int j = 0; j < target.length; j++) {
+                if (buf[i + j] != target[j]) {
+                    match = false;
+                    break;
+                }
+            }
+            if (match) {
+                System.arraycopy(replacement, 0, buf, i, replacement.length);
+                hits++;
+                i += target.length - 1;
+            }
+        }
+        return hits;
+    }
+
+    /**
+     * 把 ms-baseline/MobileGestalt.plist（iPhone13,2 / iOS 16.1.1 画像，按当前设备种子派生 SIID/PH/BID/CacheUUID）
+     * 写入虚拟 FS 的 /var 与 /private/var 双路径，供 SDK sec6 6.39/6.19-21/6.2000 与 sec10.11 s107 采集读取。
      */
     private void seedMobileGestaltPlist(File root) {
         byte[] bytes;
@@ -6787,6 +6887,17 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             log.warn("[UNIDBG-TRACE][Engine#{}][MG-SEED] read failed: {}", engineId, t.toString());
             return;
         }
+        String mgSeed = System.getProperty("dtrait.deviceId");
+        if (mgSeed == null || mgSeed.trim().isEmpty()) {
+            mgSeed = System.getProperty("dtrait.idfv");
+        }
+        if (mgSeed == null || mgSeed.trim().isEmpty()) {
+            mgSeed = currentDeviceId();
+        }
+        if (mgSeed == null || mgSeed.trim().isEmpty()) {
+            mgSeed = workDir.getAbsolutePath();
+        }
+        bytes = personalizeMobileGestaltPlist(bytes, mgSeed);
         String relPath = "/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist";
         int written = 0;
         for (String target : new String[]{relPath, "/private" + relPath}) {
@@ -6801,7 +6912,8 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             } catch (Throwable ignored) {
             }
         }
-        log.info("[UNIDBG-TRACE][Engine#{}][MG-SEED] wrote MobileGestalt.plist {}B to {} path(s)", engineId, bytes.length, written);
+        log.info("[UNIDBG-TRACE][Engine#{}][MG-SEED] wrote MobileGestalt.plist {}B to {} path(s) (seed={})",
+            engineId, bytes.length, written, mgSeed);
     }
 
     private static byte[] readAllBytesCompat(java.io.InputStream in) throws java.io.IOException {
@@ -8909,6 +9021,9 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         workerProps.setPreload(false);
         workerProps.setAsync(false);
         workerProps.setOpTimeoutMs(Math.max(45_000L, timeoutMs));
+        if (deviceId != null && !deviceId.trim().isEmpty()) {
+            System.setProperty("dtrait.deviceId", deviceId.trim());
+        }
         if (vendorId != null && !vendorId.trim().isEmpty()) {
             System.setProperty("dtrait.idfv", vendorId.trim().toUpperCase());
         }

@@ -136,4 +136,29 @@ class DeviceTimingTest {
         assertTrue(riText.contains(vendorId), "/ri/report 12.1.1 补丁后应包含大写的 activeVendorId");
         assertFalse(riText.contains("00000000-0000-0000-0000-000000000000"), "/ri/report 12.1.1 旧占位 UUID 应被替换");
     }
+
+    @Test
+    void mobileGestaltPersonalizationIsolatesPerDeviceIdsWithoutBreakingPlist() throws Exception {
+        byte[] raw;
+        try (java.io.InputStream in = getClass().getResourceAsStream("/ms-baseline/MobileGestalt.plist")) {
+            assertNotNull(in, "MobileGestalt.plist 基准资源应存在");
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                bos.write(buf, 0, n);
+            }
+            raw = bos.toByteArray();
+        }
+        byte[] devA = GraceIpaEngine.personalizeMobileGestaltPlist(raw, "device-A-1001");
+        byte[] devB = GraceIpaEngine.personalizeMobileGestaltPlist(raw, "device-B-2002");
+        assertEquals(raw.length, devA.length, "原地等长替换不得改变 bplist 字节长度");
+        assertEquals(raw.length, devB.length);
+        assertEquals("bplist00", new String(devA, 0, 8, StandardCharsets.US_ASCII));
+        assertFalse(Arrays.equals(devA, devB), "不同设备应派生不同的 MobileGestalt 唯一标识");
+        String textA = new String(devA, StandardCharsets.ISO_8859_1);
+        assertFalse(textA.contains("D9445696-AE95-4BE0-BB4D-B25803F49D92"), "静态 SIID 应被替换");
+        assertFalse(textA.contains("79DC07EB-BA41-4D48-9ADF-354B00C8B7C7"), "静态 BID 应被替换");
+        assertFalse(textA.contains("113D1E7E-F608-433D-95CA-D090AD96469D"), "静态 CacheUUID 应被替换");
+    }
 }

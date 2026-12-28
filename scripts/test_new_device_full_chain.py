@@ -168,11 +168,14 @@ def main() -> int:
         env["UNIDBG_MS_FILL_MODE2"] = env.get("UNIDBG_MS_FILL_MODE2", "1")
         env["UNIDBG_MS_FILL_814"] = env.get("UNIDBG_MS_FILL_814", "1")
         vendor_id = str(flow.device.device_info.get("vendor_id") or "").strip().upper()
+        device_id = str(flow.device.device_id or flow.device.device_info.get("device_id") or "").strip()
         cmd = [
             "java",
             "-Xmx2g",
             f"-Dunidbg.ms.seedDir={exported_dir}",
         ]
+        if device_id:
+            cmd.append(f"-Ddtrait.deviceId={device_id}")
         if vendor_id:
             cmd.append(f"-Ddtrait.idfv={vendor_id}")
         cmd.extend([
