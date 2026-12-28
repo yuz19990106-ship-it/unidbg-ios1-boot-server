@@ -131,6 +131,12 @@ def main() -> int:
                     help="Phase-2 签名服 JAR 路径（默认 target/unidbg-boot-server-0.0.1-SNAPSHOT.jar）")
     ap.add_argument("--stats-collect-delay-seconds", type=float, default=None,
                     help="覆盖 stats_collect 服务端 delay_sec（默认读取服务端值，缺省 10s）")
+    ap.add_argument("--cold2-cycle", action="store_true",
+                    help="首问收到 710022002 后执行对齐真机的冷启 #2 刷新周期并复测对话")
+    ap.add_argument("--cold1-min-seconds", type=float, default=75.0,
+                    help="配合 --cold2-cycle：冷启 #1 最小总停留秒数（默认 75s）")
+    ap.add_argument("--cold2-wait-seconds", type=float, default=11.0,
+                    help="配合 --cold2-cycle：冷启 #2 落盘后补等秒数（默认 11s）")
     args = ap.parse_args()
 
     flow = DouBaoFullFlow(
@@ -265,6 +271,9 @@ def main() -> int:
                 mssdk_fresh_seed=args.mssdk_fresh_seed,
                 on_device_ready=_persist_new_device,
                 on_mssdk_ready=_start_per_device_signer if (args.per_device_signer and args.mssdk_relay) else None,
+                cold2_cycle=args.cold2_cycle,
+                cold1_min_seconds=args.cold1_min_seconds,
+                cold2_wait_seconds=args.cold2_wait_seconds,
             )
             step_results = dict(getattr(flow, "step_results", {}) or {})
             report["flow_steps"] = step_results

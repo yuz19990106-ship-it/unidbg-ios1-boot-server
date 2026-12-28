@@ -5742,6 +5742,20 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                                 sf.bytes = upd.getBytes(StandardCharsets.UTF_8);
                                 secChanged = true;
                             }
+                        } else if (f.field == 10 && sf.field == 10) {
+                            String orig = new String(sf.bytes, StandardCharsets.UTF_8);
+                            String upd = patchSec10Field10Json(orig, timing);
+                            if (!upd.equals(orig)) {
+                                sf.bytes = upd.getBytes(StandardCharsets.UTF_8);
+                                secChanged = true;
+                            }
+                        } else if (f.field == 10 && sf.field == 11) {
+                            String orig = new String(sf.bytes, StandardCharsets.UTF_8);
+                            String upd = patchSec10Field11Json(orig);
+                            if (!upd.equals(orig)) {
+                                sf.bytes = upd.getBytes(StandardCharsets.UTF_8);
+                                secChanged = true;
+                            }
                         }
                     }
                     if (secChanged) {
@@ -5754,6 +5768,63 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         } catch (Throwable t) {
             return null;
         }
+    }
+
+    static String patchSec10Field10Json(String orig, DeviceTiming timing) {
+        if (orig == null || orig.isEmpty() || (!orig.contains("\"d26\"") && !orig.contains("\"d27\""))) {
+            return orig;
+        }
+        long upMs = 0L;
+        java.util.regex.Matcher md18 = java.util.regex.Pattern
+            .compile("\"d18\"\\s*:\\s*([0-9]+)")
+            .matcher(orig);
+        if (md18.find()) {
+            try {
+                upMs = Long.parseLong(md18.group(1));
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        if (upMs <= 0L) {
+            long nowMs = System.currentTimeMillis();
+            long bootMs = (timing != null && timing.bootTimeSec > 1_600_000_000L)
+                ? timing.bootTimeSec * 1000L
+                : (nowMs - 3_600_000L);
+            upMs = Math.max(60_000L, nowMs - bootMs);
+        }
+        long d26Us = upMs * 1000L;
+        long d27Us = Math.max(1000L, d26Us - 1000L);
+        String out = replaceEpochMicrosField(orig, "d26", d26Us);
+        out = replaceEpochMicrosField(out, "d27", d27Us);
+        return out;
+    }
+
+    private static String replaceEpochMicrosField(String json, String key, long replacementUs) {
+        java.util.regex.Pattern p = java.util.regex.Pattern
+            .compile("\"" + key + "\"\\s*:\\s*([0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)");
+        java.util.regex.Matcher m = p.matcher(json);
+        if (!m.find()) {
+            return json;
+        }
+        try {
+            double val = Double.parseDouble(m.group(1));
+            if (val < 1.0e14) {
+                return json;
+            }
+        } catch (NumberFormatException e) {
+            return json;
+        }
+        return json.substring(0, m.start(1)) + replacementUs + json.substring(m.end(1));
+    }
+
+    static String patchSec10Field11Json(String orig) {
+        if (orig == null || orig.isEmpty()) {
+            return orig;
+        }
+        String out = orig;
+        out = out.replaceAll("(\"s100\"\\s*:\\s*)1(?=\\s*[,}])", "$10");
+        out = out.replaceAll("(\"s101\"\\s*:\\s*)1(?=\\s*[,}])", "$10");
+        out = out.replaceAll("(\"s102\"\\s*:\\s*)1(?=\\s*[,}])", "$10");
+        return out;
     }
 
     /**

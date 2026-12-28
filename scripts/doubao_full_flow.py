@@ -263,22 +263,31 @@ class DouBaoFullFlow:
         except Exception:
             pass
 
-    def step1_device_register(self) -> bool:
-        """步骤 1/5: 设备注册（16.0.0 api-normal.doubao.com + tt_data=a + 原始密文字节签名）。"""
+    def step1_device_register(self, force_refresh: bool = False) -> bool:
+        """步骤 1/5: 设备注册（16.0.0 api-normal.doubao.com + tt_data=a + 原始密文字节签名）。
+
+        force_refresh=True 时用于冷启 #2：复用已有 device_id/install_id/device_token/klink_egdi，
+        以 is_activated=1 刷新注册态（对齐真机冷启 #2 的 ttinstall 落盘与 needBindDtrait=False）。
+        """
         print("\n" + "=" * 80)
-        print("[步骤 1/5] 设备注册 (/service/2/device_register/)")
+        print(
+            "[步骤 1/5] 设备注册 (/service/2/device_register/)"
+            if not force_refresh
+            else "[冷启 #2] 刷新设备注册 (/service/2/device_register/, is_activated=1)"
+        )
         print("=" * 80)
 
-        if self.device_file and self.device.device_id and self.device.device_token:
+        if not force_refresh and self.device_file and self.device.device_id and self.device.device_token:
             print(f"✓ 复用已有设备文件: device_id={self.device.device_id}, install_id={self.device.install_id}")
             self._is_fresh_device = False
             return True
 
-        # 全新冷注册：标记 x-ss-cookie 早期阶段（注册响应即下发 odin_tt 时，
-        # log_settings/app_alert_check/batch#1 仍走 install_id; odin_tt_v2; ttreq）。
-        self.device.xss_early_stage = True
-        self.device.device_info["xss_early_stage"] = True
-        self._is_fresh_device = True
+        if not force_refresh:
+            # 全新冷注册：标记 x-ss-cookie 早期阶段（注册响应即下发 odin_tt 时，
+            # log_settings/app_alert_check/batch#1 仍走 install_id; odin_tt_v2; ttreq）。
+            self.device.xss_early_stage = True
+            self.device.device_info["xss_early_stage"] = True
+            self._is_fresh_device = True
 
         info = self.device.device_info
         user_agent = (
@@ -347,7 +356,7 @@ class DouBaoFullFlow:
         resp = self.device.call_api(
             method="POST",
             url="/service/2/device_register/",
-            params={"tt_data": "a", "is_activated": "0"},
+            params={"tt_data": "a", "is_activated": "1" if force_refresh else "0"},
             body=body,
             need_tc_encrypt=True,
             device_register=True,
@@ -1870,6 +1879,57 @@ class DouBaoFullFlow:
         self.last_sse_result = result
         return result
 
+    def step_cold2_restart_cycle(
+        self,
+        cold1_started_at: float,
+        cold1_min_seconds: float = 75.0,
+        cold2_wait_seconds: float = 11.0,
+        encrypted_dtrait: Optional[str] = None,
+        mssdk_live_relay: bool = False,
+    ) -> bool:
+        """模拟真机冷启 #2（对齐 fast-extract-doubao-guests.py 25/25 PASS 时序）。
+
+        真机在冷启 #1 首问收到 710022002 后会继续停留（总冷启 #1 ~82s），随后杀掉重开进入冷启 #2：
+        刷新 stats_collect fetch_config、is_activated=1 二次 device_register、app_log launch、
+        settings/alice launch 及可选二次 mssdk 上报，再补等 cold2_wait_seconds。
+        """
+        elapsed_c1 = time.time() - float(cold1_started_at or 0.0)
+        rem_c1 = float(cold1_min_seconds) - elapsed_c1
+        if rem_c1 > 0:
+            print(f"\n  ⏳ [冷启 #1 尾声] 当前已运行 {elapsed_c1:.1f}s，补等 {rem_c1:.1f}s 对齐真机冷启 #1 窗口...")
+            time.sleep(rem_c1)
+
+        print("\n" + "=" * 80)
+        print("[冷启 #2] 二次冷启动刷新（fetch_config -> device_register(activated=1) -> app_log -> alice）")
+        print("=" * 80)
+        self.step_stats_collect_fetch_config()
+        time.sleep(0.3)
+        ok_reg = self.step1_device_register(force_refresh=True)
+        time.sleep(0.5)
+        self.step_log_settings_and_alert()
+        time.sleep(0.3)
+        self.step_app_log_batch1()
+        time.sleep(0.5)
+        if mssdk_live_relay:
+            self.step_mssdk_report_and_token(
+                scene="cold_start",
+                live_relay=True,
+                fresh_seed=False,
+            )
+            time.sleep(0.5)
+        self.step2_settings_and_risk_config()
+        time.sleep(0.5)
+        ok_alice = self.step3_alice_launch_modules()
+        time.sleep(0.5)
+        self.step_post_launch_app_log_batch()
+        if encrypted_dtrait:
+            time.sleep(0.5)
+            self.step_stats_collect_second(encrypted_dtrait)
+        if cold2_wait_seconds > 0:
+            print(f"\n  ⏳ [冷启 #2] 等待 {cold2_wait_seconds:.1f}s 对齐真机落盘补刷窗口...")
+            time.sleep(cold2_wait_seconds)
+        return bool(ok_reg and ok_alice)
+
     def run_full_flow(
         self,
         message: str = "你好",
@@ -1881,18 +1941,22 @@ class DouBaoFullFlow:
         export_iphonems_dir: Optional[str] = None,
         on_device_ready: Optional[Any] = None,
         on_mssdk_ready: Optional[Any] = None,
+        cold2_cycle: bool = False,
+        cold1_min_seconds: float = 75.0,
+        cold2_wait_seconds: float = 11.0,
     ) -> bool:
         """运行完整端到端流程（唯一编排入口，真机 16.3.0 冷启动时序）。
 
         stats_collect #1(fetch_config) → device_register(含 get_client_cert/get_sec_ts/account/info/v2)
         → log_settings/app_alert_check → dtrait → app_log #1 → mssdk /sdi/get_token + /ri/report
         → settings/risk + alice/*/launch → app_log #2 → (等待 delay_sec) stats_collect #2
-        → preload → chat/completion。
+        → preload → chat/completion（可选 cold2_cycle 在首问 710022002 后执行冷启 #2 并复测对话）。
         """
         print("=" * 80)
         print("豆包 16.0.0 全链路流程：首次打开 -> 对话结束")
         print("=" * 80)
         self.step_results = {}
+        cold1_started_at = time.time()
 
         # a. stats_collect 第一段（fetch_config）：真机最早发出，早于 device_register
         ok = self.step_stats_collect_fetch_config()
@@ -2002,6 +2066,23 @@ class DouBaoFullFlow:
             sinr_wait_seconds=sinr_wait_seconds,
             retry_chat_delay=retry_chat_delay,
         )
+        if cold2_cycle and result.error and "710022002" in str(result.error):
+            ok_c2 = self.step_cold2_restart_cycle(
+                cold1_started_at=cold1_started_at,
+                cold1_min_seconds=cold1_min_seconds,
+                cold2_wait_seconds=cold2_wait_seconds,
+                encrypted_dtrait=encrypted_dtrait,
+                mssdk_live_relay=mssdk_live_relay,
+            )
+            self.step_results["cold2_restart"] = bool(ok_c2)
+            self.step4_preload_user_and_creativity()
+            time.sleep(0.5)
+            result = self.step5_chat_lifecycle(
+                message=message,
+                close_after=close_after,
+                sinr_wait_seconds=0.0,
+                retry_chat_delay=retry_chat_delay,
+            )
         self.step_results["chat"] = result.error is None
         return result.error is None
 

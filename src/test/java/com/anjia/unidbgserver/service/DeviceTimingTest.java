@@ -161,4 +161,24 @@ class DeviceTimingTest {
         assertFalse(textA.contains("79DC07EB-BA41-4D48-9ADF-354B00C8B7C7"), "静态 BID 应被替换");
         assertFalse(textA.contains("113D1E7E-F608-433D-95CA-D090AD96469D"), "静态 CacheUUID 应被替换");
     }
+
+    @Test
+    void sec10PatchNormalizesD26D27AndS100ToS102() throws Exception {
+        String s10 = "{\"d14\":1797988212,\"d18\":449331550,\"d26\":1.798437537204e+15,\"d27\":1.798437537203e+15,\"d28\":\"no_switch\"}";
+        String fixed10 = GraceIpaEngine.patchSec10Field10Json(s10, null);
+        assertTrue(fixed10.contains("\"d26\":449331550000"), "d26 应由 epoch 微秒对齐为 d18 同源相对微秒: " + fixed10);
+        assertTrue(fixed10.contains("\"d27\":449331549000"), "d27 应由 epoch 微秒对齐为 d26-1000us: " + fixed10);
+        assertFalse(fixed10.contains("e+15"), "不应再残留 epoch 科学计数法微秒: " + fixed10);
+
+        String alreadyRelative = "{\"d18\":449331550,\"d26\":449331550123,\"d27\":449331549123}";
+        assertEquals(alreadyRelative, GraceIpaEngine.patchSec10Field10Json(alreadyRelative, null),
+            "已是相对微秒的 d26/d27 不应被改写");
+
+        String s11 = "{\"s0\":\"99745130\",\"s100\":1,\"s101\":1,\"s102\":1,\"s103\":0,\"s105\":0,\"s107\":\"6A61C5FC-0134-3F95-BA92-891DA4906538\"}";
+        String fixed11 = GraceIpaEngine.patchSec10Field11Json(s11);
+        assertTrue(fixed11.contains("\"s100\":0"), "s100 应归一化为 0: " + fixed11);
+        assertTrue(fixed11.contains("\"s101\":0"), "s101 应归一化为 0: " + fixed11);
+        assertTrue(fixed11.contains("\"s102\":0"), "s102 应归一化为 0: " + fixed11);
+        assertTrue(fixed11.contains("\"s107\":\"6A61C5FC-0134-3F95-BA92-891DA4906538\""), "s107 不应受影响");
+    }
 }
