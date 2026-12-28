@@ -181,4 +181,32 @@ class DeviceTimingTest {
         assertTrue(fixed11.contains("\"s102\":0"), "s102 应归一化为 0: " + fixed11);
         assertTrue(fixed11.contains("\"s107\":\"6A61C5FC-0134-3F95-BA92-891DA4906538\""), "s107 不应受影响");
     }
+
+    @Test
+    void f4Sec8AndSec10TimestampAndObjcPathPatchingNormalizesFreshContainerClocks() {
+        long nowSec = System.currentTimeMillis() / 1000L;
+        long histInstallSec = 1754714764L;
+
+        String sec85 = "{\"a\":" + nowSec + ",\"m\":" + nowSec + ",\"c\":" + nowSec + ",\"b\":" + nowSec + "}";
+        String fixed85 = GraceIpaEngine.patchSec8Field5Json(sec85, histInstallSec);
+        assertTrue(fixed85.contains("\"a\":" + nowSec), "atime 应保持当前访问时间: " + fixed85);
+        assertTrue(fixed85.contains("\"m\":" + histInstallSec), "mtime 应归一化为历史安装时间: " + fixed85);
+        assertTrue(fixed85.contains("\"c\":" + histInstallSec), "ctime 应归一化为历史安装时间: " + fixed85);
+        assertTrue(fixed85.contains("\"b\":" + histInstallSec), "birthtime 应归一化为历史安装时间: " + fixed85);
+
+        String s11 = "{\"s100\":1,\"s111\":\"" + nowSec + "\",\"s112\":0}";
+        String fixed11 = GraceIpaEngine.patchSec10Field11Json(s11, histInstallSec);
+        assertTrue(fixed11.contains("\"s100\":0"), "s100 应归一化为 0");
+        assertTrue(fixed11.contains("\"s111\":\"" + histInstallSec + "\""), "s111 应由当前秒归一化为历史安装时间: " + fixed11);
+
+        String s12 = "{\"a103\":\"1796297688|1796297688|1796297688\",\"a104\":\"1796297689|1796297689|1796297689\",\"a105\":\""
+            + nowSec + "|" + nowSec + "|" + nowSec + "\"}";
+        String fixed12 = GraceIpaEngine.patchSec10Field12Json(s12, histInstallSec);
+        assertTrue(fixed12.contains("\"a103\":\"" + histInstallSec + "|" + histInstallSec + "|" + histInstallSec + "\""), fixed12);
+        assertTrue(fixed12.contains("\"a105\":\"" + (histInstallSec + 2L) + "|" + (histInstallSec + 2L) + "|" + (histInstallSec + 2L) + "\""), fixed12);
+
+        String s101 = "{\"2003\":{\"oc\":[\"\",\"/usr/lib/libobjc.A.dylib\",\"\"]}}";
+        String fixed101 = GraceIpaEngine.patchSec10Field1Json(s101);
+        assertFalse(fixed101.contains("/usr/lib/libobjc.A.dylib"), "不应暴露 unidbg override libobjc 路径: " + fixed101);
+    }
 }

@@ -1837,10 +1837,33 @@ class DouBaoFullFlow:
                 },
             ),
             ("/creativity/new_user_landing", {}),
+            ("/notice/user_client_state", {"conn_status_code": 1}),
+            (
+                "/im/message/send_rate_limit",
+                {
+                    "sequence_id": str(uuid.uuid4()).upper(),
+                    "cmd": 2260,
+                    "version": "1",
+                    "uplink_body": {"check_message_send_rate_limit_uplink_body": {}},
+                    "channel": 2,
+                },
+            ),
         ]
         for path, payload in preload_calls:
             resp = self.device.call_api(method="POST", url=path, body=payload)
-            print(f"  {'✓' if resp.status_code == 200 else '⚠️'} {path} -> HTTP {resp.status_code}")
+            extra = ""
+            if path == "/im/message/send_rate_limit" and resp.status_code == 200:
+                try:
+                    rl = (
+                        resp.json()
+                        .get("downlink_body", {})
+                        .get("check_message_send_rate_limit_downlink_body", {})
+                    )
+                    if rl:
+                        extra = f" is_limit={rl.get('is_limit')} limit_time={rl.get('limit_time')}"
+                except Exception:
+                    pass
+            print(f"  {'✓' if resp.status_code == 200 else '⚠️'} {path} -> HTTP {resp.status_code}{extra}")
         return True
 
     def step5_chat_lifecycle(

@@ -5600,6 +5600,11 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         boolean changed = false;
         java.util.Set<Integer> present = new java.util.HashSet<>();
         for (PbField c : inner) {
+            if (c.wire == 0 && (c.field == 107 || c.field == 108)
+                && Long.compareUnsigned(c.varint, 0xFFFF_FFFF_0000_0000L) >= 0) {
+                c.varint = zigzagEncode(-999999L);
+                changed = true;
+            }
             Object v = subs.get(c.field);
             if (v == null) continue;
             present.add(c.field);
@@ -5697,17 +5702,29 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                     boolean secChanged = false;
                     for (PbField sf : secFields) {
                         if (sf.wire != 2 || sf.bytes == null || sf.bytes.length == 0) continue;
-                        if ((f.field == 8 && (sf.field == 47 || sf.field == 61))
+                        if (f.field == 8 && sf.field == 5) {
+                            String orig = new String(sf.bytes, StandardCharsets.UTF_8);
+                            String upd = patchSec8Field5Json(orig, appInstallSec);
+                            if (!upd.equals(orig)) {
+                                sf.bytes = upd.getBytes(StandardCharsets.UTF_8);
+                                secChanged = true;
+                            }
+                        } else if ((f.field == 8 && (sf.field == 47 || sf.field == 61))
                             || (f.field == 10 && sf.field == 12)) {
                             String orig = new String(sf.bytes, StandardCharsets.UTF_8);
                             String upd = orig
                                 .replace("ED4E0DC9-902A-3666-8199-9E461B89C35A", perBundleUuid)
                                 .replace("B4947DAE-CF0F-32D8-8142-40E7F97FE5DC", perContainerUuid);
                             if (f.field == 10 && sf.field == 12) {
-                                upd = upd
-                                    .replace("1796297688", Long.toString(appInstallSec))
-                                    .replace("1796297689", Long.toString(appInstallSec + 1L));
+                                upd = patchSec10Field12Json(upd, appInstallSec);
                             }
+                            if (!upd.equals(orig)) {
+                                sf.bytes = upd.getBytes(StandardCharsets.UTF_8);
+                                secChanged = true;
+                            }
+                        } else if (f.field == 10 && sf.field == 1) {
+                            String orig = new String(sf.bytes, StandardCharsets.UTF_8);
+                            String upd = patchSec10Field1Json(orig);
                             if (!upd.equals(orig)) {
                                 sf.bytes = upd.getBytes(StandardCharsets.UTF_8);
                                 secChanged = true;
@@ -5721,7 +5738,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                             }
                         } else if (f.field == 10 && sf.field == 11) {
                             String orig = new String(sf.bytes, StandardCharsets.UTF_8);
-                            String upd = patchSec10Field11Json(orig);
+                            String upd = patchSec10Field11Json(orig, appInstallSec);
                             if (!upd.equals(orig)) {
                                 sf.bytes = upd.getBytes(StandardCharsets.UTF_8);
                                 secChanged = true;
@@ -5787,6 +5804,10 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
     }
 
     static String patchSec10Field11Json(String orig) {
+        return patchSec10Field11Json(orig, 0L);
+    }
+
+    static String patchSec10Field11Json(String orig, long appInstallSec) {
         if (orig == null || orig.isEmpty()) {
             return orig;
         }
@@ -5794,7 +5815,77 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         out = out.replaceAll("(\"s100\"\\s*:\\s*)1(?=\\s*[,}])", "$10");
         out = out.replaceAll("(\"s101\"\\s*:\\s*)1(?=\\s*[,}])", "$10");
         out = out.replaceAll("(\"s102\"\\s*:\\s*)1(?=\\s*[,}])", "$10");
+        if (appInstallSec > 1_600_000_000L) {
+            long nowSec = System.currentTimeMillis() / 1000L;
+            java.util.regex.Matcher ms111 = java.util.regex.Pattern
+                .compile("\"s111\"\\s*:\\s*\"([0-9]{9,12})\"")
+                .matcher(out);
+            if (ms111.find()) {
+                try {
+                    long cur = Long.parseLong(ms111.group(1));
+                    if (Math.abs(nowSec - cur) <= 600L) {
+                        out = out.substring(0, ms111.start(1)) + appInstallSec + out.substring(ms111.end(1));
+                    }
+                } catch (NumberFormatException ignored) {
+                }
+            }
+        }
         return out;
+    }
+
+    static String patchSec8Field5Json(String orig, long appInstallSec) {
+        if (orig == null || orig.isEmpty() || appInstallSec <= 1_600_000_000L) {
+            return orig;
+        }
+        long nowSec = System.currentTimeMillis() / 1000L;
+        String out = orig;
+        for (String key : new String[]{"m", "c", "b"}) {
+            java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("\"" + key + "\"\\s*:\\s*([0-9]{9,12})")
+                .matcher(out);
+            if (m.find()) {
+                try {
+                    long cur = Long.parseLong(m.group(1));
+                    if (Math.abs(nowSec - cur) <= 600L) {
+                        out = out.substring(0, m.start(1)) + appInstallSec + out.substring(m.end(1));
+                    }
+                } catch (NumberFormatException ignored) {
+                }
+            }
+        }
+        return out;
+    }
+
+    static String patchSec10Field12Json(String orig, long appInstallSec) {
+        if (orig == null || orig.isEmpty() || appInstallSec <= 1_600_000_000L) {
+            return orig;
+        }
+        String out = orig
+            .replace("1796297688", Long.toString(appInstallSec))
+            .replace("1796297689", Long.toString(appInstallSec + 1L));
+        long nowSec = System.currentTimeMillis() / 1000L;
+        java.util.regex.Matcher m = java.util.regex.Pattern
+            .compile("\"a105\"\\s*:\\s*\"([0-9]{9,12})\\|([0-9]{9,12})\\|([0-9]{9,12})\"")
+            .matcher(out);
+        if (m.find()) {
+            try {
+                long t1 = Long.parseLong(m.group(1));
+                if (Math.abs(nowSec - t1) <= 600L) {
+                    long hist = appInstallSec + 2L;
+                    String rep = hist + "|" + hist + "|" + hist;
+                    out = out.substring(0, m.start(1)) + rep + out.substring(m.end(3));
+                }
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        return out;
+    }
+
+    static String patchSec10Field1Json(String orig) {
+        if (orig == null || orig.isEmpty()) {
+            return orig;
+        }
+        return orig.replace("\"/usr/lib/libobjc.A.dylib\"", "\"\"");
     }
 
     /**
@@ -5883,6 +5974,12 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
 
         // 1.50 — 应用标识后缀 ".sb-<8位小写hex>"
         all.put(50, ".sb-" + sha384HexUpper(base + ":50").substring(0, 8).toLowerCase());
+
+        // 1.125 — App 安装毫秒时间戳（与 10.12 同源，替换跨设备静态 IPA 构建时间 1796297688000）
+        long appInstallSec = (timing != null && timing.sysInstallSec > 1_600_000_000L)
+            ? (timing.sysInstallSec + 120L)
+            : (nowSec - 86400L * 30L);
+        all.put(125, appInstallSec * 1000L);
 
         return all;
     }

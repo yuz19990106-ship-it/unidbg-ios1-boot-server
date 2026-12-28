@@ -1507,6 +1507,36 @@ class DouBaoV16FlowTest(unittest.TestCase):
             "11223344-5566-7788-99AA-BBCCDDEEFF00",
         )
 
+    def test_step4_preload_calls_client_state_and_send_rate_limit(self):
+        flow = DouBaoFullFlow(allow_static_stats_collect_frame=False)
+        calls = []
+
+        def fake_call_api(method="POST", url="", body=None, **kwargs):
+            calls.append((method, url, body))
+            if url == "/im/message/send_rate_limit":
+                return FakeResponse(200, {
+                    "cmd": 2260,
+                    "downlink_body": {
+                        "check_message_send_rate_limit_downlink_body": {
+                            "is_limit": False,
+                            "limit_time": 0,
+                        }
+                    },
+                })
+            return FakeResponse(200, {"BaseResp": {"StatusCode": 0}})
+
+        flow.device.call_api = fake_call_api
+        self.assertTrue(flow.step4_preload_user_and_creativity())
+        urls = [u for _, u, _ in calls]
+        self.assertIn("/notice/user_client_state", urls)
+        self.assertIn("/im/message/send_rate_limit", urls)
+        cs_body = [b for _, u, b in calls if u == "/notice/user_client_state"][0]
+        self.assertEqual(cs_body, {"conn_status_code": 1})
+        rl_body = [b for _, u, b in calls if u == "/im/message/send_rate_limit"][0]
+        self.assertEqual(rl_body["cmd"], 2260)
+        self.assertEqual(rl_body["channel"], 2)
+        self.assertIn("check_message_send_rate_limit_uplink_body", rl_body["uplink_body"])
+
 
 if __name__ == "__main__":
     unittest.main()
