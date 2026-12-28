@@ -209,4 +209,19 @@ class DeviceTimingTest {
         String fixed101 = GraceIpaEngine.patchSec10Field1Json(s101);
         assertFalse(fixed101.contains("/usr/lib/libobjc.A.dylib"), "不应暴露 unidbg override libobjc 路径: " + fixed101);
     }
+
+    @Test
+    void darwinArm64KinfoProcHasStandardLayoutAndNoTracedFlag() {
+        byte[] kp = GraceIpaEngine.buildDarwinArm64KinfoProc(1721, 1798450000L, 123456, "Grace");
+        assertEquals(648, kp.length);
+        java.nio.ByteBuffer bb = java.nio.ByteBuffer.wrap(kp).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        assertEquals(1798450000L, bb.getLong(0x00));
+        assertEquals(123456, bb.getInt(0x08));
+        int pFlag = bb.getInt(0x20);
+        assertEquals(0, pFlag & 0x800, "p_flag 不应包含 P_TRACED(0x800)");
+        assertEquals(1721, bb.getInt(0x28));
+        assertEquals("Grace", new String(kp, 0xf3, 5, StandardCharsets.US_ASCII));
+        assertEquals(501, bb.getInt(0x1c8));
+        assertEquals(1, bb.getInt(0x230));
+    }
 }

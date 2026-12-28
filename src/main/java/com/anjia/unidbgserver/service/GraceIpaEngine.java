@@ -1141,10 +1141,12 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                                                     } catch (Throwable ignored) {
                                                     }
                                                 }
-                                                // CTL_KERN(1) string keys: osrelease(2), hostname(10), osversion(65), osproductversion(9001), bootsessionuuid(9002)
-                                                if (mib0 == 1 && (mib1 == 2 || mib1 == 10 || mib1 == 65 || mib1 == 9001 || mib1 == 9002)) {
+                                                // CTL_KERN(1) string keys: ostype(1), osrelease(2), version(4), hostname(10), osversion(65), osproductversion(9001), bootsessionuuid(9002)
+                                                if (mib0 == 1 && (mib1 == 1 || mib1 == 2 || mib1 == 4 || mib1 == 10 || mib1 == 65 || mib1 == 9001 || mib1 == 9002)) {
                                                     String kernStr;
-                                                    if (mib1 == 2) kernStr = osRelease;
+                                                    if (mib1 == 1) kernStr = "Darwin";
+                                                    else if (mib1 == 2) kernStr = osRelease;
+                                                    else if (mib1 == 4) kernStr = "Darwin Kernel Version 22.1.0: Thu Oct 6 19:32:38 PDT 2022; root:xnu-8792.42.7~1/RELEASE_ARM64_T8101";
                                                     else if (mib1 == 10) kernStr = hostname;
                                                     else if (mib1 == 65) kernStr = osBuild;
                                                     else if (mib1 == 9001) kernStr = osVersion;
@@ -1157,6 +1159,38 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                                                             oldp.write(0, bytes, 0, n);
                                                         }
                                                         oldlenp.setLong(0, bytes.length);
+                                                    }
+                                                    backend.reg_write(Arm64Const.UC_ARM64_REG_X0, 0);
+                                                    long nzcv = backend.reg_read(Arm64Const.UC_ARM64_REG_NZCV).longValue();
+                                                    backend.reg_write(Arm64Const.UC_ARM64_REG_NZCV, nzcv & ~(1L << 29));
+                                                    return;
+                                                }
+                                                // CTL_KERN(1), KERN_PROC(14), KERN_PROC_PID(1), pid -> standard 648B ARM64 kinfo_proc
+                                                if (mib0 == 1 && mib1 == 14 && namelen >= 4 && namePtr.getInt(8) == 1) {
+                                                    int reqPid = namePtr.getInt(12);
+                                                    long procStartSec = Math.max(1_600_000_000L, (System.currentTimeMillis() / 1000L) - 5L);
+                                                    byte[] kinfo = buildDarwinArm64KinfoProc(reqPid, procStartSec, 123456, "Grace");
+                                                    if (oldlenp != null) {
+                                                        long cap = oldlenp.getLong(0);
+                                                        if (oldp != null && cap > 0) {
+                                                            int n = (int) Math.min(cap, kinfo.length);
+                                                            oldp.write(0, kinfo, 0, n);
+                                                        }
+                                                        oldlenp.setLong(0, kinfo.length);
+                                                    }
+                                                    backend.reg_write(Arm64Const.UC_ARM64_REG_X0, 0);
+                                                    long nzcv = backend.reg_read(Arm64Const.UC_ARM64_REG_NZCV).longValue();
+                                                    backend.reg_write(Arm64Const.UC_ARM64_REG_NZCV, nzcv & ~(1L << 29));
+                                                    return;
+                                                }
+                                                // CTL_KERN(1), KERN_USRSTACK64(59) -> 64-bit user stack top
+                                                if (mib0 == 1 && mib1 == 59) {
+                                                    if (oldlenp != null) {
+                                                        long cap = oldlenp.getLong(0);
+                                                        if (oldp != null && cap >= 8) {
+                                                            oldp.setLong(0, 0x16fdff000L);
+                                                        }
+                                                        oldlenp.setLong(0, 8L);
                                                     }
                                                     backend.reg_write(Arm64Const.UC_ARM64_REG_X0, 0);
                                                     long nzcv = backend.reg_read(Arm64Const.UC_ARM64_REG_NZCV).longValue();
@@ -5886,6 +5920,28 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             return orig;
         }
         return orig.replace("\"/usr/lib/libobjc.A.dylib\"", "\"\"");
+    }
+
+    /**
+     * 构造标准 Darwin ARM64 648 字节 struct kinfo_proc（用于 CTL_KERN/KERN_PROC/KERN_PROC_PID）。
+     * p_flag 不含 P_TRACED(0x800)，填真实进程名、启动时间、PID 与父进程 launchd(1)。
+     */
+    static byte[] buildDarwinArm64KinfoProc(int pid, long startSec, int startUsec, String procName) {
+        byte[] buf = new byte[648];
+        java.nio.ByteBuffer bb = java.nio.ByteBuffer.wrap(buf).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        bb.putLong(0x00, startSec);
+        bb.putInt(0x08, startUsec);
+        bb.putInt(0x20, 0x00004004); // P_LP64 | P_CONTROLT (no P_TRACED)
+        buf[0x24] = 2;               // SRUN
+        bb.putInt(0x28, pid);
+        if (procName != null && !procName.isEmpty()) {
+            byte[] nb = procName.getBytes(StandardCharsets.US_ASCII);
+            int n = Math.min(nb.length, 16);
+            System.arraycopy(nb, 0, buf, 0xf3, n);
+        }
+        bb.putInt(0x1c8, 501); // mobile uid
+        bb.putInt(0x230, 1);   // e_ppid = launchd
+        return buf;
     }
 
     /**
