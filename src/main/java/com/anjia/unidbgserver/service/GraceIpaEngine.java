@@ -1128,6 +1128,36 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                                             backend.reg_write(Arm64Const.UC_ARM64_REG_NZCV, nzcv & ~(1L << 29));
                                             return;
                                         }
+                                        // SYS_bind(104): unidbg ARM64SyscallHandler 未实现 bind，标准 BSD 行为下非特权端口/0 端口返回 0，
+                                        // 特权端口 (<1024) 返回 EACCES(13)。
+                                        if (nr == 104) {
+                                            int bindErr = 0;
+                                            try {
+                                                UnidbgPointer sa = ctx.getPointerArg(argBase + 1);
+                                                int saLen = ctx.getIntArg(argBase + 2);
+                                                if (sa != null && saLen >= 4) {
+                                                    int family = sa.getByte(1) & 0xFF;
+                                                    if (family == 2 || family == 30) { // AF_INET / AF_INET6
+                                                        int port = ((sa.getByte(2) & 0xFF) << 8) | (sa.getByte(3) & 0xFF);
+                                                        if (port > 0 && port < 1024) {
+                                                            bindErr = 13; // EACCES
+                                                        }
+                                                    }
+                                                }
+                                            } catch (Throwable ignored) {
+                                            }
+                                            if (bindErr == 0) {
+                                                backend.reg_write(Arm64Const.UC_ARM64_REG_X0, 0);
+                                                long nzcv = backend.reg_read(Arm64Const.UC_ARM64_REG_NZCV).longValue();
+                                                backend.reg_write(Arm64Const.UC_ARM64_REG_NZCV, nzcv & ~(1L << 29));
+                                            } else {
+                                                getMemory().setErrno(bindErr);
+                                                backend.reg_write(Arm64Const.UC_ARM64_REG_X0, bindErr);
+                                                long nzcv = backend.reg_read(Arm64Const.UC_ARM64_REG_NZCV).longValue();
+                                                backend.reg_write(Arm64Const.UC_ARM64_REG_NZCV, nzcv | (1L << 29));
+                                            }
+                                            return;
+                                        }
                                         // Indirect SYS_fstat64(339): MetaSec 大量以 syscall(339, fd, &st) 采集文件元信息，
                                         // unidbg handleIndirect 未实现 case 339；复用父类 fstat(emu, fd, stBuf) 并重写 APFS inode。
                                         if (argBase == 1 && nr == 339) {
@@ -4614,6 +4644,24 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                 NSString osVerDesc = objc.newString("Version " + System.getProperty("dtrait.osVersion", "16.1.1")
                     + " (Build " + System.getProperty("dtrait.buildVersion", "20B101") + ")");
                 Symbol piReplace = libobjc.findSymbolByName("_class_replaceMethod");
+                if (piReplace != null) {
+                    // physicalMemory -> 4GB (hw.memsize 对齐), processorCount / activeProcessorCount -> 6
+                    UnidbgPointer physMemImp = emu.getSvcMemory().allocate(24, "procinfo_phys_mem");
+                    physMemImp.setInt(0, 0x58000040); // ldr x0, [pc, #8]
+                    physMemImp.setInt(4, 0xd65f03c0); // ret
+                    physMemImp.setLong(8, 4076863488L);
+                    UnidbgPointer cpuCntImp = emu.getSvcMemory().allocate(16, "procinfo_cpu_cnt");
+                    cpuCntImp.setInt(0, 0xd28000c0); // mov x0, #6
+                    cpuCntImp.setInt(4, 0xd65f03c0); // ret
+                    com.github.unidbg.memory.MemoryBlock piUlongTypes = emu.getMemory().malloc(16, true);
+                    piUlongTypes.getPointer().setString(0, "Q16@0:8");
+                    piReplace.call(emu, procInfoCls.getPointer(),
+                        objc.registerName("physicalMemory"), physMemImp, piUlongTypes.getPointer());
+                    piReplace.call(emu, procInfoCls.getPointer(),
+                        objc.registerName("processorCount"), cpuCntImp, piUlongTypes.getPointer());
+                    piReplace.call(emu, procInfoCls.getPointer(),
+                        objc.registerName("activeProcessorCount"), cpuCntImp, piUlongTypes.getPointer());
+                }
                 if (osVerDesc != null && piReplace != null) {
                     long descPeer = UnidbgPointer.nativeValue(osVerDesc.getPointer());
                     if (cfRetain != null) {
