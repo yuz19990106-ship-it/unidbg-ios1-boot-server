@@ -1683,6 +1683,84 @@ class DouBaoV16FlowTest(unittest.TestCase):
         self.assertTrue(captured_mssdk.get("live_relay"))
         self.assertFalse(captured_mssdk.get("fresh_seed"))
 
+    def test_report_dtrait_sinr_refreshes_stale_cached_badger_signal(self):
+        import time
+        import urllib.parse
+        import doubao_chat_complete as chat_mod
+
+        now_ms = int(time.time() * 1000)
+        stale_signal = now_ms - 3_600_000  # 1 小时前，已过期
+        fresh_signal = now_ms
+        dev = DouBaoDevice(device_info={
+            "device_id": "1001",
+            "install_id": "2002",
+            "dtrait_pk1": "PK1",
+            "dtrait_pk2": "PK2",
+            "badger_payload_data": "STALE_PAYLOAD==",
+            "badger_signal": stale_signal,
+            "badger_sec_ts": "#sec_ts",
+        })
+        chat = DouBaoChat(dev)
+        chat.align_badger_fts = False
+        posted = {}
+
+        def fake_call_api(method, url, **kwargs):
+            posted.update(method=method, url=url, **kwargs)
+            return FakeResponse(200, {"data": {"error_code": 0}, "message": "success"})
+
+        chat.device.call_api = fake_call_api
+        with patch.object(
+            chat_mod.requests,
+            "post",
+            return_value=FakeResponse(200, {"badger_payload_data": "FRESH_PAYLOAD==", "signal": str(fresh_signal)}),
+        ) as mock_gen:
+            self.assertTrue(chat.report_dtrait_sinr())
+        mock_gen.assert_called_once()
+        form = urllib.parse.parse_qs(posted["body"])
+        self.assertEqual(form["badger_payload_data"], ["FRESH_PAYLOAD=="])
+        self.assertEqual(form["badger_signal"], [str(fresh_signal)])
+        self.assertEqual(dev.device_info["badger_payload_data"], "FRESH_PAYLOAD==")
+        self.assertEqual(dev.device_info["badger_signal"], fresh_signal)
+
+        # 未过期的缓存直接复用，不重复请求签名服
+        with patch.object(chat_mod.requests, "post", side_effect=AssertionError("新鲜缓存不应重复生成")):
+            self.assertTrue(chat.report_dtrait_sinr())
+
+    def test_bind_dtrait_service_checks_json_message_and_forwards_headers_and_version(self):
+        flow = DouBaoFullFlow(allow_static_stats_collect_frame=False)
+        flow.device.device_id = "1001"
+        flow.device.dtrait_pk1 = "PK1"
+        flow.device.dtrait_pk2 = "PK2"
+        flow.device.device_info["dtrait_version"] = 2
+
+        captured_gen = {}
+        with patch(
+            "doubao_full_flow.requests.post",
+            side_effect=lambda url, params=None, timeout=30: (
+                captured_gen.update(url=url, params=dict(params or {})),
+                FakeResponse(200, {"encrypted_dtrait": "a0_TEST", "chain": "bdinstall"}),
+            )[1],
+        ):
+            ed = flow._generate_bdinstall_dtrait_payload()
+        self.assertEqual(ed, "a0_TEST")
+        self.assertEqual(captured_gen["params"].get("dtraitVersion"), "2")
+
+        calls = []
+
+        def fake_call_api(method, url, **kwargs):
+            calls.append((method, url, kwargs))
+            if len(calls) == 1:
+                return FakeResponse(200, {"message": "param invalid"})
+            return FakeResponse(200, {"message": "success"})
+
+        flow.device.call_api = fake_call_api
+        # HTTP 200 + message="param invalid" 必须判为 False（不得误报成功）
+        self.assertFalse(flow._bind_dtrait_service("a0_TEST"))
+        self.assertEqual(calls[0][2]["extra_headers"].get("x-tt-request-tag"), "t=0;n=1")
+        self.assertIn("ecom_sdk_version", calls[0][2]["params"])
+        # HTTP 200 + message="success" 才判为 True
+        self.assertTrue(flow._bind_dtrait_service("a0_TEST"))
+
 
 if __name__ == "__main__":
     unittest.main()

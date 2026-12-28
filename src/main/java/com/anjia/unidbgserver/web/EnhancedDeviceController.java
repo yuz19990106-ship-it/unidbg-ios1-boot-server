@@ -298,6 +298,7 @@ public class EnhancedDeviceController {
         @RequestParam(required = false) String pk2Override,
         @RequestParam(required = false) String pk1Version,
         @RequestParam(required = false) String pk2Version,
+        @RequestParam(required = false) Integer dtraitVersion,
         @RequestParam(required = false) String gfConfig,
         @RequestParam(required = false, defaultValue = "0") long type,
         @RequestParam(required = false) String scene,
@@ -350,7 +351,7 @@ public class EnhancedDeviceController {
                 String bPk1Ver = (pk1Version != null && !pk1Version.trim().isEmpty()) ? pk1Version.trim() : fpBadger.getDtraitPk1Version();
                 String bPk2Ver = (pk2Version != null && !pk2Version.trim().isEmpty()) ? pk2Version.trim() : fpBadger.getDtraitPk2Version();
                 if (pk1Override != null && !pk1Override.trim().isEmpty()) {
-                    fingerprintService.applyDtraitConfig(pk1Override, pk2Override, bPk1Ver, bPk2Ver, null, null, bindDtrait);
+                    fingerprintService.applyDtraitConfig(pk1Override, pk2Override, bPk1Ver, bPk2Ver, dtraitVersion, null, bindDtrait);
                 }
                 if (bPk1 == null || bPk1.isEmpty() || bPk2 == null || bPk2.isEmpty()) {
                     Map<String, Object> err = new HashMap<>();
@@ -361,7 +362,9 @@ public class EnhancedDeviceController {
                 if (gfConfig != null && !gfConfig.trim().isEmpty()) {
                     graceIpaEngine.setGfCollectConfig(gfConfig.trim());
                 }
-                int bVersion = fpBadger.getDtraitVersion() != null ? fpBadger.getDtraitVersion() : 0;
+                int bVersion = dtraitVersion != null
+                    ? dtraitVersion
+                    : (fpBadger.getDtraitVersion() != null ? fpBadger.getDtraitVersion() : 0);
                 graceIpaEngine.activateDeviceTiming(badgerDeviceId);
                 GraceIpaEngine.BadgerCollectResult coll = graceIpaEngine.generateBadgerPayload(
                     badgerDeviceId, bPk1, bPk2, bPk1Ver, bPk2Ver, bVersion, bindDtrait, timeoutMs,
@@ -411,7 +414,7 @@ public class EnhancedDeviceController {
             String pk2Ver = (pk2Version != null && !pk2Version.trim().isEmpty()) ? pk2Version.trim() : fp.getDtraitPk2Version();
             // 如果调用方传了 pk，同步写回内存档案，让后续请求不用重复传
             if (pk1Override != null && !pk1Override.trim().isEmpty()) {
-                fingerprintService.applyDtraitConfig(pk1Override, pk2Override, pk1Ver, pk2Ver, null, null, bindDtrait);
+                fingerprintService.applyDtraitConfig(pk1Override, pk2Override, pk1Ver, pk2Ver, dtraitVersion, null, bindDtrait);
             }
             if (pk1 == null || pk1.isEmpty() || pk2 == null || pk2.isEmpty()) {
                 Map<String, Object> err = new HashMap<>();
@@ -422,12 +425,14 @@ public class EnhancedDeviceController {
             if (gfConfig != null && !gfConfig.trim().isEmpty()) {
                 graceIpaEngine.setGfCollectConfig(gfConfig.trim());
             }
-            int dtraitVersion = fp.getDtraitVersion() != null ? fp.getDtraitVersion() : 0;
+            int effectiveDtraitVersion = dtraitVersion != null
+                ? dtraitVersion
+                : (fp.getDtraitVersion() != null ? fp.getDtraitVersion() : 0);
             graceIpaEngine.activateDeviceTiming(deviceId);
             byte[] payload = graceIpaEngine.generateBdInstallDtraitPayload(
                 deviceId, pk1, pk2,
                 pk1Ver, pk2Ver,
-                dtraitVersion, bindDtrait, timeoutMs, type);
+                effectiveDtraitVersion, bindDtrait, timeoutMs, type);
             if (payload == null || payload.length == 0) {
                 Map<String, Object> err = new HashMap<>();
                 err.put("status", "error");

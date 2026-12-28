@@ -1205,6 +1205,7 @@ class DouBaoFullFlow:
         pk2 = self.device.dtrait_pk2 or self.device.device_info.get("dtrait_pk2")
         pk1_ver = self.device.device_info.get("dtrait_pk1_version")
         pk2_ver = self.device.device_info.get("dtrait_pk2_version")
+        dtrait_ver = self.device.device_info.get("dtrait_version")
         params: Dict[str, Any] = {
             "deviceId": self.device.device_id,
             "timeoutMs": 15000,
@@ -1219,6 +1220,8 @@ class DouBaoFullFlow:
             params["pk1Version"] = str(pk1_ver)
         if pk2_ver:
             params["pk2Version"] = str(pk2_ver)
+        if dtrait_ver is not None and str(dtrait_ver).strip() != "":
+            params["dtraitVersion"] = str(dtrait_ver)
         if self._stats_collect_gf_config:
             params["gfConfig"] = self._stats_collect_gf_config
         try:
@@ -1258,20 +1261,38 @@ class DouBaoFullFlow:
         仅当注册响应 bind_dtrait 为真时调用；调用方已保证。
         """
         try:
+            dtrait_headers: Dict[str, str] = {"x-tt-request-tag": "t=0;n=1"}
             dtrait_btg = self.device.build_bd_ticket_guard_headers(
                 path="/service/2/dtrait/",
                 include_cert=False,
                 use_local_ree_v3=True,
             )
+            if dtrait_btg:
+                dtrait_headers.update(dtrait_btg)
             resp = self.device.call_api(
                 method="POST",
                 url=f"{STATS_COLLECT_BASE_URL}/service/2/dtrait/",
+                params=STATS_COLLECT_EXTRA_PARAMS,
                 body={"device_id": self.device.device_id, "encrypted_dtrait": encrypted_dtrait},
                 need_tc_encrypt=False,
                 log_service=True,
-                extra_headers=dtrait_btg or None,
+                extra_headers=dtrait_headers,
             )
-            ok = resp.status_code == 200
+            ok = False
+            if resp.status_code == 200:
+                try:
+                    resp_json = resp.json()
+                except Exception:
+                    resp_json = None
+                if isinstance(resp_json, dict):
+                    msg = str(resp_json.get("message") or "").strip().lower()
+                    code = resp_json.get("code")
+                    if msg in ("success", "ok"):
+                        ok = True
+                    elif msg == "" and (code in (None, 0, "0")):
+                        ok = True
+                else:
+                    ok = False
             print(f"  {'✓' if ok else '⚠️'} POST /service/2/dtrait/ (bind_dtrait) -> HTTP {resp.status_code} {resp.text[:160]}")
             return ok
         except Exception as exc:

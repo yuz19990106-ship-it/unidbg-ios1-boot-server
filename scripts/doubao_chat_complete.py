@@ -712,12 +712,16 @@ class DouBaoChat:
                 if getattr(self, "align_badger_fts", True):
                     payload = self._align_badger_fts(payload)
                 self.device.badger_payload_data = payload
+                if isinstance(getattr(self.device, "device_info", None), dict):
+                    self.device.device_info["badger_payload_data"] = payload
                 # 保存原生回调 signal：服务端要求 badger_signal 与载荷内嵌 signal 一致，
                 # 不能用 time.time() 伪造。
                 raw_signal = data.get("signal")
                 if raw_signal:
                     try:
                         self.device.badger_signal = int(raw_signal)
+                        if isinstance(getattr(self.device, "device_info", None), dict):
+                            self.device.device_info["badger_signal"] = self.device.badger_signal
                     except (ValueError, TypeError):
                         pass
             return payload
@@ -736,9 +740,28 @@ class DouBaoChat:
         打印明确跳过原因并返回 False。
         """
         print("\n[步骤 3e] 风控特征上报 (/passport/dtrait/sinr/)...")
-        payload = badger_payload_data or self.device.badger_payload_data
-        if not payload:
-            payload = self._fetch_badger_payload_from_sign_service()
+        now_ms = int(time.time() * 1000)
+        cached_signal = int(getattr(self.device, "badger_signal", 0) or 0)
+        max_age_ms = int(getattr(self, "badger_signal_max_age_ms", 120_000) or 120_000)
+        if badger_payload_data:
+            payload = badger_payload_data
+        else:
+            cached_payload = self.device.badger_payload_data
+            signal_stale = (
+                bool(cached_payload)
+                and (cached_signal <= 0 or abs(now_ms - cached_signal) > max_age_ms)
+            )
+            if not cached_payload or signal_stale:
+                if signal_stale:
+                    age_s = (now_ms - cached_signal) / 1000.0 if cached_signal > 0 else -1.0
+                    print(
+                        f"  ℹ️ 缓存 badger_signal 已过期 (age={age_s:.1f}s > {max_age_ms/1000:.0f}s)，"
+                        "尝试向签名服刷新 badger_payload_data..."
+                    )
+                fresh = self._fetch_badger_payload_from_sign_service()
+                payload = fresh or cached_payload
+            else:
+                payload = cached_payload
         if not payload:
             print("  ⚠️ 跳过 dtrait/sinr：无 badger_payload_data（设备文件未提供，"
                   "且未能从签名服 dtrait/generate 生成——需 dtrait_pk1/pk2 且引擎就绪）")
