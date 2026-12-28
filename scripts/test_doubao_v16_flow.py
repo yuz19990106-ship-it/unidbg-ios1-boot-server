@@ -385,7 +385,10 @@ class DouBaoV16FlowTest(unittest.TestCase):
         flow.device.call_api = fake_call_api
 
         # GF 注入改为直连 requests.post（不走 SOCKS 代理），patch doubao_full_flow.requests
-        with patch("doubao_full_flow.requests.post", return_value=FakeResponse(200, {"config_len": 9, "engine_ready": True})) as mock_inject:
+        # 同时 mock 静态引导帧读取，保证干净仓库/CI（无本地 data/captured/）下也可离线复现
+        with patch("doubao_full_flow.load_stats_collect_fetch_config_body", return_value="FAKE_FETCH_CFG_FRAME=="), \
+             patch("doubao_full_flow.load_stats_collect_dtrait_body", return_value="FAKE_DTRAIT_FRAME=="), \
+             patch("doubao_full_flow.requests.post", return_value=FakeResponse(200, {"config_len": 9, "engine_ready": True})) as mock_inject:
             ok = flow.step_app_log_reporting()
 
         self.assertTrue(ok)
@@ -1039,7 +1042,9 @@ class DouBaoV16FlowTest(unittest.TestCase):
             return FakeResponse(200, {"code": 0})
 
         flow.device.call_api = fake_call_api
-        with patch("doubao_full_flow.time.sleep", return_value=None), patch(
+        with patch("doubao_full_flow.load_stats_collect_fetch_config_body", return_value="FAKE_FETCH_CFG_FRAME=="), \
+             patch("doubao_full_flow.load_stats_collect_dtrait_body", return_value="FAKE_DTRAIT_FRAME=="), \
+             patch("doubao_full_flow.time.sleep", return_value=None), patch(
             "doubao_full_flow.requests.post",
             return_value=FakeResponse(200, {"config_len": 10, "engine_ready": True}),
         ):
@@ -1472,6 +1477,30 @@ class DouBaoV16FlowTest(unittest.TestCase):
         self.assertEqual(res["iphonems_files"], {"mssdk/ml/token": 64})
         self.assertEqual(res["get_token"]["resp_len"], 76)
         self.assertEqual(res["report"]["resp_len"], 56)
+
+    def test_sync_timing_to_sign_service_forwards_vendor_id(self):
+        dev = DouBaoDevice(device_info={
+            "device_id": "1001",
+            "install_id": "2002",
+            "vendor_id": "11223344-5566-7788-99aa-bbccddeeff00",
+        })
+        captured = {}
+
+        def fake_post(url, params=None, timeout=5):
+            captured["url"] = url
+            captured["params"] = dict(params or {})
+            return FakeResponse(200, {"status": "success"})
+
+        with patch("doubao_device_manager.requests.post", side_effect=fake_post):
+            ok = dev.sync_timing_to_sign_service(force=True)
+
+        self.assertTrue(ok)
+        self.assertTrue(captured["url"].endswith("/api/enhanced/device-timing"))
+        self.assertEqual(captured["params"].get("deviceId"), "1001")
+        self.assertEqual(
+            captured["params"].get("vendorId"),
+            "11223344-5566-7788-99AA-BBCCDDEEFF00",
+        )
 
 
 if __name__ == "__main__":

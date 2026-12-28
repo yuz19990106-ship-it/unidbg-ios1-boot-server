@@ -63,7 +63,8 @@ public class EnhancedDeviceController {
         @RequestParam(required = false) Long mcmetaNsec,
         @RequestParam(required = false) Long carrierNsec,
         @RequestParam(required = false) Long overlayNsec,
-        @RequestParam(required = false) Long bootUsec
+        @RequestParam(required = false) Long bootUsec,
+        @RequestParam(required = false) String vendorId
     ) {
         Map<String, Object> result = new LinkedHashMap<>();
         try {
@@ -79,10 +80,16 @@ public class EnhancedDeviceController {
             }
             GraceIpaEngine.DeviceTiming timing = graceIpaEngine.registerDeviceTiming(
                 deviceId, mbTime, sysInstallSec, bootTimeSec, mcmetaNsec, carrierNsec, overlayNsec, bootUsec);
+            if (vendorId != null && !vendorId.trim().isEmpty()) {
+                graceIpaEngine.setActiveVendorId(vendorId);
+            }
             result.put("status", "success");
             result.putAll(timing.toMap());
             if (mbTime != null && !mbTime.trim().isEmpty()) {
                 result.put("mb_time", mbTime.trim());
+            }
+            if (vendorId != null && !vendorId.trim().isEmpty()) {
+                result.put("vendor_id", vendorId.trim().toUpperCase());
             }
             return ResponseEntity.ok(result);
         } catch (Exception e) {

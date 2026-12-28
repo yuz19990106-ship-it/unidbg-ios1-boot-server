@@ -384,6 +384,9 @@ class DouBaoDevice:
             "overlayNsec": self.overlay_nsec,
             "bootUsec": self.boot_usec,
         }
+        vendor_id = str(self.device_info.get("vendor_id") or "").strip()
+        if vendor_id:
+            params["vendorId"] = vendor_id.upper()
         try:
             resp = requests.post(
                 f"{self.sign_service}/api/enhanced/device-timing",

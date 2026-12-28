@@ -13,6 +13,7 @@
 import argparse
 import json
 import os
+import socket
 import subprocess
 import sys
 import time
@@ -154,20 +155,32 @@ def main() -> int:
             print(f"  ⚠️ 找不到签名服 JAR: {jar_path}，跳过切换 Phase-2 签名服")
             return None
         port = int(args.per_device_port)
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+                print(f"  ❌ 端口 {port} 已被占用（疑似残留签名服），拒绝误连旧实例，请更换 --per-device-port 或先清理端口")
+                return None
+        except OSError:
+            pass
         log_path = f"/tmp/unidbg_phase2_{port}.log"
         fp = open(log_path, "w", encoding="utf-8")
         phase2_log_fp[0] = fp
         env = dict(os.environ)
         env["UNIDBG_MS_FILL_MODE2"] = env.get("UNIDBG_MS_FILL_MODE2", "1")
+        env["UNIDBG_MS_FILL_814"] = env.get("UNIDBG_MS_FILL_814", "1")
+        vendor_id = str(flow.device.device_info.get("vendor_id") or "").strip().upper()
         cmd = [
             "java",
             "-Xmx2g",
             f"-Dunidbg.ms.seedDir={exported_dir}",
+        ]
+        if vendor_id:
+            cmd.append(f"-Ddtrait.idfv={vendor_id}")
+        cmd.extend([
             "-jar",
             jar_path,
             f"--server.port={port}",
-        ]
-        print(f"\n  🚀 启动本设备专属 Phase-2 签名服 (port={port}, seedDir={exported_dir})...")
+        ])
+        print(f"\n  🚀 启动本设备专属 Phase-2 签名服 (port={port}, seedDir={exported_dir}, idfv={vendor_id or '<default>'})...")
         proc = subprocess.Popen(cmd, cwd=root, env=env, stdout=fp, stderr=subprocess.STDOUT)
         phase2_proc[0] = proc
         url = f"http://127.0.0.1:{port}"
@@ -175,17 +188,24 @@ def main() -> int:
         while time.time() < deadline:
             if proc.poll() is not None:
                 print(f"  ❌ Phase-2 签名服异常退出 rc={proc.returncode}，日志: {log_path}")
+                _cleanup_phase2()
                 return None
             try:
                 r = requests.get(f"{url}/api/unified/ready", timeout=2)
                 if r.status_code == 200:
                     print(f"  ✓ Phase-2 签名服就绪: {url}")
-                    report["phase2_signer"] = {"url": url, "seed_dir": exported_dir, "log": log_path}
+                    report["phase2_signer"] = {
+                        "url": url,
+                        "seed_dir": exported_dir,
+                        "idfv": vendor_id or None,
+                        "log": log_path,
+                    }
                     return url
             except Exception:
                 pass
             time.sleep(1.5)
-        print(f"  ❌ Phase-2 签名服启动超时，日志: {log_path}")
+        print(f"  ❌ Phase-2 签名服启动超时，已清理进程，日志: {log_path}")
+        _cleanup_phase2()
         return None
 
     def _cleanup_phase2():
@@ -199,11 +219,13 @@ def main() -> int:
                     proc.kill()
                 except Exception:
                     pass
+        phase2_proc[0] = None
         if phase2_log_fp[0] is not None:
             try:
                 phase2_log_fp[0].close()
             except Exception:
                 pass
+            phase2_log_fp[0] = None
 
     def _persist_new_device():
         try:

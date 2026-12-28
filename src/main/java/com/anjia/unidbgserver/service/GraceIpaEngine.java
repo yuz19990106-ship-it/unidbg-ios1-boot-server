@@ -4388,9 +4388,9 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                             classReplace.call(emu, uiDeviceCls.getPointer(),
                                 objc.registerName("name"), nameImp, objTypes.getPointer());
                         }
-                        // -[UIDevice batteryLevel] -> 1.0f（s0 返回；movz w0, #0x3f80, lsl #16 = 0x52A7F000）
+                        // -[UIDevice batteryLevel] -> 1.0f（ARM64 float 返回值在 s0；fmov s0, #1.0 = 0x1E2E1000）
                         UnidbgPointer batteryLevelImp = emu.getSvcMemory().allocate(16, "uidevice_battery_level");
-                        batteryLevelImp.setInt(0, 0x52a7f000); // movz w0, #0x3f80, lsl #16 -> s0 = 1.0f
+                        batteryLevelImp.setInt(0, 0x1e2e1000); // fmov s0, #1.0
                         batteryLevelImp.setInt(4, 0xd65f03c0); // ret
                         com.github.unidbg.memory.MemoryBlock floatTypes = emu.getMemory().malloc(16, true);
                         floatTypes.getPointer().setString(0, "f16@0:8");
@@ -5606,13 +5606,56 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         bo.write((int) v);
     }
 
+    private static long zigzagEncode(long v) {
+        return (v << 1) ^ (v >> 63);
+    }
+
     /**
-     * mode=2（/sdi/get_token）快速 A/B：把明文顶层 field 1（设备画像）里的剩余缺口字段
+     * mode=2（/sdi/get_token 顶层 1）与 mode=3（/ri/report 嵌套 12.1.1）快速补全：
+     * 把设备画像 submessage 里的剩余缺口字段
      * （1.29/1.30/1.140/1.141、1.116/1.117、1.109–1.111、1.137–1.139、1.26、1.50、1.20==1.47）
-     * 替换为当前设备按 device_id 确定性派生的值，避免使用已被连坐的旧设备硬编码常量，
-     * 并确保与当前设备 vendor_id 出自同一身份源。仅 UNIDBG_MS_FILL_MODE2=1 时启用。
+     * 替换为当前设备按 device_id / vendor_id 确定性派生的值，整数字段按 Protobuf sint64 ZigZag 编码。
+     * 仅 UNIDBG_MS_FILL_MODE2=1 时启用。
      */
-    private byte[] patchMode2Gaps(byte[] data) {
+    static boolean shouldPatchMsF4Mode(long mode) {
+        return mode == 0L || mode == 2L;
+    }
+
+    private static boolean patchDeviceProfileFields(
+        java.util.List<PbField> inner, java.util.Map<Integer, Object> subs
+    ) {
+        if (inner == null || inner.isEmpty() || subs == null || subs.isEmpty()) {
+            return false;
+        }
+        boolean changed = false;
+        java.util.Set<Integer> present = new java.util.HashSet<>();
+        for (PbField c : inner) {
+            Object v = subs.get(c.field);
+            if (v == null) continue;
+            present.add(c.field);
+            if (v instanceof Long) {
+                c.wire = 0;
+                c.varint = zigzagEncode((Long) v);
+                c.bytes = null;
+            } else {
+                c.wire = 2;
+                c.varint = 0;
+                c.bytes = ((String) v).getBytes(StandardCharsets.UTF_8);
+            }
+            changed = true;
+        }
+        for (java.util.Map.Entry<Integer, Object> e : subs.entrySet()) {
+            if (present.contains(e.getKey())) continue;
+            Object v = e.getValue();
+            inner.add(v instanceof Long
+                ? new PbField(e.getKey(), 0, zigzagEncode((Long) v), null)
+                : new PbField(e.getKey(), 2, 0, ((String) v).getBytes(StandardCharsets.UTF_8)));
+            changed = true;
+        }
+        return changed;
+    }
+
+    byte[] patchMode2Gaps(byte[] data) {
         try {
             java.util.List<PbField> top = pbParseFields(data);
             if (top == null) return null;
@@ -5631,34 +5674,45 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             }
             boolean changed = false;
             for (PbField f : top) {
-                if (f.field != 1 || f.wire != 2 || f.bytes == null) continue;
-                java.util.List<PbField> inner = pbParseFields(f.bytes);
-                if (inner == null) continue;
-                java.util.Set<Integer> present = new java.util.HashSet<>();
-                for (PbField c : inner) {
-                    Object v = subs.get(c.field);
-                    if (v == null) continue;
-                    present.add(c.field);
-                    if (v instanceof Long) {
-                        c.wire = 0;
-                        c.varint = (Long) v;
-                        c.bytes = null;
-                    } else {
-                        c.wire = 2;
-                        c.varint = 0;
-                        c.bytes = ((String) v).getBytes(StandardCharsets.UTF_8);
+                if (f.field == 1 && f.wire == 2 && f.bytes != null && f.bytes.length > 0) {
+                    // /sdi/get_token 明文：顶层 field 1 即设备画像
+                    java.util.List<PbField> inner = pbParseFields(f.bytes);
+                    if (patchDeviceProfileFields(inner, subs)) {
+                        f.bytes = pbSerializeFields(inner);
+                        changed = true;
                     }
-                    changed = true;
+                } else if (f.field == 12 && f.wire == 2 && f.bytes != null && f.bytes.length > 0) {
+                    // /ri/report 明文：嵌套在 field 12 -> field 1 -> field 1 的设备画像
+                    java.util.List<PbField> sec12 = pbParseFields(f.bytes);
+                    if (sec12 == null) continue;
+                    boolean sec12Changed = false;
+                    for (PbField s12f : sec12) {
+                        if (s12f.field != 1 || s12f.wire != 2 || s12f.bytes == null || s12f.bytes.length == 0) {
+                            continue;
+                        }
+                        java.util.List<PbField> s12inner = pbParseFields(s12f.bytes);
+                        if (s12inner == null) continue;
+                        boolean s12InnerChanged = false;
+                        for (PbField prof : s12inner) {
+                            if (prof.field != 1 || prof.wire != 2 || prof.bytes == null || prof.bytes.length == 0) {
+                                continue;
+                            }
+                            java.util.List<PbField> profFields = pbParseFields(prof.bytes);
+                            if (patchDeviceProfileFields(profFields, subs)) {
+                                prof.bytes = pbSerializeFields(profFields);
+                                s12InnerChanged = true;
+                            }
+                        }
+                        if (s12InnerChanged) {
+                            s12f.bytes = pbSerializeFields(s12inner);
+                            sec12Changed = true;
+                        }
+                    }
+                    if (sec12Changed) {
+                        f.bytes = pbSerializeFields(sec12);
+                        changed = true;
+                    }
                 }
-                for (java.util.Map.Entry<Integer, Object> e : subs.entrySet()) {
-                    if (present.contains(e.getKey())) continue;
-                    Object v = e.getValue();
-                    inner.add(v instanceof Long
-                        ? new PbField(e.getKey(), 0, (Long) v, null)
-                        : new PbField(e.getKey(), 2, 0, ((String) v).getBytes(StandardCharsets.UTF_8)));
-                    changed = true;
-                }
-                f.bytes = pbSerializeFields(inner);
             }
             return changed ? pbSerializeFields(top) : null;
         } catch (Throwable t) {
@@ -5731,8 +5785,8 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         long bootSec = timing != null ? timing.bootTimeSec : 0L;
         long upSec = (bootSec > 1_600_000_000L && nowSec > bootSec) ? (nowSec - bootSec) : 0L;
         if (upSec < 600L || upSec > 864_000L) {
-            long h = Math.abs(java.util.UUID.nameUUIDFromBytes((base + ":upSec").getBytes(StandardCharsets.UTF_8))
-                .getLeastSignificantBits());
+            long h = java.util.UUID.nameUUIDFromBytes((base + ":upSec").getBytes(StandardCharsets.UTF_8))
+                .getLeastSignificantBits() & Long.MAX_VALUE;
             upSec = 3600L + (h % 18000L);
         }
         all.put(29, upSec);
@@ -5740,13 +5794,13 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
 
         // 1.140 / 1.141 — 开机相对微秒数（真机 146549694 / 78547682，单位：微秒；140 > 141）
         java.util.UUID uTime = java.util.UUID.nameUUIDFromBytes((base + ":usec").getBytes(StandardCharsets.UTF_8));
-        long baseUsec = 65_000_000L + (Math.abs(uTime.getLeastSignificantBits()) % 45_000_000L);
-        long deltaUsec = 55_000_000L + (Math.abs(uTime.getMostSignificantBits()) % 35_000_000L);
+        long baseUsec = 65_000_000L + ((uTime.getLeastSignificantBits() & Long.MAX_VALUE) % 45_000_000L);
+        long deltaUsec = 55_000_000L + ((uTime.getMostSignificantBits() & Long.MAX_VALUE) % 35_000_000L);
         all.put(140, baseUsec + deltaUsec);
         all.put(141, baseUsec);
 
         // 1.116 / 1.117 — 磁盘可用/空闲字节数（真机 5708709888 / 8077672448，4096 字节对齐且 116 < 117）
-        long diskJitter = (Math.abs(uTime.getLeastSignificantBits() >>> 16) % 262_144L) * 4096L; // 0 ~ 1GB
+        long diskJitter = (((uTime.getLeastSignificantBits() >>> 16) & Long.MAX_VALUE) % 262_144L) * 4096L; // 0 ~ 1GB
         all.put(116, 5_708_709_888L + diskJitter);
         all.put(117, 8_077_672_448L + diskJitter);
 
@@ -5771,10 +5825,13 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         try {
             long base = graceModule.base >= 0x100000000L ? graceModule.base : 0x100000000L;
             final long target = base + 0x133f5604L;
-            final java.io.File dir = new java.io.File(
-                System.getenv().getOrDefault("UNIDBG_MS_DUMP_F4_DIR", "/tmp/ms_f4_dumps"));
-            //noinspection ResultOfMethodCallIgnored
-            dir.mkdirs();
+            final java.io.File dir = dumpEnabled
+                ? new java.io.File(System.getenv().getOrDefault("UNIDBG_MS_DUMP_F4_DIR", "/tmp/ms_f4_dumps"))
+                : null;
+            if (dir != null) {
+                //noinspection ResultOfMethodCallIgnored
+                dir.mkdirs();
+            }
             final java.util.concurrent.atomic.AtomicInteger seq = new java.util.concurrent.atomic.AtomicInteger();
             emu.getBackend().hook_add_new(new CodeHook() {
                 @Override
@@ -5808,33 +5865,48 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                         }
                         byte[] data = backend.mem_read(dataPtr, len);
                         int n = seq.incrementAndGet();
-                        if (n <= 8) {
-                            log.info("[UNIDBG-TRACE][Engine#{}][MS-F4] buffer obj=0x{} capacity={} length={} data=0x{}",
-                                engineId, Long.toHexString(obj), cap, len, Long.toHexString(dataPtr));
+                        java.io.File out = null;
+                        if (dumpEnabled && dir != null) {
+                            if (n <= 8) {
+                                log.info("[UNIDBG-TRACE][Engine#{}][MS-F4] buffer obj=0x{} capacity={} length={} data=0x{}",
+                                    engineId, Long.toHexString(obj), cap, len, Long.toHexString(dataPtr));
+                            }
+                            out = new java.io.File(dir,
+                                String.format("%d-%02d-mode%d-len%d.bin", System.currentTimeMillis(), n, mode, len));
+                            java.nio.file.Files.write(out.toPath(), data);
+                            log.info("[UNIDBG-TRACE][Engine#{}][MS-F4] mode={} len={} -> {}",
+                                engineId, mode, len, out.getAbsolutePath());
                         }
-                        java.io.File out = new java.io.File(dir,
-                            String.format("%d-%02d-mode%d-len%d.bin", System.currentTimeMillis(), n, mode, len));
-                        java.nio.file.Files.write(out.toPath(), data);
-                        log.info("[UNIDBG-TRACE][Engine#{}][MS-F4] mode={} len={} -> {}",
-                            engineId, mode, len, out.getAbsolutePath());
                         byte[] patched = null;
-                        String patchTag = null;
+                        StringBuilder patchTags = new StringBuilder();
+                        byte[] cur = data;
                         if ("1".equals(System.getenv("UNIDBG_MS_FILL_814"))) {
-                            patched = patchF4Sec8Field14Bytes(data);
-                            patchTag = "FILL-814";
+                            byte[] p814 = patchF4Sec8Field14Bytes(cur);
+                            if (p814 != null) {
+                                cur = p814;
+                                patched = cur;
+                                patchTags.append("FILL-814");
+                            }
                         }
-                        if (patched == null && "1".equals(System.getenv("UNIDBG_MS_FILL_MODE2"))) {
-                            patched = patchMode2Gaps(data);
-                            patchTag = "FILL-MODE2";
+                        if (shouldPatchMsF4Mode(mode)
+                            && "1".equals(System.getenv("UNIDBG_MS_FILL_MODE2"))) {
+                            byte[] pm2 = patchMode2Gaps(cur);
+                            if (pm2 != null) {
+                                cur = pm2;
+                                patched = cur;
+                                if (patchTags.length() > 0) patchTags.append("+");
+                                patchTags.append("FILL-MODE2");
+                            }
                         }
-                        if (patched != null) {
+                        String patchTag = patchTags.toString();
+                        if (dumpEnabled && dir != null && out != null && patched != null) {
                             try {
                                 java.nio.file.Files.write(
                                     new java.io.File(dir, out.getName() + ".patched.bin").toPath(), patched);
                             } catch (Throwable ignored) {
                             }
                         }
-                        if (patched != null && patched.length != len) {
+                        if (patched != null && !java.util.Arrays.equals(patched, data)) {
                             int newLen = patched.length;
                             long newPtr;
                             int newCap = Math.max(cap, newLen);
@@ -5852,17 +5924,20 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                             objPtr.setInt(8, newCap);
                             objPtr.setInt(12, newLen);
                             objPtr.setLong(16, newPtr);
-                            log.info("[UNIDBG-TRACE][Engine#{}][MS-F4] {} patched len {} -> {} (cap={} ptr=0x{})",
-                                engineId, patchTag, len, newLen, newCap, Long.toHexString(newPtr));
+                            log.info("[UNIDBG-TRACE][Engine#{}][MS-F4] {} patched mode={} len {} -> {} (cap={} ptr=0x{})",
+                                engineId, patchTag, mode, len, newLen, newCap, Long.toHexString(newPtr));
                         }
-                        scanNotSetCopies(emu);
+                        if (dumpEnabled) {
+                            scanNotSetCopies(emu);
+                        }
                     } catch (Throwable t) {
                         log.warn("[UNIDBG-TRACE][Engine#{}][MS-F4] dump failed: {}", engineId, t.toString());
                     }
                 }
-            }, target, target + 4, null);
-            log.info("[UNIDBG-TRACE][Engine#{}][MS-F4] dump hook installed at 0x{} dir={}",
-                engineId, Long.toHexString(target), dir.getAbsolutePath());
+            }, target, target, null);
+            log.info("[UNIDBG-TRACE][Engine#{}][MS-F4] hook installed at 0x{} dump={} fillMode2={} fill814={} dir={}",
+                engineId, Long.toHexString(target), dumpEnabled, fillMode2Enabled, fill814Enabled,
+                dir != null ? dir.getAbsolutePath() : "<disabled>");
         } catch (Throwable t) {
             log.warn("[UNIDBG-TRACE][Engine#{}][MS-F4] install failed: {}", engineId, t.toString());
         }
@@ -6380,7 +6455,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         return deriveEn0Mac(deviceId);
     }
 
-    /** 合成 NET_RT_IFLIST 总字节数（3 个接口各一条 if_msghdr+sockaddr_dl + ifa_msghdr+3×sockaddr_in）。 */
+    /** 合成 NET_RT_IFLIST 总字节数（10 个接口：lo0/en0/pdp_ip0 的 IPv4 + en0 及 7 个系统接口的 IPv6 link-local）。 */
     static int syntheticIfListTotalSize() {
         int total = 0;
         for (SyntheticIf sif : SYNTHETIC_IFS) {
@@ -6389,13 +6464,17 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         return total;
     }
 
+    static byte[] buildSyntheticIfListBytes(byte[] en0Mac) {
+        return buildSyntheticIfListBytes(en0Mac, "");
+    }
+
     /**
      * 纯函数构造合成 NET_RT_IFLIST 字节。
      * 每条接口：if_msghdr+sockaddr_dl，然后按需 IPv4 地址块 (ifa_msghdr+3×sockaddr_in)
      * 和/或 IPv6 link-local 地址块 (ifa_msghdr+sockaddr_in6)。
      * （IfMsgHeader 内嵌 IfData，共 112B，ifi_type 位于 +16）。
      */
-    static byte[] buildSyntheticIfListBytes(byte[] en0Mac) {
+    static byte[] buildSyntheticIfListBytes(byte[] en0Mac, String deviceSeed) {
         final int ifMsgSize = com.github.unidbg.pointer.UnidbgStructure.calculateSize(
             com.github.unidbg.ios.struct.sysctl.IfMsgHeader.class);
         final int sdlSize = com.github.unidbg.pointer.UnidbgStructure.calculateSize(
@@ -6410,7 +6489,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         int off = 0;
         int idx = 0;
         // device seed for deterministic IPv6 interface IDs
-        String devSeed = "";
+        String devSeed = deviceSeed == null ? "" : deviceSeed;
         for (SyntheticIf sif : SYNTHETIC_IFS) {
             idx++;
             byte[] mac = "en0".equals(sif.name) && en0Mac != null ? en0Mac : sif.mac;
@@ -6510,7 +6589,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             oldlenp.setLong(0, total);
             return -1L;
         }
-        byte[] bytes = buildSyntheticIfListBytes(syntheticEn0Mac());
+        byte[] bytes = buildSyntheticIfListBytes(syntheticEn0Mac(), currentDeviceId());
         oldp.write(0, bytes, 0, bytes.length);
         return total;
     }

@@ -3,9 +3,13 @@ package com.anjia.unidbgserver.service;
 import com.anjia.unidbgserver.config.UnidbgProperties;
 import org.junit.jupiter.api.Test;
 
+import java.io.ByteArrayOutputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -78,5 +82,58 @@ class DeviceTimingTest {
         assertEquals(222L, t.carrierNsec);
         assertEquals(333L, t.overlayNsec);
         assertEquals(444L, t.bootUsec);
+    }
+
+    @Test
+    void mode2PatchAlignsVendorIdAndRespectsModeGuard() throws Exception {
+        assertTrue(GraceIpaEngine.shouldPatchMsF4Mode(0L));
+        assertTrue(GraceIpaEngine.shouldPatchMsF4Mode(2L));
+        assertFalse(GraceIpaEngine.shouldPatchMsF4Mode(1L));
+        assertFalse(GraceIpaEngine.shouldPatchMsF4Mode(99L));
+
+        GraceIpaEngine engine = newEngine();
+        engine.registerDeviceTiming("9988776655", "1754714669.332471", null, null, null, null, null, null);
+        String vendorId = "11223344-5566-7788-99AA-BBCCDDEEFF00";
+        engine.setActiveVendorId(vendorId.toLowerCase());
+
+        // 构造最小合法顶层 field 1 (wire=2) 子消息，内含占位 36B field 20
+        byte[] oldUuid = "00000000-0000-0000-0000-000000000000".getBytes(StandardCharsets.UTF_8);
+        ByteArrayOutputStream inner = new ByteArrayOutputStream();
+        // tag = (20 << 3) | 2 = 162 -> varint: 0xA2 0x01
+        inner.write(0xA2);
+        inner.write(0x01);
+        inner.write(oldUuid.length);
+        inner.write(oldUuid);
+        byte[] innerBytes = inner.toByteArray();
+
+        ByteArrayOutputStream top = new ByteArrayOutputStream();
+        top.write((1 << 3) | 2);
+        top.write(innerBytes.length);
+        top.write(innerBytes);
+        byte[] input = top.toByteArray();
+
+        byte[] patched = engine.patchMode2Gaps(input);
+        assertNotNull(patched, "合法 field 1 应产出补丁结果");
+        assertFalse(Arrays.equals(input, patched), "补丁后字节应发生变化");
+        String asText = new String(patched, StandardCharsets.ISO_8859_1);
+        assertTrue(asText.contains(vendorId), "补丁后应包含大写的 activeVendorId");
+        assertFalse(asText.contains("00000000-0000-0000-0000-000000000000"), "旧占位 UUID 应被替换");
+
+        // 同时校验 /ri/report 形态：顶层 field 12 -> field 1 -> field 1 嵌套设备画像也能被补全
+        ByteArrayOutputStream s12 = new ByteArrayOutputStream();
+        s12.write((1 << 3) | 2);
+        s12.write(input.length);
+        s12.write(input);
+        byte[] s12Bytes = s12.toByteArray();
+
+        ByteArrayOutputStream riTop = new ByteArrayOutputStream();
+        riTop.write((12 << 3) | 2);
+        riTop.write(s12Bytes.length);
+        riTop.write(s12Bytes);
+        byte[] riPatched = engine.patchMode2Gaps(riTop.toByteArray());
+        assertNotNull(riPatched, "/ri/report 嵌套 12.1.1 也应产出补丁结果");
+        String riText = new String(riPatched, StandardCharsets.ISO_8859_1);
+        assertTrue(riText.contains(vendorId), "/ri/report 12.1.1 补丁后应包含大写的 activeVendorId");
+        assertFalse(riText.contains("00000000-0000-0000-0000-000000000000"), "/ri/report 12.1.1 旧占位 UUID 应被替换");
     }
 }
