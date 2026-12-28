@@ -1048,6 +1048,30 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                                                 log.info("[UNIDBG-TRACE][Engine#{}][CSOPS] nr={} op={} addr=0x{} usersize={} count={}",
                                                     engineId, nr, op, addr != null ? Long.toHexString(addr.peer) : "0", usersize, csopsHits);
                                             }
+                                            if (op == 0 && addr != null && usersize >= 4) {
+                                                // CS_VALID(0x1)|CS_HARD(0x100)|CS_KILL(0x200)|CS_RESTRICT(0x800)
+                                                // |CS_ENFORCEMENT(0x1000)|CS_REQUIRE_LV(0x2000)|CS_ENTITLEMENTS_VALIDATED(0x04000000)|CS_SIGNED(0x20000000)
+                                                addr.setInt(0, 0x24003b01);
+                                                backend.reg_write(Arm64Const.UC_ARM64_REG_X0, 0);
+                                                long nzcv = backend.reg_read(Arm64Const.UC_ARM64_REG_NZCV).longValue();
+                                                backend.reg_write(Arm64Const.UC_ARM64_REG_NZCV, nzcv & ~(1L << 29));
+                                                return;
+                                            }
+                                            if (op == 5 && addr != null && usersize >= 20) {
+                                                byte[] cdhash = new byte[20];
+                                                try {
+                                                    byte[] dig = java.security.MessageDigest.getInstance("SHA-256")
+                                                        .digest("com.bot.doubao:16000047".getBytes(StandardCharsets.UTF_8));
+                                                    System.arraycopy(dig, 0, cdhash, 0, 20);
+                                                } catch (Throwable ignored) {
+                                                    for (int ci = 0; ci < 20; ci++) cdhash[ci] = (byte) (0x10 + ci);
+                                                }
+                                                addr.write(0, cdhash, 0, 20);
+                                                backend.reg_write(Arm64Const.UC_ARM64_REG_X0, 0);
+                                                long nzcv = backend.reg_read(Arm64Const.UC_ARM64_REG_NZCV).longValue();
+                                                backend.reg_write(Arm64Const.UC_ARM64_REG_NZCV, nzcv & ~(1L << 29));
+                                                return;
+                                            }
                                             if (op == 7) {
                                                 byte[] ent = loadEntitlementsBlob();
                                                 if (ent != null && addr != null && usersize > 0) {
@@ -1073,6 +1097,72 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                                                     return;
                                                 }
                                             }
+                                        }
+                                        // Indirect syscalls missing in unidbg ARM64SyscallHandler.handleIndirect:
+                                        // 24=getuid, 25=geteuid, 43=getegid, 47=getgid -> iOS mobile user 501
+                                        if (argBase == 1 && (nr == 24 || nr == 25 || nr == 43 || nr == 47)) {
+                                            backend.reg_write(Arm64Const.UC_ARM64_REG_X0, 501L);
+                                            long nzcv = backend.reg_read(Arm64Const.UC_ARM64_REG_NZCV).longValue();
+                                            backend.reg_write(Arm64Const.UC_ARM64_REG_NZCV, nzcv & ~(1L << 29));
+                                            return;
+                                        }
+                                        // Indirect SYS_shared_region_check_np(294): 写入合法映射的 DyldCacheHeader 指针
+                                        if (argBase == 1 && nr == 294) {
+                                            UnidbgPointer outPtr = ctx.getPointerArg(1);
+                                            if (outPtr != null) {
+                                                try {
+                                                    @SuppressWarnings("unchecked")
+                                                    Emulator<DarwinFileIO> srEmu = (Emulator<DarwinFileIO>) user;
+                                                    if (indirectSharedRegionPtr == null) {
+                                                        indirectSharedRegionPtr = srEmu.getMemory().mmap(srEmu.getPageAlign(), 1);
+                                                        com.github.unidbg.ios.struct.kernel.DyldCacheHeader hdr =
+                                                            new com.github.unidbg.ios.struct.kernel.DyldCacheHeader(indirectSharedRegionPtr);
+                                                        hdr.pack();
+                                                    }
+                                                    outPtr.setPointer(0, indirectSharedRegionPtr);
+                                                } catch (Throwable ignored) {
+                                                }
+                                            }
+                                            backend.reg_write(Arm64Const.UC_ARM64_REG_X0, 0);
+                                            long nzcv = backend.reg_read(Arm64Const.UC_ARM64_REG_NZCV).longValue();
+                                            backend.reg_write(Arm64Const.UC_ARM64_REG_NZCV, nzcv & ~(1L << 29));
+                                            return;
+                                        }
+                                        // Indirect SYS_fstat64(339): MetaSec 大量以 syscall(339, fd, &st) 采集文件元信息，
+                                        // unidbg handleIndirect 未实现 case 339；复用父类 fstat(emu, fd, stBuf) 并重写 APFS inode。
+                                        if (argBase == 1 && nr == 339) {
+                                            int fd = ctx.getIntArg(1);
+                                            UnidbgPointer stBuf = ctx.getPointerArg(2);
+                                            @SuppressWarnings("unchecked")
+                                            Emulator<DarwinFileIO> fsEmu = (Emulator<DarwinFileIO>) user;
+                                            int rc = -1;
+                                            if (stBuf != null) {
+                                                try {
+                                                    rc = fstat(fsEmu, fd, stBuf);
+                                                } catch (Throwable ignored) {
+                                                }
+                                            }
+                                            if (rc == 0) {
+                                                try {
+                                                    com.github.unidbg.ios.struct.kernel.Stat64 st =
+                                                        new com.github.unidbg.ios.struct.kernel.Stat64(stBuf);
+                                                    st.unpack();
+                                                    long oldIno = st.st_ino;
+                                                    st.st_ino = 0x0FFFFFFF00000000L | (oldIno & 0xFFFFL);
+                                                    st.pack();
+                                                } catch (Throwable ignored) {
+                                                }
+                                                backend.reg_write(Arm64Const.UC_ARM64_REG_X0, 0);
+                                                long nzcv = backend.reg_read(Arm64Const.UC_ARM64_REG_NZCV).longValue();
+                                                backend.reg_write(Arm64Const.UC_ARM64_REG_NZCV, nzcv & ~(1L << 29));
+                                            } else {
+                                                int err = 9; // EBADF
+                                                getMemory().setErrno(err);
+                                                backend.reg_write(Arm64Const.UC_ARM64_REG_X0, err);
+                                                long nzcv = backend.reg_read(Arm64Const.UC_ARM64_REG_NZCV).longValue();
+                                                backend.reg_write(Arm64Const.UC_ARM64_REG_NZCV, nzcv | (1L << 29));
+                                            }
+                                            return;
                                         }
                                         if (nr == 202) {
                                             UnidbgPointer namePtr = ctx.getPointerArg(argBase);
@@ -1128,6 +1218,15 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                                                         else if ("kern.osproductversion".equals(key)) { customMib0 = 1; customMib1 = 9001; }
                                                         else if ("kern.bootsessionuuid".equals(key)) { customMib0 = 1; customMib1 = 9002; }
                                                         else if ("unidbg.debug".equals(key)) { customMib0 = 1; customMib1 = 9004; }
+                                                        else if ("security.mac.sandbox.sentinel".equals(key)) {
+                                                            // 真机非越狱 iOS 上该键不存在；按 Darwin ABI 置 ENOENT(2)+carry，
+                                                            // 防止 sysctlnametomib 返回脏值后调用方继续拿 mib=[0,0,0,0] 调 sysctl。
+                                                            getMemory().setErrno(2); // ENOENT
+                                                            backend.reg_write(Arm64Const.UC_ARM64_REG_X0, 2);
+                                                            long nzcv = backend.reg_read(Arm64Const.UC_ARM64_REG_NZCV).longValue();
+                                                            backend.reg_write(Arm64Const.UC_ARM64_REG_NZCV, nzcv | (1L << 29));
+                                                            return;
+                                                        }
                                                         if (customMib0 >= 0 && oldp != null && oldlenp != null
                                                                 && oldlenp.getLong(0) >= 8) {
                                                             oldp.setInt(0, customMib0);
@@ -3602,6 +3701,11 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
     private final Map<String, AtomicLong> nopermReadCounts = new ConcurrentHashMap<>();
     /** csops op 命中统计（诊断是否走 CS_OPS_ENTITLEMENTS_BLOB）。 */
     private final Map<String, AtomicLong> csopsOpCounts = new ConcurrentHashMap<>();
+    /** indirect SYS_shared_region_check_np(294) 复用的 DyldCacheHeader 映射页。 */
+    private volatile UnidbgPointer indirectSharedRegionPtr;
+    /** dladdr NOT FOUND 诊断日志计数。 */
+    private final java.util.concurrent.atomic.AtomicInteger dladdrMissLogCount =
+        new java.util.concurrent.atomic.AtomicInteger();
     /** Code Signature Entitlements XML 缓存（供 csops op=7 回放）。 */
     private volatile byte[] entitlementsBlobXml;
 
@@ -7548,9 +7652,10 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                     }
                     if (origRet == 0L) {
                         // 未命中：不做区域兜底，按 not found 返回 0（Dl_info 保持调用方的初始状态）
-                        if (n <= 20) {
-                            log.info("[UNIDBG-TRACE][Engine#{}][DLADDR] addr=0x{} -> NOT FOUND in modules", engineId,
-                                Long.toHexString(addr));
+                        if (n <= 20 || (msDiagEnabled() && dladdrMissLogCount.incrementAndGet() <= 30)) {
+                            long lr = e.getContext().getLRPointer() != null ? e.getContext().getLRPointer().peer : 0L;
+                            log.info("[UNIDBG-TRACE][Engine#{}][DLADDR] addr=0x{} lr=0x{} -> NOT FOUND in modules", engineId,
+                                Long.toHexString(addr), Long.toHexString(lr));
                         }
                         return 0L;
                     }
