@@ -894,6 +894,12 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                                             } catch (Throwable ignored) {
                                             }
                                         }
+                                        // Mach traps missing in unidbg ARM64SyscallHandler:
+                                        // -17 = _kernelrpc_mach_port_destroy_trap, -92 = mk_timer_destroy_trap -> KERN_SUCCESS(0)
+                                        if (argBase == 0 && (nr == -17 || nr == -92)) {
+                                            backend.reg_write(Arm64Const.UC_ARM64_REG_X0, 0L);
+                                            return;
+                                        }
                                         // SYS_mach_absolute_time(-3)：unidbg 返回宿主 System.nanoTime()（宿主开机纳秒），
                                         // 使 f4 1.29/1.30（ms）与 1.140/1.141（ns）成为宿主 uptime。
                                         // 改为与 clock_gettime 单调时钟同源：now - bootTimeSec。
@@ -1139,7 +1145,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                                                     int family = sa.getByte(1) & 0xFF;
                                                     if (family == 2 || family == 30) { // AF_INET / AF_INET6
                                                         int port = ((sa.getByte(2) & 0xFF) << 8) | (sa.getByte(3) & 0xFF);
-                                                        if (port > 0 && port < 1024) {
+                                                        if (isPrivilegedBindPort(port)) {
                                                             bindErr = 13; // EACCES
                                                         }
                                                     }
@@ -1482,7 +1488,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                                                 try {
                                                     UnidbgPointer p = ctx.getPointerArg(argBase);
                                                     if (p != null) {
-                                                        byte[] raw = backend.mem_read(p.peer, 128);
+                                                        byte[] raw = backend.mem_read(p.peer, 256);
                                                         int end = 0;
                                                         while (end < raw.length && raw[end] != 0
                                                             && raw[end] >= 0x20 && raw[end] < 0x7f) {
@@ -2286,9 +2292,16 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                             }
                         } catch (Throwable ignored) {
                         }
-                        // 内存 Keychain 存储：Add/Update 记账，CopyMatching 按 service/account 命中回放
+                        // 内存 Keychain 诊断记录：仅在 Java 侧深拷贝 NSData 字节（禁止缓存原生堆裸指针，
+                        // 防止 Arm64Svc 无法 CFRetain 导致调用方 CFRelease 时 UAF / 堆损坏）。
+                        if ("_SecItemDelete".equals(symName)) {
+                            if (sig != null && !sig.isEmpty() && !"?".equals(sig)) {
+                                memKeychainStore.remove(sig);
+                            }
+                            return 0L;
+                        }
                         if ("_SecItemAdd".equals(symName) || "_SecItemUpdate".equals(symName)) {
-                            java.util.List<long[]> cands = readPointersRaw(e, qPtr, 512);
+                            java.util.List<long[]> cands = readPointersRaw(e, qPtr, 64);
                             for (long[] pArr : cands) {
                                 try {
                                     long p = pArr[0];
@@ -2296,9 +2309,10 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                                     long len = readLittleEndian(hdr, 16);
                                     long dataPtr = readLittleEndian(hdr, 24);
                                     if (len > 0 && len < 4096 && dataPtr > 0x100000000L && dataPtr < 0x200000000L) {
-                                        memKeychainStore.put(sig, new long[]{p, len});
-                                        log.info("[UNIDBG-TRACE][Engine#{}][SECITEM] stored sig={} dataPeer=0x{} len={}",
-                                            engineId, sig, Long.toHexString(p), len);
+                                        byte[] copy = e.getBackend().mem_read(dataPtr, (int) len);
+                                        memKeychainStore.put(sig, copy);
+                                        log.info("[UNIDBG-TRACE][Engine#{}][SECITEM] stored copy sig={} len={}",
+                                            engineId, sig, copy.length);
                                         break;
                                     }
                                 } catch (Throwable ignored) {
@@ -2307,18 +2321,13 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                             return 0L;
                         }
                         if ("_SecItemCopyMatching".equals(symName)) {
-                            for (Map.Entry<String, long[]> ent : memKeychainStore.entrySet()) {
-                                if (keychainSigMatches(ent.getKey(), sig)) {
-                                    try {
-                                        UnidbgPointer rp = UnidbgPointer.pointer(emu, rPtr);
-                                        if (rp != null) {
-                                            rp.setLong(0, ent.getValue()[0]);
-                                        }
-                                        log.info("[UNIDBG-TRACE][Engine#{}][SECITEM] copy hit sig={} -> peer=0x{} len={}",
-                                            engineId, sig, Long.toHexString(ent.getValue()[0]), ent.getValue()[1]);
-                                        return 0L; // errSecSuccess
-                                    } catch (Throwable ignored) {
+                            if (rPtr != 0L) {
+                                try {
+                                    UnidbgPointer rp = UnidbgPointer.pointer(emu, rPtr);
+                                    if (rp != null) {
+                                        rp.setLong(0, 0L);
                                     }
+                                } catch (Throwable ignored) {
                                 }
                             }
                             return -25300L; // errSecItemNotFound
@@ -3386,7 +3395,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
     /** 诊断：capture 窗口内失败 syscall（carry 置位）的 Top 统计，key=nr/path 摘要。 */
     private final Map<String, AtomicLong> syscallFailCounts = new ConcurrentHashMap<>();
     /** 内存 Keychain 存储：query 签名 -> CFData peer/len（SecItemAdd 写入，CopyMatching 回放）。 */
-    private final Map<String, long[]> memKeychainStore = new ConcurrentHashMap<>();
+    private final Map<String, byte[]> memKeychainStore = new ConcurrentHashMap<>();
     private final Map<String, AtomicLong> secitemDumpCalls = new ConcurrentHashMap<>();
     /** sysctl.name2oid（[0,3]）请求的键名计数：sysctlbyname 失败键的全量清单来源。 */
     private final Map<String, AtomicLong> name2oidKeys = new ConcurrentHashMap<>();
@@ -3887,29 +3896,49 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
     }
 
     /** 从 Keychain query CFDictionary 原始内存提取 ASCII 签名（含 service/account/value 特征）。 */
+    static boolean isPrivilegedBindPort(int port) {
+        return port > 0 && port < 1024;
+    }
+
+    static String extractKeychainKey(String rawAscii) {
+        if (rawAscii == null || rawAscii.isEmpty()) {
+            return "";
+        }
+        java.util.List<String> tokens = new java.util.ArrayList<>();
+        java.util.regex.Matcher m = java.util.regex.Pattern
+            .compile("[A-Za-z][A-Za-z0-9_]*(?:\\.[A-Za-z0-9_-]+){2,}|\\b\\d{10,20}\\b")
+            .matcher(rawAscii);
+        while (m.find() && tokens.size() < 4) {
+            String tok = m.group();
+            if (!tokens.contains(tok)) {
+                tokens.add(tok);
+            }
+        }
+        return String.join("|", tokens);
+    }
+
     private String keychainQuerySignature(Emulator<?> e, long qPtr) {
         try {
-            String ascii = extractAscii(e.getBackend().mem_read(qPtr, 512), 240);
-            for (long p1 : readPointers(e, qPtr, 512)) {
-                String s1 = extractAscii(e.getBackend().mem_read(p1, 256), 160);
+            StringBuilder sb = new StringBuilder();
+            String head = extractAscii(e.getBackend().mem_read(qPtr, 64), 120);
+            if (!head.isEmpty()) {
+                sb.append(head);
+            }
+            for (long p1 : readPointers(e, qPtr, 64)) {
+                String s1 = extractAscii(e.getBackend().mem_read(p1, 128), 120);
                 if (!s1.isEmpty()) {
-                    ascii += "|" + s1;
+                    sb.append('|').append(s1);
                 }
             }
-            return ascii.replaceAll("[^A-Za-z0-9_:\\-/=+\\.]", "");
+            String structured = extractKeychainKey(sb.toString());
+            if (!structured.isEmpty()) {
+                return structured;
+            }
+            String fallback = sb.toString().replaceAll("[^A-Za-z0-9_:\\-/=+\\.]", "");
+            return fallback.length() > 80 ? fallback.substring(0, 80) : fallback;
         } catch (Throwable t) {
             return "?";
         }
-    }
-
-    /** 宽松匹配：stored 签名包含 copy 签名中的关键 token（如 service/account）即视为命中。 */
-    private static boolean keychainSigMatches(String storedSig, String querySig) {
-        if (storedSig == null || querySig == null || querySig.length() < 8) {
-            return false;
-        }
-        return storedSig.contains(querySig.substring(Math.max(0, querySig.length() / 3)))
-            || querySig.contains(storedSig.substring(Math.max(0, storedSig.length() / 3)))
-            || storedSig.equals(querySig);
     }
 
     private void recordSyscallFailure(int nr, long ret, String pathHint) {
@@ -7115,6 +7144,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                 {"/System/Library/ApplePTP/PTPDeviceInfoDataset.plist", plist},
                 {"/var/containers/Data/System/com.apple.geod/.com.apple.mobile_container_manager.metadata.plist", plist},
                 {"/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/.com.apple.mobile_container_manager.metadata.plist", plist},
+                {"/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches/com.apple.IconsCache/store-source-registry.map", ""},
             };
             int seeded = 0;
             for (String[] f : files) {

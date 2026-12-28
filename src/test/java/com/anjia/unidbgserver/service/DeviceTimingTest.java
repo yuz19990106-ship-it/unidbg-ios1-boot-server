@@ -238,4 +238,20 @@ class DeviceTimingTest {
             GraceIpaEngine.parseMsScenes(" cold_start , after_launch , ")
         );
     }
+
+    @Test
+    void keychainKeyExtractionAndBindPortGuardWorkCorrectly() {
+        assertEquals(
+            "com.bytedance.safeguard.data|1798458850645",
+            GraceIpaEngine.extractKeychainKey("bplist00|com.bytedance.safeguard.data|1798458850645|NSDictionary")
+        );
+        assertEquals("", GraceIpaEngine.extractKeychainKey("16.1.1|Apple Inc."));
+        assertEquals("", GraceIpaEngine.extractKeychainKey(null));
+
+        assertFalse(GraceIpaEngine.isPrivilegedBindPort(0));
+        assertTrue(GraceIpaEngine.isPrivilegedBindPort(80));
+        assertTrue(GraceIpaEngine.isPrivilegedBindPort(443));
+        assertFalse(GraceIpaEngine.isPrivilegedBindPort(1024));
+        assertFalse(GraceIpaEngine.isPrivilegedBindPort(8080));
+    }
 }
