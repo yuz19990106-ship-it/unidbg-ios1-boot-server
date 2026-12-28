@@ -620,8 +620,15 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                         DoubaoV16RequestSupport.DEFAULT_DEVICE_MODEL);
                     final String hwModel = System.getProperty("dtrait.hwModel", "D53gAP");
                     final String hostname = System.getProperty("dtrait.hostname", "iPhone");
+                    final String osVersion = System.getProperty("dtrait.osVersion", "16.1.1");
+                    final String osBuild = System.getProperty("dtrait.osBuild", "20B101");
+                    final String osRelease = System.getProperty("dtrait.osRelease", "22.1.0");
                     final int hwNcpu = Integer.getInteger("dtrait.hwNcpu", 6);
                     final long hwMemSize = Long.getLong("dtrait.hwMemSize", 4L * 1024L * 1024L * 1024L);
+                    final long hwPhysMem = 0x80000000L;
+                    final String bootSessionUuid = deterministicUuidV4(
+                        System.getProperty("dtrait.bootSessionSeed",
+                            System.getProperty("dtrait.deviceId", workDir.getAbsolutePath())));
                     // 历史系统激活/开机时间不再写死为进程级 final：改由 currentTiming() 按设备读取
                     // （见 registerDeviceTiming / DeviceTiming），syscall hook 每次动态取值。
                     return new DarwinARM64Emulator(executableBundlePath, rootDir, backendFactories, getEnvs(rootDir)) {
@@ -773,6 +780,28 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                                             // Indirect syscall ABI (syscall(2)): x16=0, x0=NR, args shifted by one (x1..)
                                             nr = (int) ctx.getXLong(0);
                                             argBase = 1;
+                                        }
+                                        // Deny writes outside iOS app sandbox (e.g. fopen("/var/mobile/com.apple.mobileInfo", "ab+")):
+                                        // real iOS sandbox returns EPERM/EACCES -> fopen returns NULL; allowing writes triggers MetaSec x-gorgon bit 5 (0x20).
+                                        if (nr == 5 || nr == 398 || nr == 463 || nr == 464) {
+                                            boolean isAt = (nr == 463 || nr == 464);
+                                            UnidbgPointer openPathPtr = ctx.getPointerArg(argBase + (isAt ? 1 : 0));
+                                            int oflags = ctx.getIntArg(argBase + (isAt ? 2 : 1));
+                                            boolean wantsWrite = (oflags & (1 | 2 | 0x8 | 0x200 | 0x400)) != 0;
+                                            if (wantsWrite && openPathPtr != null) {
+                                                String openPath = openPathPtr.getString(0);
+                                                if (openPath != null && openPath.startsWith("/")
+                                                        && !openPath.contains("/Containers/Data/Application/")
+                                                        && !openPath.startsWith("/dev/")
+                                                        && !openPath.startsWith("/tmp/")
+                                                        && !openPath.startsWith("/private/tmp/")) {
+                                                    getMemory().setErrno(13); // EACCES
+                                                    backend.reg_write(Arm64Const.UC_ARM64_REG_X0, 13);
+                                                    long nzcv = backend.reg_read(Arm64Const.UC_ARM64_REG_NZCV).longValue();
+                                                    backend.reg_write(Arm64Const.UC_ARM64_REG_NZCV, nzcv | (1L << 29));
+                                                    return;
+                                                }
+                                            }
                                         }
                                         // Deny W_OK on read-only system paths outside app container so fid=1003.8 == "-1"
                                         if (nr == 33) {
@@ -1070,19 +1099,38 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                                                                 engineId, key, newlen,
                                                                 oldlenp != null ? oldlenp.getLong(0) : -1L, seen);
                                                         }
-                                                        // 补齐 unidbg 默认 name2oid 表缺失的 hw.* 键，避免 sysctlnametomib 失败
-                                                        // 导致 f4 10.10 d2/d4/d8/d9/d10 溢出为 2^64-1（真机 6/6/16384/1234/24000000）
+                                                        // 补齐 unidbg 默认 name2oid 表缺失/需覆写的全部 sysctlbyname 键（无痕走 syscall，
+                                                        // 绝不 HookZz Inline Hook _sysctlbyname，否则会触发 MetaSec 0x113420538 反 Hook 检出 bit 6 / 0x40）
+                                                        int customMib0 = -1;
                                                         int customMib1 = -1;
-                                                        if ("hw.pagesize".equals(key)) customMib1 = 7;
-                                                        else if ("hw.byteorder".equals(key)) customMib1 = 4;
-                                                        else if ("hw.tbfrequency".equals(key)) customMib1 = 32768;
-                                                        else if ("hw.activecpu".equals(key)) customMib1 = 25;
-                                                        else if ("hw.logicalcpu".equals(key)) customMib1 = 103;
-                                                        else if ("hw.logicalcpu_max".equals(key)) customMib1 = 104;
-                                                        else if ("hw.physicalcpu_max".equals(key)) customMib1 = 102;
-                                                        if (customMib1 >= 0 && oldp != null && oldlenp != null
+                                                        if ("hw.machine".equals(key)) { customMib0 = 6; customMib1 = 1; }
+                                                        else if ("hw.model".equals(key)) { customMib0 = 6; customMib1 = 2; }
+                                                        else if ("hw.ncpu".equals(key)) { customMib0 = 6; customMib1 = 3; }
+                                                        else if ("hw.byteorder".equals(key)) { customMib0 = 6; customMib1 = 4; }
+                                                        else if ("hw.physmem".equals(key)) { customMib0 = 6; customMib1 = 5; }
+                                                        else if ("hw.usermem".equals(key)) { customMib0 = 6; customMib1 = 6; }
+                                                        else if ("hw.pagesize".equals(key)) { customMib0 = 6; customMib1 = 7; }
+                                                        else if ("hw.l1dcachesize".equals(key)) { customMib0 = 6; customMib1 = 15; }
+                                                        else if ("hw.l2cachesize".equals(key)) { customMib0 = 6; customMib1 = 16; }
+                                                        else if ("hw.memsize".equals(key)) { customMib0 = 6; customMib1 = 24; }
+                                                        else if ("hw.activecpu".equals(key)) { customMib0 = 6; customMib1 = 25; }
+                                                        else if ("hw.physicalcpu".equals(key)) { customMib0 = 6; customMib1 = 101; }
+                                                        else if ("hw.physicalcpu_max".equals(key)) { customMib0 = 6; customMib1 = 102; }
+                                                        else if ("hw.logicalcpu".equals(key)) { customMib0 = 6; customMib1 = 103; }
+                                                        else if ("hw.logicalcpu_max".equals(key)) { customMib0 = 6; customMib1 = 104; }
+                                                        else if ("hw.cputype".equals(key)) { customMib0 = 6; customMib1 = 105; }
+                                                        else if ("hw.cpusubtype".equals(key)) { customMib0 = 6; customMib1 = 106; }
+                                                        else if ("hw.tbfrequency".equals(key)) { customMib0 = 6; customMib1 = 32768; }
+                                                        else if ("hw.availcpu".equals(key)) { customMib0 = 6; customMib1 = 9003; }
+                                                        else if ("kern.osrelease".equals(key)) { customMib0 = 1; customMib1 = 2; }
+                                                        else if ("kern.hostname".equals(key)) { customMib0 = 1; customMib1 = 10; }
+                                                        else if ("kern.osversion".equals(key)) { customMib0 = 1; customMib1 = 65; }
+                                                        else if ("kern.osproductversion".equals(key)) { customMib0 = 1; customMib1 = 9001; }
+                                                        else if ("kern.bootsessionuuid".equals(key)) { customMib0 = 1; customMib1 = 9002; }
+                                                        else if ("unidbg.debug".equals(key)) { customMib0 = 1; customMib1 = 9004; }
+                                                        if (customMib0 >= 0 && oldp != null && oldlenp != null
                                                                 && oldlenp.getLong(0) >= 8) {
-                                                            oldp.setInt(0, 6);
+                                                            oldp.setInt(0, customMib0);
                                                             oldp.setInt(4, customMib1);
                                                             oldlenp.setLong(0, 8L);
                                                             backend.reg_write(Arm64Const.UC_ARM64_REG_X0, 0);
@@ -1093,9 +1141,15 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                                                     } catch (Throwable ignored) {
                                                     }
                                                 }
-                                                // CTL_KERN(1), KERN_HOSTNAME(10) -> "iPhone"
-                                                if (mib0 == 1 && mib1 == 10) {
-                                                    byte[] bytes = (hostname + "\0").getBytes(StandardCharsets.UTF_8);
+                                                // CTL_KERN(1) string keys: osrelease(2), hostname(10), osversion(65), osproductversion(9001), bootsessionuuid(9002)
+                                                if (mib0 == 1 && (mib1 == 2 || mib1 == 10 || mib1 == 65 || mib1 == 9001 || mib1 == 9002)) {
+                                                    String kernStr;
+                                                    if (mib1 == 2) kernStr = osRelease;
+                                                    else if (mib1 == 10) kernStr = hostname;
+                                                    else if (mib1 == 65) kernStr = osBuild;
+                                                    else if (mib1 == 9001) kernStr = osVersion;
+                                                    else kernStr = bootSessionUuid;
+                                                    byte[] bytes = (kernStr + "\0").getBytes(StandardCharsets.UTF_8);
                                                     if (oldlenp != null) {
                                                         long cap = oldlenp.getLong(0);
                                                         if (oldp != null && cap > 0) {
@@ -1103,6 +1157,20 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                                                             oldp.write(0, bytes, 0, n);
                                                         }
                                                         oldlenp.setLong(0, bytes.length);
+                                                    }
+                                                    backend.reg_write(Arm64Const.UC_ARM64_REG_X0, 0);
+                                                    long nzcv = backend.reg_read(Arm64Const.UC_ARM64_REG_NZCV).longValue();
+                                                    backend.reg_write(Arm64Const.UC_ARM64_REG_NZCV, nzcv & ~(1L << 29));
+                                                    return;
+                                                }
+                                                // unidbg.debug -> 0
+                                                if (mib0 == 1 && mib1 == 9004) {
+                                                    if (oldlenp != null) {
+                                                        long cap = oldlenp.getLong(0);
+                                                        if (oldp != null && cap >= 4) {
+                                                            oldp.setInt(0, 0);
+                                                        }
+                                                        oldlenp.setLong(0, 4L);
                                                     }
                                                     backend.reg_write(Arm64Const.UC_ARM64_REG_X0, 0);
                                                     long nzcv = backend.reg_read(Arm64Const.UC_ARM64_REG_NZCV).longValue();
@@ -1125,38 +1193,60 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                                                     backend.reg_write(Arm64Const.UC_ARM64_REG_NZCV, nzcv & ~(1L << 29));
                                                     return;
                                                 }
-                                                // CTL_HW(6), HW_NCPU(3) / hw.cputype(105) / hw.cpusubtype(106) /
-                                                // hw.pagesize(7) / hw.byteorder(4) / hw.tbfrequency(32768) —— 真机 10.10 实测值：
-                                                // d6=16777228(ARM64) d7=2(ARM64E) d8=16384 d9=1234 d10=24000000
-                                                if (mib0 == 6 && (mib1 == 3 || mib1 == 105 || mib1 == 106
-                                                        || mib1 == 7 || mib1 == 4 || mib1 == 32768
-                                                        || mib1 == 25 || mib1 == 101 || mib1 == 102
-                                                        || mib1 == 103 || mib1 == 104)) {
-                                                    int val;
+                                                // CTL_HW(6) int/int64 keys: ncpu(3), byteorder(4), physmem(5), usermem(6),
+                                                // pagesize(7), l1dcachesize(15), l2cachesize(16), memsize(24), activecpu(25),
+                                                // physicalcpu(101), physicalcpu_max(102), logicalcpu(103), logicalcpu_max(104),
+                                                // cputype(105), cpusubtype(106), tbfrequency(32768), availcpu(9003)
+                                                if (mib0 == 6 && (mib1 == 3 || mib1 == 4 || mib1 == 5 || mib1 == 6
+                                                        || mib1 == 7 || mib1 == 15 || mib1 == 16 || mib1 == 24
+                                                        || mib1 == 25 || mib1 == 101 || mib1 == 102 || mib1 == 103
+                                                        || mib1 == 104 || mib1 == 105 || mib1 == 106
+                                                        || mib1 == 32768 || mib1 == 9003)) {
+                                                    long val;
+                                                    boolean prefer64 = (mib1 == 5 || mib1 == 6 || mib1 == 7
+                                                        || mib1 == 15 || mib1 == 16 || mib1 == 24 || mib1 == 32768);
                                                     if (mib1 == 3 || mib1 == 25 || mib1 == 101 || mib1 == 102
-                                                            || mib1 == 103 || mib1 == 104) val = hwNcpu;
-                                                    else if (mib1 == 105) val = 16777228;
-                                                    else if (mib1 == 106) val = 2;
-                                                    else if (mib1 == 7) val = 16384;
-                                                    else if (mib1 == 4) val = 1234;
-                                                    else val = 24000000; // 32768: hw.tbfrequency = 24MHz
+                                                            || mib1 == 103 || mib1 == 104 || mib1 == 9003) val = hwNcpu;
+                                                    else if (mib1 == 105) val = 16777228L;
+                                                    else if (mib1 == 106) val = 2L;
+                                                    else if (mib1 == 7) val = 16384L;
+                                                    else if (mib1 == 4) val = 1234L;
+                                                    else if (mib1 == 5) val = hwPhysMem;
+                                                    else if (mib1 == 6) val = hwMemSize * 3L / 4L;
+                                                    else if (mib1 == 15) val = 131072L;
+                                                    else if (mib1 == 16) val = 4194304L;
+                                                    else if (mib1 == 24) val = hwMemSize;
+                                                    else val = 24000000L; // 32768: hw.tbfrequency = 24MHz
                                                     if (oldlenp != null) {
                                                         long cap = oldlenp.getLong(0);
-                                                        if (oldp != null && cap >= 8) {
+                                                        if (oldp == null) {
+                                                            oldlenp.setLong(0, prefer64 ? 8L : 4L);
+                                                        } else if (prefer64 && cap >= 8) {
                                                             oldp.setLong(0, val);
-                                                        } else if (oldp != null && cap >= 4) {
-                                                            oldp.setInt(0, val);
+                                                            oldlenp.setLong(0, 8L);
+                                                        } else if (!prefer64 && cap >= 4) {
+                                                            if (cap >= 8) {
+                                                                oldp.setLong(0, val);
+                                                                oldlenp.setLong(0, 8L);
+                                                            } else {
+                                                                oldp.setInt(0, (int) val);
+                                                                oldlenp.setLong(0, 4L);
+                                                            }
+                                                        } else if (cap >= 4) {
+                                                            oldp.setInt(0, (int) val);
+                                                            oldlenp.setLong(0, 4L);
+                                                        } else {
+                                                            oldlenp.setLong(0, prefer64 ? 8L : 4L);
                                                         }
-                                                        oldlenp.setLong(0, cap >= 8 ? 8L : 4L);
                                                     }
                                                     backend.reg_write(Arm64Const.UC_ARM64_REG_X0, 0);
                                                     long nzcv = backend.reg_read(Arm64Const.UC_ARM64_REG_NZCV).longValue();
                                                     backend.reg_write(Arm64Const.UC_ARM64_REG_NZCV, nzcv & ~(1L << 29));
                                                     return;
                                                 }
-                                                // CTL_HW(6), HW_MODEL(2) -> D53gAP (matches iPhone13,2)
-                                                if (mib0 == 6 && mib1 == 2) {
-                                                    byte[] bytes = (hwModel + "\0").getBytes(StandardCharsets.UTF_8);
+                                                // CTL_HW(6), HW_MACHINE(1) -> iPhone13,2; HW_MODEL(2) -> D53gAP
+                                                if (mib0 == 6 && (mib1 == 1 || mib1 == 2)) {
+                                                    byte[] bytes = ((mib1 == 1 ? hwMachine : hwModel) + "\0").getBytes(StandardCharsets.UTF_8);
                                                     if (oldlenp != null) {
                                                         long cap = oldlenp.getLong(0);
                                                         if (oldp != null && cap > 0) {
@@ -1164,19 +1254,6 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                                                             oldp.write(0, bytes, 0, n);
                                                         }
                                                         oldlenp.setLong(0, bytes.length);
-                                                    }
-                                                    backend.reg_write(Arm64Const.UC_ARM64_REG_X0, 0);
-                                                    long nzcv = backend.reg_read(Arm64Const.UC_ARM64_REG_NZCV).longValue();
-                                                    backend.reg_write(Arm64Const.UC_ARM64_REG_NZCV, nzcv & ~(1L << 29));
-                                                    return;
-                                                }
-                                                // CTL_HW(6), HW_MEMSIZE(24) -> 4GB
-                                                if (mib0 == 6 && mib1 == 24) {
-                                                    if (oldlenp != null) {
-                                                        if (oldp != null && oldlenp.getLong(0) >= 8) {
-                                                            oldp.setLong(0, hwMemSize);
-                                                        }
-                                                        oldlenp.setLong(0, 8L);
                                                     }
                                                     backend.reg_write(Arm64Const.UC_ARM64_REG_X0, 0);
                                                     long nzcv = backend.reg_read(Arm64Const.UC_ARM64_REG_NZCV).longValue();
@@ -3886,120 +3963,13 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
     }
 
     /**
-     * sysctlbyname 名字路由：把 NAME2OID 实测的 22 个失败键直接在本层应答（不再落到 unidbg 默认实现返回 -1）。
-     * 值全部对齐真机 iPhone13,2 / iOS 16.1.1：hw.machine=iPhone13,2、hw.model=D53gAP、ncpu=6、
-     * pagesize=16384、tbfrequency=24MHz、cputype=CPU_TYPE_ARM64(0x0100000C)、cpusubtype=0(ARM64_ALL)。
-     * 未知名（如 security.mac.sandbox.sentinel / unidbg.debug 之外的）仍透传原实现。
+     * sysctlbyname 名字路由已整体迁移至 ARM64SyscallHandler 的 SYS___sysctl(202) NAME2OID + OID 应答：
+     * 严禁对 libsystem_c.dylib 的 _sysctlbyname 使用 HookZz Inline Hook（会覆写入口指令为 ldr x17,#8; br x17，
+     * 直接触发 MetaSec 0x113420538 反 Hook 扫描并置位 x-gorgon bit 6 / 0x40）。
      */
     private void installSysctlByNameRouter(Emulator<DarwinFileIO> emu) {
-        try {
-            Symbol sym = null;
-            Module symMod = null;
-            for (Module m : emu.getMemory().getLoadedModules()) {
-                sym = m.findSymbolByName("_sysctlbyname", false);
-                if (sym != null) {
-                    symMod = m;
-                    break;
-                }
-            }
-            if (sym == null) {
-                log.info("[UNIDBG-TRACE][Engine#{}][SYSCTL-BYNAME] _sysctlbyname not found, skip", engineId);
-                return;
-            }
-            final String hwMachine = System.getProperty("dtrait.hwMachine", "iPhone13,2");
-            final String hwModel = System.getProperty("dtrait.hwModel", "D53gAP");
-            final String hostname2 = System.getProperty("dtrait.hostname", "iPhone");
-            final String osVersion = System.getProperty("dtrait.osVersion", "16.1.1");
-            final String osBuild = System.getProperty("dtrait.osBuild", "20B101");
-            // iOS 16.1.1 Darwin 内核版本（uname -r）= 22.1.0，不是构建号
-            final String osRelease = System.getProperty("dtrait.osRelease", "22.1.0");
-            final long hwMemSize2 = Long.getLong("dtrait.hwMemSize", 4L * 1024L * 1024L * 1024L);
-            final long hwPhysMem2 = 0x80000000L; // 2147483648：32 位 int 上限（真机 hw.physmem）
-            final long hwCpuCount = Long.getLong("dtrait.hwCpuCount", 6L);
-            // kern.bootsessionuuid：合法的随机大写 UUID v4，同设备（seed）保持一致，绝不能全零
-            final String bootSessionUuid = deterministicUuidV4(
-                System.getProperty("dtrait.bootSessionSeed",
-                    System.getProperty("dtrait.deviceId", workDir.getAbsolutePath())));
-            IHookZz hookZz = HookZz.getInstance(emu);
-            hookZz.replace(sym, new ReplaceCallback() {
-                @Override
-                public HookStatus onCall(Emulator<?> e, long originFunction) {
-                    EditableArm64RegisterContext ctx = e.getContext();
-                    UnidbgPointer namePtr = ctx.getPointerArg(0);
-                    UnidbgPointer oldp = ctx.getPointerArg(1);
-                    UnidbgPointer oldlenp = ctx.getPointerArg(2);
-                    String name = namePtr != null ? tryReadAsciiString(emu, namePtr.peer, 64) : "";
-                    if (name == null || name.isEmpty()) {
-                        return HookStatus.RET(e, originFunction);
-                    }
-                    // kind: 0=string, 1=int32, 2=int64
-                    int kind = -1;
-                    String strOut = null;
-                    long intOut = 0L;
-                    switch (name) {
-                        case "hw.machine": kind = 0; strOut = hwMachine; break;
-                        case "hw.model": kind = 0; strOut = hwModel; break;
-                        case "kern.hostname": kind = 0; strOut = hostname2; break;
-                        case "kern.osrelease": kind = 0; strOut = osRelease; break;
-                        case "kern.osversion": kind = 0; strOut = osBuild; break;
-                        case "kern.osproductversion": kind = 0; strOut = osVersion; break;
-                        case "kern.bootsessionuuid": kind = 0; strOut = bootSessionUuid; break;
-                        case "hw.memsize": kind = 2; intOut = hwMemSize2; break;
-                        case "hw.physmem": kind = 2; intOut = hwPhysMem2; break;
-                        case "hw.usermem": kind = 2; intOut = hwMemSize2 * 3L / 4L; break;
-                        case "hw.pagesize": kind = 2; intOut = 16384L; break;
-                        case "hw.tbfrequency": kind = 2; intOut = 24000000L; break;
-                        case "hw.l1dcachesize": kind = 2; intOut = 131072L; break;
-                        case "hw.l2cachesize": kind = 2; intOut = 4194304L; break;
-                        case "hw.ncpu":
-                        case "hw.activecpu":
-                        case "hw.availcpu":
-                        case "hw.logicalcpu":
-                        case "hw.logicalcpu_max":
-                        case "hw.physicalcpu":
-                        case "hw.physicalcpu_max": kind = 1; intOut = hwCpuCount; break;
-                        case "hw.cputype": kind = 1; intOut = 16777228L; break; // 0x0100000C = CPU_TYPE_ARM64
-                        case "hw.cpusubtype": kind = 1; intOut = 2L; break; // CPU_SUBTYPE_ARM64E
-                        case "hw.byteorder": kind = 1; intOut = 1234L; break;
-                        case "unidbg.debug": kind = 1; intOut = 0L; break;
-                        default: break;
-                    }
-                    if (kind < 0) {
-                        return HookStatus.RET(e, originFunction);
-                    }
-                    try {
-                        if (oldlenp != null) {
-                            if (kind == 0) {
-                                byte[] bytes = (strOut + "\0").getBytes(StandardCharsets.UTF_8);
-                                long cap = oldlenp.getLong(0);
-                                if (oldp != null && cap > 0) {
-                                    oldp.write(0, bytes, 0, (int) Math.min(cap, bytes.length));
-                                }
-                                oldlenp.setLong(0, bytes.length);
-                            } else if (kind == 1) {
-                                long cap = oldlenp.getLong(0);
-                                if (oldp != null && cap >= 4) {
-                                    oldp.setInt(0, (int) intOut);
-                                }
-                                oldlenp.setLong(0, 4L);
-                            } else {
-                                long cap = oldlenp.getLong(0);
-                                if (oldp != null && cap >= 8) {
-                                    oldp.setLong(0, intOut);
-                                }
-                                oldlenp.setLong(0, 8L);
-                            }
-                        }
-                    } catch (Throwable ignored) {
-                    }
-                    return HookStatus.LR(e, 0L);
-                }
-            });
-            log.info("[UNIDBG-TRACE][Engine#{}][SYSCTL-BYNAME] router installed @0x{} ({})",
-                engineId, Long.toHexString(sym.getAddress()), symMod != null ? symMod.name : "?");
-        } catch (Throwable t) {
-            log.warn("[UNIDBG-TRACE][Engine#{}][SYSCTL-BYNAME] install failed: {}", engineId, t.getMessage());
-        }
+        log.info("[UNIDBG-TRACE][Engine#{}][SYSCTL-BYNAME] routed via clean SYS___sysctl(202) NAME2OID (no inline hook)",
+            engineId);
     }
 
     /** 打印本轮诊断全量清单（未解析桩命中 / sysctl 未处理与失败键 / "!notset!" 读触发点）。 */
