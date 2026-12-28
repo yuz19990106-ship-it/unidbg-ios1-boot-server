@@ -383,7 +383,20 @@ class DouBaoFullFlow:
             print(f"❌ device_register 失败: HTTP {resp.status_code}")
             return False
 
-        data = resp.json()
+        try:
+            data = resp.json()
+        except Exception as exc:
+            ce = ""
+            try:
+                ce = str((resp.headers or {}).get("Content-Encoding") or "")
+            except Exception:
+                ce = ""
+            preview = repr(getattr(resp, "content", b"")[:120])
+            print(
+                f"❌ device_register 响应 JSON 解析失败: {exc} "
+                f"(content-encoding={ce or 'none'}, preview={preview})"
+            )
+            return False
         new_did = str(data.get("device_id", 0) or 0)
         new_iid = str(data.get("install_id", 0) or 0)
         new_token = str(data.get("device_token", "") or "")

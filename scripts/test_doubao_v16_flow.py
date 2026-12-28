@@ -1580,7 +1580,8 @@ class DouBaoV16FlowTest(unittest.TestCase):
             side_effect=AssertionError("冷启 #2 已有 server_cert_sn 时不应重复拉取 get_client_cert")
         )
 
-        self.assertTrue(flow.step1_device_register(force_refresh=True))
+        with patch("doubao_device_manager.has_brotli_decoder", return_value=True):
+            self.assertTrue(flow.step1_device_register(force_refresh=True))
         self.assertFalse(flow._is_fresh_device)
         self.assertFalse(flow.device.xss_early_stage)
 
@@ -1616,6 +1617,38 @@ class DouBaoV16FlowTest(unittest.TestCase):
         self.assertIn("install_id=1298949053907433", req_hdrs.get("cookie", ""))
         self.assertEqual(dr_sign["cookie"], req_hdrs.get("cookie"))
         self.assertIn("odin_tt=ODIN1", req_hdrs.get("x-ss-cookie", ""))
+
+    def test_cold2_device_register_refresh_omits_br_when_brotli_missing(self):
+        dev = DouBaoDevice(device_info={
+            "device_id": "1439686542506107",
+            "install_id": "1298949053907433",
+        })
+        with patch("doubao_device_manager.has_brotli_decoder", return_value=False):
+            hdrs_no_br = dev.build_common_headers(
+                device_register=True,
+                device_register_refresh=True,
+            )
+        self.assertEqual(hdrs_no_br.get("Accept-Encoding"), "gzip, deflate")
+
+        with patch("doubao_device_manager.has_brotli_decoder", return_value=True):
+            hdrs_with_br = dev.build_common_headers(
+                device_register=True,
+                device_register_refresh=True,
+            )
+        self.assertEqual(hdrs_with_br.get("Accept-Encoding"), "gzip, deflate, br")
+
+        # 若服务端仍返回无法解析的非 JSON 载荷（如未解压的 br 流），step1_device_register 应返回 False 而非抛异常
+        flow = DouBaoFullFlow(allow_static_stats_collect_frame=False)
+        flow.device.device_id = "1439686542506107"
+        flow.device.install_id = "1298949053907433"
+        flow.device.device_info["bd_ticket_server_cert_sn"] = "123456789"
+        bad_resp = MagicMock()
+        bad_resp.status_code = 200
+        bad_resp.headers = {"Content-Encoding": "br"}
+        bad_resp.content = b"\x1b\x99\x00\xf8"
+        bad_resp.json.side_effect = ValueError("Extra data: line 1 column 2 (char 1)")
+        flow.device.call_api = MagicMock(return_value=bad_resp)
+        self.assertFalse(flow.step1_device_register(force_refresh=True))
 
     def test_cold2_restart_cycle_requests_dual_ri_report_scenes(self):
         import time

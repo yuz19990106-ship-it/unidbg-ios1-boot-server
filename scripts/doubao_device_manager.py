@@ -12,6 +12,7 @@
 
 import base64
 import hashlib
+import importlib.util
 import json
 import math
 import os
@@ -36,6 +37,14 @@ JULIANG_PROXY_API_URL = (
     "&trade_no=2657264786002268&sign=f3d5194f928d65925f4af6905b1b721b"
 )
 _PROXY_SOCKS_RE = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}:\d{2,5}$")
+
+
+def has_brotli_decoder() -> bool:
+    """检查当前 Python 环境是否支持 urllib3 自动解码 Brotli (`Content-Encoding: br`)。"""
+    return (
+        importlib.util.find_spec("brotli") is not None
+        or importlib.util.find_spec("brotlicffi") is not None
+    )
 
 
 def fetch_socks5_proxy(api_url: str = JULIANG_PROXY_API_URL, timeout: int = 20) -> str:
@@ -920,7 +929,11 @@ class DouBaoDevice:
             "tt-request-time": str(int(time.time() * 1000)),
             "x-tt-trace-id": new_trace_id(),
             "Accept": "application/json",
-            "Accept-Encoding": "gzip, deflate, br" if device_register_refresh else "gzip, deflate",
+            "Accept-Encoding": (
+                "gzip, deflate, br"
+                if (device_register_refresh and has_brotli_decoder())
+                else "gzip, deflate"
+            ),
             "User-Agent": (
                 f"Grace {V16_BUILD_META['app_version']} rv:{V16_BUILD_META['build_number']} "
                 f"(iPhone; iOS {self.os_version}; zh_CN) Cronet"
