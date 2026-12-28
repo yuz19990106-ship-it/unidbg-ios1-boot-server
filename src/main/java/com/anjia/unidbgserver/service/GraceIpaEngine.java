@@ -8735,6 +8735,33 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
     /**
      * 扩展版捕获入口：支持本机 loopback 回灌（relayUrl）、空白容器（freshSeed）与导出新设备 .iphonems 目录。
      */
+    static java.util.List<String> parseMsScenes(String scene) {
+        java.util.List<String> out = new java.util.ArrayList<>();
+        if (scene == null) {
+            return out;
+        }
+        for (String part : scene.split(",")) {
+            String trimmed = part.trim();
+            if (!trimmed.isEmpty()) {
+                out.add(trimmed);
+            }
+        }
+        return out;
+    }
+
+    private void invokeMsReportScene(ObjC objc, ObjcObject mgr, String sceneName, String host) {
+        if (sceneName == null || sceneName.isEmpty()) {
+            return;
+        }
+        NSString sceneStr = objc.newString(sceneName);
+        if (host != null && !host.isEmpty()) {
+            NSString hostStr = objc.newString(host);
+            mgr.call("report:toHost:", sceneStr, hostStr);
+        } else {
+            mgr.call("reportForScene:", sceneStr);
+        }
+    }
+
     public MsCaptureOutcome triggerMsReportAndCaptureWithOptions(
         String deviceId, String installId, String scene, String host,
         String relayUrl, boolean freshSeed, String exportIphonemsDir
@@ -8786,14 +8813,10 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                         + "&iid=" + (installId != null ? installId : "");
                     applyMsIdentityFromUrl(emu, objc, mgr, fakeUrl);
                 }
-                if (scene != null && !scene.isEmpty()) {
-                    NSString sceneStr = objc.newString(scene);
-                    if (host != null && !host.isEmpty()) {
-                        NSString hostStr = objc.newString(host);
-                        mgr.call("report:toHost:", sceneStr, hostStr);
-                    } else {
-                        mgr.call("reportForScene:", sceneStr);
-                    }
+                java.util.List<String> scenes = parseMsScenes(scene);
+                int sceneIdx = 0;
+                if (!scenes.isEmpty()) {
+                    invokeMsReportScene(objc, mgr, scenes.get(0), host);
                 }
                 popAutoreleasePool(emu, pool);
                 pool = 0L;
@@ -8801,8 +8824,10 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                 eventWaitLogCount.set(0);
                 virtualSteadyClockAdvanceBudgetMs = 60_000L;
                 suppressAutoreleasePopForBgThreads = true;
-                int maxRounds = (msRelayUrl != null) ? 6 : 2;
+                int extraSceneCount = Math.max(0, scenes.size() - 1);
+                int maxRounds = ((msRelayUrl != null) ? 6 : 2) + extraSceneCount * 3;
                 boolean tokenRelayed = false;
+                int expectedReports = 1;
                 try {
                     for (int round = 0; round < maxRounds; round++) {
                         pumpDueDispatchAfterBlocks(emu);
@@ -8810,12 +8835,12 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                         if (beforeTasks > 0) {
                             emu.getThreadDispatcher().runThreads(3500, java.util.concurrent.TimeUnit.MILLISECONDS);
                         }
-                        boolean hasReport = false;
+                        int reportCount = 0;
                         boolean hasToken = false;
                         for (int i = startIdx; i < capturedMsHttpRequests.size(); i++) {
                             String u = capturedMsHttpRequests.get(i).url;
                             if (u != null && u.contains("/ri/report")) {
-                                hasReport = true;
+                                reportCount++;
                             } else if (u != null && u.contains("/sdi/get_token")) {
                                 hasToken = true;
                             }
@@ -8829,7 +8854,22 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                             emu.getThreadDispatcher().runThreads(2000, java.util.concurrent.TimeUnit.MILLISECONDS);
                             continue;
                         }
-                        if (hasReport && (hasToken || startIdx > 0)) {
+                        if (reportCount >= expectedReports && (hasToken || startIdx > 0)) {
+                            if (sceneIdx + 1 < scenes.size()) {
+                                sceneIdx++;
+                                expectedReports = reportCount + 1;
+                                String nextScene = scenes.get(sceneIdx);
+                                log.info("[UNIDBG-TRACE][Engine#{}][MS-HTTP-CAP] triggering follow-up scene='{}' (reportsSoFar={})",
+                                    engineId, nextScene, reportCount);
+                                long nextPool = pushAutoreleasePool(emu);
+                                try {
+                                    invokeMsReportScene(objc, mgr, nextScene, host);
+                                } finally {
+                                    popAutoreleasePool(emu, nextPool);
+                                }
+                                emu.getThreadDispatcher().runThreads(2000, java.util.concurrent.TimeUnit.MILLISECONDS);
+                                continue;
+                            }
                             if (msRelayUrl != null) {
                                 // relay 路径：report 发出后推进线程确保 .iphonems 落盘
                                 emu.getThreadDispatcher().runThreads(4000, java.util.concurrent.TimeUnit.MILLISECONDS);

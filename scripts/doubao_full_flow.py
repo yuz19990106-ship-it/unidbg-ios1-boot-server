@@ -266,14 +266,17 @@ class DouBaoFullFlow:
     def step1_device_register(self, force_refresh: bool = False) -> bool:
         """步骤 1/5: 设备注册（16.0.0 api-normal.doubao.com + tt_data=a + 原始密文字节签名）。
 
-        force_refresh=True 时用于冷启 #2：复用已有 device_id/install_id/device_token/klink_egdi，
-        以 is_activated=1 刷新注册态（对齐真机冷启 #2 的 ttinstall 落盘与 needBindDtrait=False）。
+        force_refresh=True 时用于冷启 #2（对齐真机抓包 [380]）：
+        - Query 仍传 is_activated=0，保留 iid/device_id/klink_egdi；
+        - Body 复用已有 device_id/install_id/device_token/klink_egdi，回填 old_did=device_id，
+          custom.country="CN" 且 custom.network_quality=8；
+        - Header 携带四件套 Cookie/x-ss-cookie 与 sec-ts/static-sign（不带 x-neptune 与 v3 client-data）。
         """
         print("\n" + "=" * 80)
         print(
             "[步骤 1/5] 设备注册 (/service/2/device_register/)"
             if not force_refresh
-            else "[冷启 #2] 刷新设备注册 (/service/2/device_register/, is_activated=1)"
+            else "[冷启 #2] 刷新设备注册 (/service/2/device_register/, is_activated=0)"
         )
         print("=" * 80)
 
@@ -288,6 +291,11 @@ class DouBaoFullFlow:
             self.device.xss_early_stage = True
             self.device.device_info["xss_early_stage"] = True
             self._is_fresh_device = True
+        else:
+            # 冷启 #2 非首次安装冷启，后续 alice/user/launch/core 与 Cookie 均走成熟设备态
+            self._is_fresh_device = False
+            self.device.xss_early_stage = False
+            self.device.device_info["xss_early_stage"] = False
 
         info = self.device.device_info
         user_agent = (
@@ -307,8 +315,8 @@ class DouBaoFullFlow:
             "appName": V16_BUILD_META["app_name"],
             "custom": self.app_log_custom(
                 open_method=register_open_method,
-                network_quality=5,
-                with_country=False,
+                network_quality=8 if force_refresh else 5,
+                with_country=force_refresh,
                 bool_flags=True,
             ),
             "access": "WIFI",
@@ -334,13 +342,14 @@ class DouBaoFullFlow:
         }
         # 对齐 +[BDInstallNetworkUtility onTheFlyParameter] (0x100389764-0x100389878)：
         # device_id / install_id / klink_egdi / old_did 仅在非空时写入（全新设备均省略）；
-        # device_token 必传（为空时传 ""）。
+        # 冷启 #2（真机 [380]）回填 old_did = device_id；device_token 必传（为空时传 ""）。
         if self.device.device_id:
             register_header["device_id"] = self.device.device_id
         if self.device.install_id:
             register_header["install_id"] = self.device.install_id
-        if info.get("old_did"):
-            register_header["old_did"] = str(info["old_did"])
+        old_did_val = str(info.get("old_did") or (self.device.device_id if force_refresh else "") or "")
+        if old_did_val:
+            register_header["old_did"] = old_did_val
         if self.device.klink_egdi:
             register_header["klink_egdi"] = self.device.klink_egdi
         body = {
@@ -353,13 +362,20 @@ class DouBaoFullFlow:
             include_cert=False,
             use_local_ree_v3=True,
         )
+        if force_refresh and reg_btg_headers:
+            # 真机冷启 #2 [380]：device_register 仅带 sec-ts + static-sign，不带 version/iteration/ree-public-key/client-data
+            reg_btg_headers = {
+                k: v for k, v in reg_btg_headers.items()
+                if k in ("bd-ticket-guard-sec-ts", "bd-ticket-guard-static-sign")
+            }
         resp = self.device.call_api(
             method="POST",
             url="/service/2/device_register/",
-            params={"tt_data": "a", "is_activated": "1" if force_refresh else "0"},
+            params={"tt_data": "a", "is_activated": "0"},
             body=body,
             need_tc_encrypt=True,
             device_register=True,
+            device_register_refresh=force_refresh,
             extra_headers=reg_btg_headers or None,
         )
 
@@ -404,8 +420,10 @@ class DouBaoFullFlow:
             print("  ⚠️ 服务端返回 device_id=0（16.0.0 冷注册需 tc 协议帧；建议通过 --device-file 传入有效设备态）")
         # 设备注册成功后立即走 bd-ticket-guard v3 证书签发（get_client_cert）：
         # 拿到 server_cert / server_cert_sn（十进制），后续 get_sec_ts / sinr 的 v3 头才可用。
+        # 冷启 #2 已持有有效 server_cert_sn 时复用持久化证书，不再重复签发。
         try:
-            self.device.fetch_ticket_guard_client_cert()
+            if not (force_refresh and self.device.device_info.get("bd_ticket_server_cert_sn")):
+                self.device.fetch_ticket_guard_client_cert()
         except Exception as exc:
             print(f"  ⚠️ get_client_cert 异常（继续流程）: {exc}")
         # 紧接 get_client_cert 立刻取 sec-ts（真机时序 +8.0s），后续请求即可带 static-sign
@@ -1328,6 +1346,7 @@ class DouBaoFullFlow:
         relay_server = None
         relay_thread = None
         relayed_ok = [0]
+        relayed_counts: Dict[str, int] = {"get_token": 0, "report": 0}
 
         if live_relay:
             import threading
@@ -1352,15 +1371,17 @@ class DouBaoFullFlow:
                         if ok:
                             relayed_ok[0] += 1
                         if key in ("get_token", "report"):
+                            relayed_counts[key] += 1
                             summary[key] = {
                                 "ok": ok,
                                 "http_status": resp.status_code,
                                 "body_len": len(b_bytes),
                                 "resp_len": len(resp_bytes),
                                 "relayed": True,
+                                "count": relayed_counts[key],
                             }
                         print(
-                            f"  {'✓' if ok else '⚠️'} [RELAY] POST mssdk {key} (body={len(b_bytes)}B) "
+                            f"  {'✓' if ok else '⚠️'} [RELAY] POST mssdk {key}#{relayed_counts.get(key, 1)} (body={len(b_bytes)}B) "
                             f"-> HTTP {resp.status_code} ({len(resp_bytes)}B) 回灌 MetaSec"
                         )
                         out_payload = {
@@ -1917,7 +1938,7 @@ class DouBaoFullFlow:
             time.sleep(rem_c1)
 
         print("\n" + "=" * 80)
-        print("[冷启 #2] 二次冷启动刷新（fetch_config -> device_register(activated=1) -> app_log -> alice）")
+        print("[冷启 #2] 二次冷启动刷新（fetch_config -> device_register(activated=0) -> app_log -> mssdk×2 -> alice）")
         print("=" * 80)
         self.step_stats_collect_fetch_config()
         time.sleep(0.3)
@@ -1928,8 +1949,9 @@ class DouBaoFullFlow:
         self.step_app_log_batch1()
         time.sleep(0.5)
         if mssdk_live_relay:
+            # 对齐真机冷启 #2（real_10_2_pass/pass2）：/sdi/get_token 后连续发出 2 次 /ri/report
             self.step_mssdk_report_and_token(
-                scene="cold_start",
+                scene="cold_start,after_launch",
                 live_relay=True,
                 fresh_seed=False,
             )

@@ -224,4 +224,18 @@ class DeviceTimingTest {
         assertEquals(501, bb.getInt(0x1c8));
         assertEquals(1, bb.getInt(0x230));
     }
+
+    @Test
+    void parseMsScenesSplitsCommaSeparatedCold2Scenes() {
+        assertEquals(java.util.Collections.emptyList(), GraceIpaEngine.parseMsScenes(null));
+        assertEquals(java.util.Collections.emptyList(), GraceIpaEngine.parseMsScenes(" , "));
+        assertEquals(
+            java.util.Arrays.asList("cold_start"),
+            GraceIpaEngine.parseMsScenes("cold_start")
+        );
+        assertEquals(
+            java.util.Arrays.asList("cold_start", "after_launch"),
+            GraceIpaEngine.parseMsScenes(" cold_start , after_launch , ")
+        );
+    }
 }

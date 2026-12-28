@@ -904,6 +904,7 @@ class DouBaoDevice:
         self,
         device_register: bool = False,
         log_service: bool = False,
+        device_register_refresh: bool = False,
     ) -> Dict[str, str]:
         """构建对齐 HAR 16.0.0 与 DoubaoV16RequestSupport 的通用请求头。
 
@@ -919,13 +920,20 @@ class DouBaoDevice:
             "tt-request-time": str(int(time.time() * 1000)),
             "x-tt-trace-id": new_trace_id(),
             "Accept": "application/json",
-            "Accept-Encoding": "gzip, deflate",
+            "Accept-Encoding": "gzip, deflate, br" if device_register_refresh else "gzip, deflate",
             "User-Agent": (
                 f"Grace {V16_BUILD_META['app_version']} rv:{V16_BUILD_META['build_number']} "
                 f"(iPhone; iOS {self.os_version}; zh_CN) Cronet"
             ),
         }
-        if device_register:
+        if device_register and device_register_refresh:
+            # 对齐真机冷启 #2 [380]：无 x-neptune / bd-ticket-guard-version / iteration-version，
+            # BTG 仅由调用方通过 extra_headers 传入 sec-ts + static-sign。
+            headers.update({
+                "aid": V16_BUILD_META["aid"],
+                "x-tt-request-tag": "t=0;n=1;s=-1",
+            })
+        elif device_register:
             headers.update({
                 "aid": V16_BUILD_META["aid"],
                 "x-tt-request-tag": "t=0;n=1;s=-1",
@@ -1392,6 +1400,7 @@ class DouBaoDevice:
         need_tc_encrypt: bool = False,
         extra_headers: Optional[Dict[str, str]] = None,
         device_register: bool = False,
+        device_register_refresh: bool = False,
         log_service: bool = False,
         override_params: bool = False,
         content_type: Optional[str] = None,
@@ -1412,8 +1421,11 @@ class DouBaoDevice:
         else:
             final_params = self.build_common_params()
             if device_register:
-                # HAR #146 device_register（50 唯一键）：无 iid / flow_im_arch / is_retry
-                for drop_key in ("iid", "flow_im_arch", "is_retry"):
+                # 冷启 #1（HAR #146）：无 iid / flow_im_arch / is_retry；
+                # 冷启 #2（device_register_refresh=True，真机 [380]）：保留 iid / device_id / klink_egdi，
+                # 仅去除 flow_im_arch / is_retry。
+                drop_keys = ("flow_im_arch", "is_retry") if device_register_refresh else ("iid", "flow_im_arch", "is_retry")
+                for drop_key in drop_keys:
                     final_params.pop(drop_key, None)
             elif log_service:
                 # HAR #141 log_settings / #114 app_log（49 键）与 #46/#43 stats_collect（59 键）：无 flow_im_arch / is_retry
@@ -1427,14 +1439,15 @@ class DouBaoDevice:
 
         # 先定最终上线 Cookie 字符串，再用同一字符串签名与发送（禁止签后覆写 Cookie）。
         # 域名隔离与 HAR 16.0.0 对齐：
-        # - device_register（HAR #146）：无 Cookie / 无 x-ss-cookie；
+        # - device_register 冷启 #1（HAR #146）：无 Cookie / 无 x-ss-cookie；
+        # - device_register 冷启 #2（device_register_refresh=True，真机 [380]）：携带四件套 Cookie 与 x-ss-cookie；
         # - *.snssdk.com（如 stats_collect HAR #46/#43）：不泄漏 .doubao.com 的 odin_tt_v2/install_id/ttreq，
         #   仅在设备存有 snssdk_odin_tt 时发送；
         # - .doubao.com 接口：结构化四件套优先、不混入 device_token（HAR 0/147）。
         host = (urllib.parse.urlsplit(full_url).hostname or "").lower()
         is_snssdk_host = host.endswith(".snssdk.com") or host == "snssdk.com"
         is_chat_completion = "/chat/completion" in url
-        if device_register:
+        if device_register and not device_register_refresh:
             cookie_header = ""
             xss_cookie_header = ""
         elif is_snssdk_host:
@@ -1475,7 +1488,11 @@ class DouBaoDevice:
         elif "x-ss-stub" not in {k.lower() for k in signs}:
             signs["x-ss-stub"] = hashlib.md5(body_bytes).hexdigest().upper()
 
-        headers = self.build_common_headers(device_register=device_register, log_service=log_service)
+        headers = self.build_common_headers(
+            device_register=device_register,
+            log_service=log_service,
+            device_register_refresh=device_register_refresh,
+        )
         headers.update(signs)
         # Cookie 头直接用签名时的 wire_cookie，不再覆写（签发一致）。
         if wire_cookie:

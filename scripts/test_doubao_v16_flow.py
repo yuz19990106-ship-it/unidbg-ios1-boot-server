@@ -1537,6 +1537,119 @@ class DouBaoV16FlowTest(unittest.TestCase):
         self.assertEqual(rl_body["channel"], 2)
         self.assertIn("check_message_send_rate_limit_uplink_body", rl_body["uplink_body"])
 
+    def test_cold2_device_register_refresh_aligns_with_real_capture_380(self):
+        import urllib.parse
+
+        flow = DouBaoFullFlow(allow_static_stats_collect_frame=False)
+        flow.device.device_id = "1439686542506107"
+        flow.device.install_id = "1298949053907433"
+        flow.device.device_token = "DTOK_REAL"
+        flow.device.klink_egdi = "EGDI_REAL"
+        flow.device.odin_tt = "ODIN1"
+        flow.device.odin_tt_v2 = "V2"
+        flow.device.ttreq = "TT1"
+        flow.device.badger_sec_ts = "#heXAugAIaxVccUaPt20QdbQdCgqPLC1EFCXt6qw"
+        flow.device.device_info["bd_ticket_server_cert_sn"] = "123456789"
+        flow._is_fresh_device = True
+
+        seen = []
+
+        def fake_sign(url, body_bytes=b"", cookie=None):
+            seen.append({"stage": "sign", "url": url, "cookie": cookie})
+            return {"x-gorgon": "840460cf0800deadbeef"}
+
+        def fake_post(url, data=None, headers=None, timeout=30, stream=False):
+            seen.append({"stage": "post", "url": url, "headers": dict(headers or {}), "data": data})
+            return FakeResponse(200, {
+                "device_id": 1439686542506107,
+                "install_id": 1298949053907433,
+                "device_token": "DTOK_REAL",
+                "klink_egdi": "EGDI_REAL",
+                "new_user": 0,
+            })
+
+        def fake_get(url, headers=None, timeout=30, stream=False):
+            seen.append({"stage": "get", "url": url, "headers": dict(headers or {})})
+            return FakeResponse(200, {"error_code": 13})
+
+        flow.device.tc_encrypt = lambda s: s.encode("utf-8")
+        flow.device.generate_sign = fake_sign
+        flow.device.session.post = fake_post
+        flow.device.session.get = fake_get
+        flow.device.fetch_ticket_guard_client_cert = MagicMock(
+            side_effect=AssertionError("冷启 #2 已有 server_cert_sn 时不应重复拉取 get_client_cert")
+        )
+
+        self.assertTrue(flow.step1_device_register(force_refresh=True))
+        self.assertFalse(flow._is_fresh_device)
+        self.assertFalse(flow.device.xss_early_stage)
+
+        dr_post = [x for x in seen if x["stage"] == "post" and "/service/2/device_register/" in x["url"]][0]
+        dr_sign = [x for x in seen if x["stage"] == "sign" and "/service/2/device_register/" in x["url"]][0]
+        qs = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(dr_post["url"]).query, keep_blank_values=True))
+        self.assertEqual(qs.get("is_activated"), "0")
+        self.assertEqual(qs.get("iid"), "1298949053907433")
+        self.assertEqual(qs.get("device_id"), "1439686542506107")
+        self.assertEqual(qs.get("klink_egdi"), "EGDI_REAL")
+        self.assertNotIn("flow_im_arch", qs)
+        self.assertNotIn("is_retry", qs)
+
+        body = json.loads(dr_post["data"].decode("utf-8"))
+        hdr = body["header"]
+        self.assertEqual(hdr["device_id"], "1439686542506107")
+        self.assertEqual(hdr["install_id"], "1298949053907433")
+        self.assertEqual(hdr["old_did"], "1439686542506107")
+        self.assertEqual(hdr["device_token"], "DTOK_REAL")
+        self.assertEqual(hdr["custom"]["country"], "CN")
+        self.assertEqual(hdr["custom"]["network_quality"], 8)
+
+        req_hdrs = {k.lower(): v for k, v in dr_post["headers"].items()}
+        self.assertEqual(req_hdrs.get("accept-encoding"), "gzip, deflate, br")
+        self.assertNotIn("x-neptune", req_hdrs)
+        self.assertNotIn("bd-ticket-guard-version", req_hdrs)
+        self.assertNotIn("bd-ticket-guard-iteration-version", req_hdrs)
+        self.assertNotIn("bd-ticket-guard-client-data", req_hdrs)
+        self.assertNotIn("bd-ticket-guard-ree-public-key", req_hdrs)
+        self.assertEqual(req_hdrs.get("bd-ticket-guard-sec-ts"), "#heXAugAIaxVccUaPt20QdbQdCgqPLC1EFCXt6qw")
+        self.assertTrue(req_hdrs.get("bd-ticket-guard-static-sign"))
+        self.assertIn("odin_tt=ODIN1", req_hdrs.get("cookie", ""))
+        self.assertIn("install_id=1298949053907433", req_hdrs.get("cookie", ""))
+        self.assertEqual(dr_sign["cookie"], req_hdrs.get("cookie"))
+        self.assertIn("odin_tt=ODIN1", req_hdrs.get("x-ss-cookie", ""))
+
+    def test_cold2_restart_cycle_requests_dual_ri_report_scenes(self):
+        import time
+
+        flow = DouBaoFullFlow(allow_static_stats_collect_frame=False)
+        captured_mssdk = {}
+        flow.step_stats_collect_fetch_config = MagicMock(return_value=True)
+        flow.step1_device_register = MagicMock(return_value=True)
+        flow.step_log_settings_and_alert = MagicMock(return_value=True)
+        flow.step_app_log_batch1 = MagicMock(return_value=True)
+        flow.step2_settings_and_risk_config = MagicMock(return_value=True)
+        flow.step3_alice_launch_modules = MagicMock(return_value=True)
+        flow.step_post_launch_app_log_batch = MagicMock(return_value=True)
+        flow.step_stats_collect_second = MagicMock(return_value=True)
+
+        def fake_mssdk(**kwargs):
+            captured_mssdk.update(kwargs)
+            return {"ok": True}
+
+        flow.step_mssdk_report_and_token = fake_mssdk
+        with patch("doubao_full_flow.time.sleep"):
+            ok = flow.step_cold2_restart_cycle(
+                cold1_started_at=time.time() - 100.0,
+                cold1_min_seconds=75.0,
+                cold2_wait_seconds=0.0,
+                encrypted_dtrait="DTRAIT_HEX",
+                mssdk_live_relay=True,
+            )
+        self.assertTrue(ok)
+        flow.step1_device_register.assert_called_once_with(force_refresh=True)
+        self.assertEqual(captured_mssdk.get("scene"), "cold_start,after_launch")
+        self.assertTrue(captured_mssdk.get("live_relay"))
+        self.assertFalse(captured_mssdk.get("fresh_seed"))
+
 
 if __name__ == "__main__":
     unittest.main()
