@@ -1285,27 +1285,23 @@ class DouBaoFullFlow:
                     hdrs_map.get("passport-sdk-settings") or "device_transfer_s_0,device_transfer_ab_0"
                 ),
                 "x-vc-bdturing-sdk-version": str(hdrs_map.get("x-vc-bdturing-sdk-version") or "4.0.2"),
-                "x-tt-request-tag": str(hdrs_map.get("x-tt-request-tag") or "t=1;n=1;s=-1"),
+                "x-tt-request-tag": str(hdrs_map.get("x-tt-request-tag") or "t=0;n=0;s=0"),
                 "tt-request-time": str(hdrs_map.get("tt-request-time") or int(time.time() * 1000)),
+                "x-ss-dp": "482431",
             }
             btg_path = urllib.parse.urlsplit(target_url).path or "/"
-            # 真机 687 /ri/report 打的是 mssdk.doubao.com（/sdi/get_token 仍是 mssdk.bytedance.com）
-            is_ri_report = "/ri/report" in target_url
-            if is_ri_report and "mssdk.bytedance.com" in target_url:
+            # 对齐真机 16.0.0 HAR_1213 (#48/#95/#101) 与 HAR_1221 (#79/#83/#101)：
+            # /sdi/get_token 与 /ri/report 均走 mssdk.doubao.com，且均携带 .doubao.com Cookie、
+            # x-ss-dp=482431 与 bd-ticket-guard-* v3 头。
+            if "mssdk.bytedance.com" in target_url:
                 target_url = target_url.replace("mssdk.bytedance.com", "mssdk.doubao.com")
-            if is_ri_report:
-                # P1-5：/ri/report 保留 .doubao.com Cookie 并显式携带 x-ss-dp 与 bd-ticket-guard-*
-                extra_headers["x-ss-dp"] = "482431"
-                extra_headers.update(
-                    self.device.build_bd_ticket_guard_headers(
-                        path=btg_path,
-                        include_cert=False,
-                        use_local_ree_v3=True,
-                    )
+            extra_headers.update(
+                self.device.build_bd_ticket_guard_headers(
+                    path=btg_path,
+                    include_cert=False,
+                    use_local_ree_v3=True,
                 )
-            else:
-                # 对齐真机 HAR #66 /sdi/get_token：不带 bd-ticket-guard-*，仅带 sessionid= 空 Cookie
-                extra_headers["Cookie"] = "sessionid="
+            )
             return self.device.call_api(
                 method="POST",
                 url=target_url,
@@ -1313,9 +1309,7 @@ class DouBaoFullFlow:
                 body=body_bytes,
                 content_type="application/octet-stream",
                 override_params=True,
-                # P1-5：仅 /sdi/get_token 剥 Cookie（device_register=True）；
-                # /ri/report 保留 .doubao.com Cookie（device_register=False）
-                device_register=not is_ri_report,
+                device_register=False,
                 log_service=True,
                 extra_headers=extra_headers,
             )
