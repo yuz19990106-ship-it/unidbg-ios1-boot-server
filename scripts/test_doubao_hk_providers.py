@@ -334,7 +334,7 @@ class RedlineAndHKProxyTest(unittest.TestCase):
             if SEND_CODE_PATH in url:
                 send_count[0] += 1
                 if send_count[0] == 1:
-                    return _FakeResp(200, {"message": "error", "data": {"error_code": 1105, "description": "风控拦截"}})
+                    return _FakeResp(200, {"message": "error", "data": {"error_code": 1105, "description": "请求受限"}})
                 return _FakeResp(
                     200,
                     {"message": "success", "data": {"mobile": "+852******08", "mobile_ticket": "MT_OK", "retry_time": 60}},

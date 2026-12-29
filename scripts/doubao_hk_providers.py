@@ -963,7 +963,7 @@ class HKProxyPool:
 
 
 def mask_proxy_url(proxy_url: Optional[str]) -> str:
-    """脱敏代理 URL（隐藏账密密码），用于日志与 JSON 报告输出。"""
+    """掩码代理 URL（隐藏账密密码），用于日志与 JSON 报告输出。"""
     if not proxy_url:
         return ""
     try:

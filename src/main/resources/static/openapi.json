@@ -20,7 +20,7 @@
     { "name": "Signature", "description": "纯 Java AWS Signature V4（TTTopSignature）" },
     { "name": "BVX2", "description": "BVX2 / GZIP / ZLIB / TLV 数据解压" },
     { "name": "EnhancedDevice", "description": "iOS 仿真设备指纹、设备注册与 dtrait 生成" },
-    { "name": "Mssdk", "description": "mssdk 安全通道（MSManagerML getReportRaw:customInfo:mode:）" }
+    { "name": "Mssdk", "description": "mssdk 通道（MSManagerML getReportRaw:customInfo:mode:）" }
   ],
   "paths": {
     "/api/unified/request": {
@@ -545,7 +545,7 @@
       "post": {
         "tags": ["BVX2"],
         "summary": "解压 BVX2 / GZIP / ZLIB 数据",
-        "description": "先走纯 Java（含 16MB 安全上限与完整性校验），失败后自动回退 unidbg + libcompression。",
+        "description": "先走纯 Java（含 16MB 大小上限与完整性校验），失败后自动回退 unidbg + libcompression。",
         "requestBody": {
           "required": true,
           "content": {
@@ -559,7 +559,7 @@
         },
         "responses": {
           "200": { "description": "返回 decompressed 与 decompressedHex" },
-          "413": { "description": "解压结果超过 16MB 安全上限（已直接拦截，不再回退模拟器）" }
+          "413": { "description": "解压结果超过 16MB 大小上限（已直接拦截，不再回退模拟器）" }
         }
       }
     },
@@ -580,7 +580,7 @@
         },
         "responses": {
           "200": { "description": "返回 tlvTag、tlvLength 与解压内容" },
-          "413": { "description": "解压结果超过 16MB 安全上限（已直接拦截，不再回退模拟器）" }
+          "413": { "description": "解压结果超过 16MB 大小上限（已直接拦截，不再回退模拟器）" }
         }
       }
     },
@@ -625,7 +625,7 @@
       "post": {
         "tags": ["EnhancedDevice"],
         "summary": "使用 16.0.0 IPA 原生生成 BDInstallDtrait 绑定载荷（type=0/1）",
-        "description": "直调 16.0.0 IPA 原生 +[BDInstallDtraitBizUtil encryptDtraitWithType:timtout:path:outError:] 生成 BDInstallDtrait 绑定载荷（type=0/1，返回原始串 encrypted_dtrait 如 a0_... 及 Base64 兼容字段 bdinstall_payload_data）。支持直传 gfConfig 与 pk1/pk2 避免多副本串台；scene=23(Badger) 未就绪返回 501，不合成 sinr 信封。Badger 缺口注记（scene=23）：该链须由 BadgerHandler collect:completion: 回调产出有效 reportData；未校验通过时恒回 501（code=NOT_IMPLEMENTED），body 仅含诊断字段（decoded_len/head8_hex/error 等），不得透传残缺 payload 或冒充有效 sinr 信封；加密失败的 BDInstall 链亦不借此返回合成数据。",
+        "description": "直调 16.0.0 IPA 原生 +[BDInstallDtraitBizUtil encryptDtraitWithType:timtout:path:outError:] 生成 BDInstallDtrait 绑定载荷（type=0/1，返回原始串 encrypted_dtrait 如 a0_... 及 Base64 兼容字段 bdinstall_payload_data）。支持直传 gfConfig 与 pk1/pk2 避免多副本串台；scene=23(Badger) 未就绪返回 501，不合成 sinr 信封。Badger 缺口注记（scene=23）：该链须由 BadgerHandler collect:completion: 回调产出有效 reportData；未校验通过时恒回 501（code=NOT_IMPLEMENTED），body 仅含诊断字段（decoded_len/head8_hex/error 等），不得透传残缺 payload 或视作有效 sinr 信封；加密失败的 BDInstall 链亦不借此返回合成数据。",
         "parameters": [
           { "name": "deviceId", "in": "query", "required": false, "schema": { "type": "string" }, "description": "可选覆盖 did_dtrait，默认取当前设备档案 device_id" },
           { "name": "timeoutMs", "in": "query", "required": false, "schema": { "type": "integer", "default": 15000 }, "description": "采集与加密超时（毫秒）" },
@@ -734,7 +734,7 @@
       "post": {
         "tags": ["BdTicketGuard"],
         "summary": "bd-ticket-guard App Attest / TEE 材料（缺口契约，恒 501）",
-        "description": "缺口契约端点，非生成器：SDK 内分为两条独立链路——(1) CSR 证书签发层（BDTGCertLoader/BDTGKeyPair 向 security.snssdk.com/passport/ticket_guard/get_client_cert/ 提交 ECDSA P-256 PKCS#10 CSR 换取 client_cert/server_cert/server_sn）；(2) 硬件密钥证明层（BDTGKeyAttestationManager/TTAccountTicketGuard(Attest) 经 DCAppAttestService 向 /passport/ticket_guard/verify_pub_key|get_attestkey|attest_compensation_check/ 提交 Apple App Attest 硬件证明）。当前 unidbg-ios 0.9.9 无 App Attest 原生实现且 SecKeyCreate* 槽位为空桩，本端点恒返回 501 + status=unavailable_no_native_app_attest，headers/material 恒为空对象，绝不伪造任何 cert/sn/签名值（不得用 Java 重写算法、伪造 CSR 或空桩返回值冒充）。",
+        "description": "缺口契约端点，非生成器：SDK 内分为两条独立链路——(1) CSR 证书签发层（BDTGCertLoader/BDTGKeyPair 向 security.snssdk.com/passport/ticket_guard/get_client_cert/ 提交 ECDSA P-256 PKCS#10 CSR 换取 client_cert/server_cert/server_sn）；(2) 硬件密钥证明层（BDTGKeyAttestationManager/TTAccountTicketGuard(Attest) 经 DCAppAttestService 向 /passport/ticket_guard/verify_pub_key|get_attestkey|attest_compensation_check/ 提交 Apple App Attest 硬件证明）。当前 unidbg-ios 0.9.9 无 App Attest 原生实现且 SecKeyCreate* 槽位为空桩，本端点恒返回 501 + status=unavailable_no_native_app_attest，headers/material 恒为空对象，绝不合成任何 cert/sn/签名值（不得用 Java 重写算法、构造 CSR 或以空桩返回值替代）。",
         "requestBody": {
           "required": false,
           "content": {
@@ -756,7 +756,7 @@
     "/api/mssdk/report": {
       "post": {
         "tags": ["Mssdk"],
-        "summary": "mssdk 设备风险上报（mode=3 /ri/report）",
+        "summary": "mssdk 设备状态上报（mode=3 /ri/report）",
         "description": "直调 16.0.0 IPA 原生 -[MSManagerML getReportRaw:customInfo:mode:]（mode=3），返回原生字典及 X-Khan 请求头。",
         "parameters": [
           { "name": "reportRaw", "in": "query", "required": false, "schema": { "type": "string" }, "description": "原生方法第 1 参数 reportRaw" },
@@ -768,7 +768,7 @@
     "/api/mssdk/get-token": {
       "post": {
         "tags": ["Mssdk"],
-        "summary": "mssdk 获取安全令牌（mode=2 /sdi/get_token）",
+        "summary": "mssdk 获取令牌（mode=2 /sdi/get_token）",
         "description": "直调 16.0.0 IPA 原生 -[MSManagerML getReportRaw:customInfo:mode:]（mode=2），返回原生字典及 X-Khan 请求头。",
         "parameters": [
           { "name": "reportRaw", "in": "query", "required": false, "schema": { "type": "string" }, "description": "原生方法第 1 参数 reportRaw" },

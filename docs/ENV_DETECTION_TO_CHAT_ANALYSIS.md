@@ -23,7 +23,7 @@
 | 设备注册与激活 | `POST` | `api-normal.doubao.com/service/2/app_alert_check/` | 1 | **1** | `T+5.67s`(200) | 设备激活状态校验 |
 | Badger / Dtrait 环境特征 | `POST` | `log.snssdk.com/service/3/device_sdk/stats_collect/` | 2 | **2** | `T+0.00s`(200), `T+13.18s`(200) | 第 1 次拉取 GF 采集配置（918B→694B）；第 2 次上报 4 采集器与设备特征（1958B→693B） |
 | Badger / Dtrait 环境特征 | `POST` | `log.snssdk.com/service/2/dtrait/` | 1 | **1** | `T+3.21s`(200) | 上报 `encrypted_dtrait`（`a0_...` 30B 加密设备指纹，405B→21B） |
-| Badger / Dtrait 环境特征 | `POST` | `api0-normal-hl.doubao.com/passport/dtrait/sinr/` | 1 | **1** | `T+24.78s`(200) | 上报 Badger 完整环境与防作弊检测信封（`badger_payload_data`，2032B→69B） |
+| Badger / Dtrait 环境特征 | `POST` | `api0-normal-hl.doubao.com/passport/dtrait/sinr/` | 1 | **1** | `T+24.78s`(200) | 上报 Badger 完整环境特征信封（`badger_payload_data`，2032B→69B） |
 | MetaSec(MSSDK) 体检与令牌 | `POST` | `mssdk.bytedance.com/sdi/get_token` | 2 | **2** | `T+4.91s`(200), `T+5.45s`(200) | MetaSec 采集换取 token（各 1076B→76B），回包解密落盘 `Library/.iphonems/mssdk/ml/` |
 | MetaSec(MSSDK) 体检与令牌 | `POST` | `mssdk.doubao.com/ri/report` | 1 | **1** | `T+7.36s`(200) | MetaSec 全量设备/环境/传感器/系统信息深度采集上报（5330B→56B） |
 | TicketGuard v3 + App Attest | `POST` | `api-normal.doubao.com/passport/ticket_guard/get_client_cert/` | 1 | **1** | `T+1.10s`(200) | 提交 502B CSR 换取 TicketGuard 客户端/服务端证书（1543B） |

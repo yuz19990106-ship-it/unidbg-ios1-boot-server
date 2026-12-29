@@ -518,7 +518,7 @@ curl -X POST "http://127.0.0.1:9999/api/enhanced/stats-collect/second" \
 
 ### 9.3 Heimdallr `/monitor/collect/batch/` 完整双向解密实锤（`FlowBasicDynamic.framework` 逆向）
 
-> 此前未解的 `mon.zijieapi.com` / `mon.doubao.com` `/monitor/collect/batch/` 响应 `{"data":"<536字符 Base64 -> 400B>"}` 已通过静态逆向 `Payload/Grace.app/Frameworks/FlowBasicDynamic.framework/FlowBasicDynamic` **100% 破解并现场解出全部 5 条真实响应明文**。
+> 此前未解的 `mon.zijieapi.com` / `mon.doubao.com` `/monitor/collect/batch/` 响应 `{"data":"<536字符 Base64 -> 400B>"}` 已通过静态逆向 `Payload/Grace.app/Frameworks/FlowBasicDynamic.framework/FlowBasicDynamic` **100% 还原并现场解出全部 5 条真实响应明文**。
 
 1. **二进制定位与精确解密算法**：
    - **所在模块**：`FlowBasicDynamic.framework/FlowBasicDynamic`（179MB 动态库，Heimdallr + Hermas 均位于此而非主二进制 `Grace`）：

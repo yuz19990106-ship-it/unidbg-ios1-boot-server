@@ -10966,7 +10966,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         lastDtraitDeviceId = didKey;
     }
 
-    /** 清掉 BDInstallGFManager 单例里的高/低风险 secDtrait 缓存，防止跨设备复用同一 20B 因子/密文。 */
+    /** 清掉 BDInstallGFManager 单例里的高/低档 secDtrait 缓存，防止跨设备复用同一 20B 因子/密文。 */
     private void clearGfSecDtraitCache(ObjC objc, ObjcClass gfCls, ObjcObject gf, String reason) {
         if (objc == null || gfCls == null || gf == null) {
             return;

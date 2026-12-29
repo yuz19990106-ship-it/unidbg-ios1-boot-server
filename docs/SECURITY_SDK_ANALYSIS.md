@@ -67,7 +67,7 @@
   2. `startStatusCollectWithFetchConfig:secDtrait:retryCount:callback:` —— 采集设备状态
   3. `BDInstallDtraitGenerator` 生成 `secDtrait`，失败分支：`cache empty` → `pub key fail` → `encrypt fail` → `version empty` → `succ`
   4. `requestBindDtrait` → POST **`/passport/dtrait/sinr/`**
-- 关键字段：`secDtrait`、`highRiskSecDtrait`/`lowRiskSecDtrait`（高/低风险两档）、`passwordData`（Keychain，`passwordDataForService:account:`）、`dtrait_token`、`generateSecDtraitTimestamp`。
+- 关键字段：`secDtrait`、`highRiskSecDtrait`/`lowRiskSecDtrait`（高/低两档）、`passwordData`（Keychain，`passwordDataForService:account:`）、`dtrait_token`、`generateSecDtraitTimestamp`。
 - 加密：`p_handlePasswordDataWithParams:withEngimaType:`（内部名「Enigma」类型的密码数据加密）；`swordData:` 同属该流程。
 - `dtrait_token` 真机 dump（`work/db_dump/nova_live/final_scan/dtrait_sp.xml`）为空 → 运行时才下发、偶发为空。
 
@@ -77,7 +77,7 @@
 - 根因定位：register 响应含 `bind_dtrait=True` + `dtrait_pk1`/`dtrait_pk2`（服务端要求绑定设备 trait），而我们注册后从未调用 `/passport/dtrait/sinr/`。旧设备 HAR（`data/captured/api-normal.doubao.com_2026_12_09_13_09_33.har` entry 15）恰在 entry 14 `/chat/completion` 前 1 秒 POST 了该端点。
 - 端点细节：`content-type: application/x-www-form-urlencoded`，3 字段 = `badger_payload_data`（标准 base64，解码 1205 字节高熵）、`badger_scene="23"`、`badger_signal=<毫秒时间戳>`。响应无 Set-Cookie（服务端按 device_id 记状态）。空 payload → `error_code:-2 "decode_fail"`；旧设备 payload 配新身份 → 同样 decode_fail（payload 设备绑定，不可复用）。
 
-### Enigma 信封结构（CJPayISec，frida 真机运行时破解）
+### Enigma 信封结构（CJPayISec，真机运行时分析）
 - 加密引擎：`+[CJPayISecEngimaImpl getEngimaProtocolBy:useCert:]` 返回引擎实例；`+shouldOneKeyAssemble`=false；`+globalSM4KeyData`=16 字节 `ff4ed4169eb79feabe7c4c5bfb13270b`（硬编码全局 SM4 密钥）。
 - `-encryptDataToBinary:errorCode:`(data, NULL) 输出信封 = `<u32 BE 总长(总字节-4)>` + 顺序 TLV：每段 `<u32 BE 长度><payload>`。实测 22 字节明文 → 总 193B = [field0=32B][field1=113B][field2=32B]。
 - 字段属性（同明文多 run + 同引擎多 run 实测，`/tmp/doubao_ipa/enc_det.out`）：
@@ -154,7 +154,7 @@
 - **请求体 = Protobuf 外层信封 + 内层密文**（内层 `f4` 熵 7.97/7.79，即加密；完整逐字节解析见 `docs/MSSDK_PROTOBUF_ANALYSIS.md`）：
   - 外层字段：`f1=0x40400844`（魔数/版本）、`f2=2`、`f3=2`（仅 sdi/get_token 出现 → 即 `mode=2`；ri/report 省略）、`f4_bytes`（内层密文：ri 5584B / sdi 1072B）、`f5`（`sint64` ZigZag 编码客户端毫秒时间戳，如 `3593585850924 >> 1 = 1796792925462`）。
   - 响应（原始 Protobuf，头标 `text/plain; charset=utf-8`）：`f1=0x40240624`、`f2=2`、`f5=2`（仅 sdi）、`f6_bytes`（16B 对齐密文/令牌块：ri 返回 32B 熵 4.75、sdi 返回 64B 熵 5.71）、`f7`（仅 ri，`sint64` ZigZag 服务端毫秒时间戳 `3593585852640 >> 1 = 1796792926320`，与响应头 `x-tt-timestamp` 仅差 3ms）、`f8`（仅 ri，原始 varint 毫秒时间戳 `1796792927164`）。
-- 对应关系校正（unidbg 离线验证，2026-12-11）：`getFeatureHash:Body:` 可产出 6 个 x- 签名头；但 `getReportRaw:customInfo:mode:` 当前只产出 `X-Khan` 和 48B f4，无法构成 HAR 所需的 ri/report 5584B 或 sdi/get_token 1072B f4。直接将该 48B 结果组装后发送会被服务端拒绝；因此完整 mssdk 请求仍需先通过 App 的风险传感器采集/上报链路产生真实 f4，不能把 `X-Khan` 等同于完整报告密文。
+- 对应关系校正（unidbg 离线验证，2026-12-11）：`getFeatureHash:Body:` 可产出 6 个 x- 签名头；但 `getReportRaw:customInfo:mode:` 当前只产出 `X-Khan` 和 48B f4，无法构成 HAR 所需的 ri/report 5584B 或 sdi/get_token 1072B f4。直接将该 48B 结果组装后发送会被服务端拒绝；因此完整 mssdk 请求仍需先通过 App 的状态传感器采集/上报链路产生真实 f4，不能把 `X-Khan` 等同于完整报告密文。
 
 ---
 
@@ -194,7 +194,7 @@
 - Java 层交叉：`classes25.dex` 含 `metasec`×19、`classes35.dex` 无；两个 dex 里 **都没有** `ML_DoHttpReqSignIT`/`perseus`/`X-Khan`/`X-BD-KMSV`/`http_sign` → 这些是 native 内部标识符（JNI 侧字符串 + 头名常量），不是 Java 声明的方法名；Java 入口仍是 `ms/bd/c/p2.a`（signer 已确认）。
 
 ### .rodata http_sign 段新发现的字符串（VA）
-- **risk sensor（风险传感器）子系统**：`ri_module_isNull @0x58a4f`（`ri`=risk info 模块，对应端点 `/ri/report`）、`risk_sensor_cache @0x58b77`、`disable_risk_sensor @0x58a84`、`autoReport @0x58b44`——mssdk 内部有一个「风险传感器」收集设备 trait 并缓存在 `risk_sensor_cache`，经 `ri` 模块上报。
+- **risk sensor 子系统**：`ri_module_isNull @0x58a4f`（`ri`=risk info 模块，对应端点 `/ri/report`）、`risk_sensor_cache @0x58b77`、`disable_risk_sensor @0x58a84`、`autoReport @0x58b44`——mssdk 内部有一个传感器模块收集设备 trait 并缓存在 `risk_sensor_cache`，经 `ri` 模块上报。
 - **上报 JSON 模板**：`{"tct":{0}, "rfct":{1}} @0x58c4c`（tct/rfct 两字段）与 `{"x1":{0},"x2":{1},"x3":{2},"x4":{3},"x5":{4},"x6":{5}} @0x58dce`——`x1..x6` 正好对应 6 个 x- 头（Argus/Gorgon/Helios/Khronos/Ladon/Medusa）的 feature hash 上报格式。
 - **metasec 配置缓存文件名**：`%s.msc_d5026c8c87548131832e0a6aaea7dfda @0x58c17`（`.msc_`+32hex）。
 - **hex 表**：`0123456789abcdef @0x58a69`（小写，签名输出）、`0123456789ABCDEF @0x58d9d`（大写）。
@@ -223,7 +223,7 @@ mssdk 共 3 个 API 端点 + 1 个 HTTPDNS，均在 `mssdk.doubao.com`：
 
 | 端点 | mode | 作用 | 请求体 |
 |---|---|---|---|
-| `/ri/report` | 3 | 设备信息/风险上报 | protobuf（约 10KB） |
+| `/ri/report` | 3 | 设备信息上报 | protobuf（约 10KB） |
 | `/sdi/get_token` | 2 | 获取 token | protobuf（约 1.2KB） |
 | `/pilvinen/v1/sseelfk/haku` | 2 | 云端配置拉取（pilvinen=芬兰语「多云」；haku=「取」；`sseelfk` 为混淆路径段，带 `log_id`/`pid`/`deploy_ids`/`sdk_type`） | protobuf |
 | `dig.bdurl.net/resolve?domain=mssdk.doubao.com&...` | — | HTTPDNS 解析（.so 内明文 `dig-edge.bdurl.net`），返回真实 IP | query 签名 `sign=md5` |

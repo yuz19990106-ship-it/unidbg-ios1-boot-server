@@ -81,7 +81,7 @@
   "encryptedChannels": [
     {
       "name": "mssdk.bytedance.com/sdi/get_token & /ri/report",
-      "category": "风控与令牌",
+      "category": "令牌通道",
       "wrapper": "标准 Protobuf 信封",
       "magic": "08 c4 90 80 82 04",
       "entropy": "7.80 / 7.97",
@@ -90,7 +90,7 @@
         "field 1 (varint): 协议魔数/版本（请求 0x40400844，响应 0x40240624）",
         "field 2 (varint): 2（算法编号）",
         "field 3 (varint): 2（仅 get_token 请求）",
-        "field 4 (bytes): 1072B / 5584B 高熵加密载荷（含设备风险与环境特征）",
+        "field 4 (bytes): 1072B / 5584B 高熵加密载荷（含设备状态与环境特征）",
         "field 5 (varint): 2 × 毫秒时间戳",
         "响应 field 6 (bytes): 64B / 32B 密文；field 8: 服务端毫秒时间戳"
       ],
@@ -166,7 +166,7 @@
         "field 1 (bytes): 内含明文 ASCII device_id 与同步元信息",
         "field 2 (repeated bytes): 各同步 topic 的游标/版本号"
       ],
-      "note": "未加密纯 Protobuf，仅用于 IM/配置增量同步，不含风控检测数据。"
+      "note": "未加密纯 Protobuf，仅用于 IM/配置增量同步，不含环境检测数据。"
     }
   ],
   "endpoints": [
@@ -340,7 +340,7 @@
       "respSample": "{\"code\":0,\"msg\":\"success\"}"
     },
     {
-      "group": "风控与配置",
+      "group": "配置与通道",
       "method": "POST",
       "host": "security.snssdk.com",
       "path": "/api/byte/config/v5/",
@@ -348,12 +348,12 @@
       "sigs": "6/6",
       "reqFormat": "JSON",
       "respFormat": "JSON",
-      "summary": "安全/热修模块版本上报与下发",
+      "summary": "组件/热修模块版本上报与下发",
       "reqSample": "{\"p1\":[{\"pid\":141453,\"pname\":\"BitsDevopsBetter-7603-16000047\",\"pvc\":3}]}",
       "respSample": "{\"data\":{\"p1\":[]},\"message\":\"success\"}"
     },
     {
-      "group": "风控与配置",
+      "group": "配置与通道",
       "method": "POST",
       "host": "gecko.doubao.com",
       "path": "/gkx/api/settings/v3",
@@ -366,7 +366,7 @@
       "respSample": "{\"status\":2100,\"message\":\"already the latest\"}"
     },
     {
-      "group": "风控与配置",
+      "group": "配置与通道",
       "method": "POST",
       "host": "api-normal.doubao.com",
       "path": "/alice/bot/get_bot_list_v2",
@@ -379,7 +379,7 @@
       "respSample": "{\"code\":0,\"msg\":\"success\",\"data\":[{\"id\":\"7234781073513644036\",\"name\":\"豆包\",...}]}"
     },
     {
-      "group": "风控与配置",
+      "group": "配置与通道",
       "method": "GET",
       "host": "api-normal.doubao.com",
       "path": "/alice/call/quota",
@@ -392,7 +392,7 @@
       "respSample": "{\"code\":0,\"data\":{\"audio_quota_info\":{\"is_over_quota\":false},\"video_quota_info\":{\"is_over_quota\":false}}}"
     },
     {
-      "group": "风控与配置",
+      "group": "配置与通道",
       "method": "POST",
       "host": "api-normal.doubao.com",
       "path": "/alice/notice/update_red_dot",
@@ -512,7 +512,7 @@
           "status": 200,
           "host": "security.snssdk.com",
           "path": "/api/byte/config/v5/",
-          "category": "风控与安全",
+          "category": "协议与配置",
           "sigs": "6/6",
           "hasCookie": false,
           "hasDtrait": false,
@@ -1326,7 +1326,7 @@
           "status": 200,
           "host": "api-normal.doubao.com",
           "path": "/passport/user_info/get_sec_ts/",
-          "category": "风控与安全",
+          "category": "协议与配置",
           "sigs": "6/6",
           "hasCookie": true,
           "hasDtrait": false,
@@ -1546,7 +1546,7 @@
           "status": 200,
           "host": "mssdk.bytedance.com",
           "path": "/ri/report",
-          "category": "风控与安全",
+          "category": "协议与配置",
           "sigs": "6/6",
           "hasCookie": true,
           "hasDtrait": false,
@@ -1568,7 +1568,7 @@
           "status": 200,
           "host": "mssdk.bytedance.com",
           "path": "/sdi/get_token",
-          "category": "风控与安全",
+          "category": "协议与配置",
           "sigs": "6/6",
           "hasCookie": true,
           "hasDtrait": false,
@@ -1744,7 +1744,7 @@
           "status": 200,
           "host": "security.snssdk.com",
           "path": "/api/byte/config/v5/",
-          "category": "风控与安全",
+          "category": "协议与配置",
           "sigs": "6/6",
           "hasCookie": true,
           "hasDtrait": false,
@@ -2536,7 +2536,7 @@
           "status": 200,
           "host": "api-normal.doubao.com",
           "path": "/passport/dtrait/sinr/",
-          "category": "风控与安全",
+          "category": "协议与配置",
           "sigs": "6/6",
           "hasCookie": true,
           "hasDtrait": false,
@@ -3140,7 +3140,7 @@
           "status": 200,
           "host": "security.snssdk.com",
           "path": "/api/byte/config/v5/",
-          "category": "风控与安全",
+          "category": "协议与配置",
           "sigs": "6/6",
           "hasCookie": true,
           "hasDtrait": false,
