@@ -1716,11 +1716,16 @@ BDTuringDeviceHelper, BDTuringNoCaptchaService, BDTuringLiveDetect, BDTuringSlid
 | **Case 2E** | `api0-normal-hl` + 全量 6 Cookie 头 + `imsdk_is_auto=0` + `x-tt-request-tag=t=1;n=1;s=1` + `x-tt-cmcdv2=pi=3` | `710022002` |
 | **Case 2F** | 从 `/im/conversation/main` 与 `/im/chain/single` 提取并回填 `client_meta.last_section_id=38462507020015874`（同时已修复写入 `scripts/doubao_chat_complete.py`） | `710022002` |
 | **Case 3** | **HTTP/2（macOS `curl --http2` / SecureTransport TLS）** + `16.3.0 / 16030045` + `api0-normal-hl` + 全量 6 Cookie + `last_section_id` + `onboarding_first_met` | HTTP/2 200（响应头带 `x-tt-e-b: 1`），仍返 `710022002` |
+| **Case IP-1 / IP-2** | 切换本机出口至真机同款 `socks5h://123.184.20.249:9229`，复测 `296194658837240` 及全程同出口全新注册本地设备 `1809122675678080` | 均仍返 `710022002`（`reports/new-device-chain-20261229-112216.json`、`112412.json`） |
+| **Case P10-S1（真机同出口冷启）** | `10.10.10.10` 真机全新容器仅冷启 0 消息（`device_id=1105435259832651`，全 6 Cookie + 9 `.iphonems` + `last_section_id`），本地走**完全相同代理 `socks5h://123.184.20.249:9464`** 调 `/chat/completion` | 仍返 `710022002`（`reports/new-device-chain-20261229-130620.json`） |
+| **Case KEYHUB-T3** | 在 `1105435259832651`（真机冷启 + 同出口 `9464`）上启用 **Keyhub v2 ChaCha20 双向 Body 加密**（`get_domains/v5` 下发 `bk_k`/`bk_t`，请求头带 `x-tt-e-b: 1` / `x-tt-e-t` / `x-tt-e-p`） | `/im/chain/recent_conv` 与 `/chat/completion` 双向加解密 100% 校验通过（服务端回 `HTTP 200` + `x-tt-e-b: 1` + `x-tt-e-p`），解密后 SSE 仍返 `710022002` |
 
 ### 5.4 首聊窗口与请求体逐字段对照总结
 
 1. **HAR #14 vs 本地 `/chat/completion` JSON 请求体**：顶层 6 键与全部嵌套键 100% 一致（HAR #14 格式化后 `4,755 B`，紧凑 JSON `3,402 B`，与本地 `3,170 B` 同量级），仅缺失 `client_meta.last_section_id` 回填（已修复）。
-2. **Reqable Seg 3 首聊 10 秒增量窗口（`id=1005..1065`）**：点击首条消息瞬间（`+3.68s`）无额外隐藏业务前置接口，直接并发触发 `id=1020 CONNECT register.appattest.apple.com`、`id=1021 POST keyhub.zijieapi.com/handshake`、`id=1022 POST /chat/completion (x-tt-e-b: 1)`、`id=1023 thinkmode_memory_report`。
-3. **最终剩余边界（仅在“新游客首条 `/chat/completion`”触发）**：
-   - **Keyhub v2 应用层端到端加密**（`keyhub.zijieapi.com/handshake` + `x-tt-e-b: 1` / `x-tt-e-t` / `x-tt-e-p`，Case 3 服务端响应头亦明确返回 `x-tt-e-b: 1`）；
-   - **真机首聊同秒触发的设备侧硬件/运行态信号**（如 `register.appattest.apple.com` 与 iOS 真机运行态上下文）。
+2. **签名与 BTG 头长度全量核对**：`x-argus`(8)、`x-ladon`(8)、`x-gorgon`(52)、`x-khronos`(10)、`x-helios`(48)、`x-medusa`(660)、`x-ss-stub`(32) 及 4 个 `bd-ticket-guard-*` 头（168/96/61/88）与真机 `id=1022` **100% 逐字节长度一致**。
+3. **Reqable Seg 3 首聊 10 秒增量窗口（`id=1005..1065`）**：点击首条消息瞬间（`+3.68s`）无额外隐藏业务前置接口，直接并发触发 `id=1020 CONNECT register.appattest.apple.com`、`id=1021 POST keyhub.zijieapi.com/handshake`、`id=1022 POST /chat/completion (x-tt-e-b: 1)`、`id=1023 thinkmode_memory_report`。
+4. **最终根因定案与工程建议**：
+   - 以上 10+ 组控制变量实验（含真机冷启 + 同出口 + 全 6 Cookie + 真机 `.iphonems` + `last_section_id` + Keyhub v2 `x-tt-e-b: 1` 双向加解密 + HTTP/2）已排除全部纯协议/冷启/IP/签名/Body 加密因素；
+   - **唯一剩余差异**聚焦于真机首聊瞬间客户端底层传输与运行态上下文（Cronet BoringSSL HTTP/2 栈 / ECDH 握手 `ticket_long` / iOS 真机运行态与首聊硬件上下文）；
+   - **工程可行闭环（已由 EXP-B 与 Stage 2 100% 实证）**：只要设备在真机完成 1 次首聊解开服务端状态，后续即可脱离真机 `.iphonems` 依赖，直接由本地签名服（含本地生成 9 文件 `.iphonems` 与本地 BTG 证书）通过普通明文 `/chat/completion` 稳定高并发复跑且 100% PASS。
