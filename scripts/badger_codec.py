@@ -182,6 +182,69 @@ def decrypt_b64(
     return decrypt_wire(wire, device_id=device_id, hw_machine=hw_machine, sid=sid)
 
 
+def _format_decrypted_output(out_str: str, pretty: bool) -> str:
+    if not pretty:
+        return out_str
+    try:
+        return json.dumps(json.loads(out_str), ensure_ascii=False, indent=2)
+    except json.JSONDecodeError:
+        return out_str
+
+
+def run_self_test(
+    device_id: str = "",
+    hw_machine: str = "iPhone13,2",
+    sid: int = 23,
+) -> bool:
+    """内置自包含加解密往返测试向量（不依赖外部 /tmp 文件）。"""
+    effective_did = device_id or "3541997363421228"
+    vectors = [
+        (
+            b'{"fts":{"1003":{"0":"-1"},"1012":109,"1014":"0"},"sid":23,"signal":1797169688123}',
+            bytes.fromhex("00112233445566778899aabb"),
+            effective_did,
+            hw_machine,
+            sid,
+        ),
+        (
+            '{"msg":"豆包Badger编解码自测","empty":"","arr":[1,2,3]}'.encode("utf-8"),
+            bytes.fromhex("deadbeefcafebabe01020304"),
+            device_id,
+            hw_machine,
+            sid,
+        ),
+        (
+            b"x" * 200,
+            bytes.fromhex("0102030405060708090a0b0c"),
+            "1000000000000001",
+            "iPhone15,2",
+            23,
+        ),
+    ]
+    for idx, (plain, nonce, did, hw, vec_sid) in enumerate(vectors, start=1):
+        wire = encrypt_wire(plain, device_id=did, hw_machine=hw, sid=vec_sid, nonce=nonce)
+        dec, ok, sh, ch = decrypt_wire(wire, device_id=did, hw_machine=hw, sid=vec_sid)
+        re_wire = encrypt_wire(plain, device_id=did, hw_machine=hw, sid=vec_sid, nonce=wire[-12:])
+        assert dec == plain and ok and sh == ch and re_wire == wire, f"Vec#{idx} wire roundtrip failed!"
+
+        b64_text = encrypt_b64(plain, device_id=did, hw_machine=hw, sid=vec_sid, nonce=nonce)
+        dec_b64, ok_b64, sh_b64, ch_b64 = decrypt_b64(b64_text, device_id=did, hw_machine=hw, sid=vec_sid)
+        assert dec_b64 == plain and ok_b64 and sh_b64 == ch_b64, f"Vec#{idx} b64 roundtrip failed!"
+
+        # 篡改 1 字节密文必须触发校验失败
+        tampered = bytearray(wire)
+        tampered[0] ^= 0x01
+        _, ok_tampered, _, _ = decrypt_wire(bytes(tampered), device_id=did, hw_machine=hw, sid=vec_sid)
+        assert not ok_tampered, f"Vec#{idx} tamper check failed!"
+
+        # 错误 device_id 必须触发校验失败
+        _, ok_wrong_did, _, _ = decrypt_wire(wire, device_id=f"{did}_wrong", hw_machine=hw, sid=vec_sid)
+        assert not ok_wrong_did, f"Vec#{idx} wrong device_id check failed!"
+
+        print(f"[OK] Vec#{idx}: wire={len(wire)}B plain={len(plain)}B hash=0x{sh:08x} exact_roundtrip=True")
+    return True
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Badger v3.0 payload decrypt/encrypt tool")
     ap.add_argument("mode", choices=["decrypt", "encrypt", "self-test"])
@@ -193,23 +256,14 @@ def main() -> int:
     args = ap.parse_args()
 
     if args.mode == "self-test":
-        for idx in (1, 2):
-            wire = open(f"/tmp/badger_vec_wire_{idx}.bin", "rb").read()
-            plain = open(f"/tmp/badger_vec_plain_{idx}.bin", "rb").read()
-            dec, ok, sh, ch = decrypt_wire(
-                wire, device_id=args.device_id, hw_machine=args.hw_machine, sid=args.sid
-            )
-            re_wire = encrypt_wire(
-                plain, device_id=args.device_id, hw_machine=args.hw_machine, sid=args.sid, nonce=wire[-12:]
-            )
-            assert dec == plain and ok and re_wire == wire, f"Vec#{idx} failed!"
-            print(f"[OK] Vec#{idx}: wire={len(wire)}B plain={len(plain)}B hash=0x{sh:08x} exact_roundtrip=True")
+        run_self_test(device_id=args.device_id, hw_machine=args.hw_machine, sid=args.sid)
         return 0
 
     if not args.input:
         data = sys.stdin.read().strip()
     elif os.path.isfile(args.input):
-        raw = open(args.input, "rb").read()
+        with open(args.input, "rb") as fp:
+            raw = fp.read()
         if args.mode == "decrypt":
             try:
                 data = raw.decode("ascii").strip()
@@ -219,7 +273,7 @@ def main() -> int:
                 )
                 print(f"# hash_ok={ok} stored=0x{sh:08x} calc=0x{ch:08x}", file=sys.stderr)
                 out_str = dec.decode("utf-8", "replace")
-                print(json.dumps(json.loads(out_str), ensure_ascii=False, indent=2) if args.pretty else out_str)
+                print(_format_decrypted_output(out_str, args.pretty))
                 return 0 if ok else 2
         else:
             print(encrypt_b64(raw, device_id=args.device_id, hw_machine=args.hw_machine, sid=args.sid))
@@ -233,7 +287,7 @@ def main() -> int:
         )
         print(f"# hash_ok={ok} stored=0x{sh:08x} calc=0x{ch:08x}", file=sys.stderr)
         out_str = dec.decode("utf-8", "replace")
-        print(json.dumps(json.loads(out_str), ensure_ascii=False, indent=2) if args.pretty else out_str)
+        print(_format_decrypted_output(out_str, args.pretty))
         return 0 if ok else 2
     else:
         print(encrypt_b64(data.encode("utf-8"), device_id=args.device_id, hw_machine=args.hw_machine, sid=args.sid))

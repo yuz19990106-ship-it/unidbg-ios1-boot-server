@@ -16,12 +16,15 @@
 import argparse
 import base64
 import gzip
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 import random
+import re
 import requests
 import secrets
 import string
+import threading
 import time
 import urllib.parse
 import uuid
@@ -212,6 +215,36 @@ class DouBaoFullFlow:
         self._session_event_idx: int = 0
         self._persisted_event_idx: int = int(self.device.device_info.get("tea_persisted_event_index") or 0)
         self._session_index: int = int(self.device.device_info.get("tea_session_index") or 0)
+        self._fallback_sign_session = requests.Session()
+        self._fallback_sign_session.trust_env = False
+
+    def _post_sign_service(self, path: str, **kwargs) -> requests.Response:
+        """向本地签名服发起 POST（禁用环境代理并复用连接）。"""
+        if hasattr(self.device, "post_sign_service"):
+            return self.device.post_sign_service(path, **kwargs)
+        sess = getattr(self, "_fallback_sign_session", None)
+        if sess is None:
+            sess = requests.Session()
+            sess.trust_env = False
+            self._fallback_sign_session = sess
+        norm_path = path if path.startswith("/") else f"/{path}"
+        base = str(getattr(self.device, "sign_service", self.sign_service) or self.sign_service).rstrip("/")
+        return sess.post(f"{base}{norm_path}", **kwargs)
+
+    def reset_cold_session_state(self) -> None:
+        """模拟 App 杀掉重开（冷启 #2）：重置进程级会话态、BDTracker 密钥与旧 Badger 载荷。"""
+        self._session_id = str(uuid.uuid4()).upper()
+        self._tracker_key, self._tracker_iv = new_tracker_key_iv()
+        self._launch_monotonic = time.monotonic()
+        self._app_log_batch_count = 0
+        self._session_event_idx = 0
+        self._session_index += 1
+        if isinstance(getattr(self.device, "device_info", None), dict):
+            self.device.device_info["tea_session_index"] = self._session_index
+            self.device.device_info.pop("badger_payload_data", None)
+            self.device.device_info.pop("badger_signal", None)
+        self.device.badger_payload_data = None
+        self.device.badger_signal = 0
 
     def _next_tea_event_index(self) -> int:
         in_session = self._session_event_idx
@@ -397,14 +430,26 @@ class DouBaoFullFlow:
                 f"(content-encoding={ce or 'none'}, preview={preview})"
             )
             return False
-        new_did = str(data.get("device_id", 0) or 0)
-        new_iid = str(data.get("install_id", 0) or 0)
+        new_did = str(data.get("device_id") or "").strip()
+        new_iid = str(data.get("install_id") or "").strip()
         new_token = str(data.get("device_token", "") or "")
         new_klink_egdi = str(data.get("klink_egdi", "") or "")
-        if new_did != "0":
-            self.device.device_id = new_did
-            self.device.device_info["device_id"] = new_did
-        if new_iid != "0":
+        print(
+            f"  device_id={new_did or '0'}, install_id={new_iid or '0'}, has_token={bool(new_token)}, "
+            f"has_klink_egdi={bool(new_klink_egdi)}, has_dtrait_pk={bool(data.get('dtrait_pk1') or self.device.dtrait_pk1)}, "
+            f"new_user={data.get('new_user')}, bind_dtrait={data.get('bind_dtrait')}, "
+            f"dtrait_version={data.get('dtrait_version')}"
+        )
+        if not new_did or new_did == "0":
+            print(
+                "❌ device_register 返回无效 device_id（为空或 0），立即中止注册后续步骤"
+                "（16.0.0 冷注册需 tc 协议帧；或通过 --device-file 传入有效设备态）"
+            )
+            return False
+
+        self.device.device_id = new_did
+        self.device.device_info["device_id"] = new_did
+        if new_iid and new_iid != "0":
             self.device.install_id = new_iid
             self.device.device_info["install_id"] = new_iid
         if new_token:
@@ -425,14 +470,6 @@ class DouBaoFullFlow:
         if not force_refresh and "new_user" in data:
             self.device.device_info["initial_new_user"] = data["new_user"]
 
-        print(
-            f"  device_id={new_did}, install_id={new_iid}, has_token={bool(new_token)}, "
-            f"has_klink_egdi={bool(new_klink_egdi)}, has_dtrait_pk={bool(self.device.dtrait_pk1)}, "
-            f"new_user={data.get('new_user')}, bind_dtrait={data.get('bind_dtrait')}, "
-            f"dtrait_version={data.get('dtrait_version')}"
-        )
-        if new_did == "0":
-            print("  ⚠️ 服务端返回 device_id=0（16.0.0 冷注册需 tc 协议帧；建议通过 --device-file 传入有效设备态）")
         # 设备注册成功后立即走 bd-ticket-guard v3 证书签发（get_client_cert）：
         # 拿到 server_cert / server_cert_sn（十进制），后续 get_sec_ts / sinr 的 v3 头才可用。
         # 冷启 #2 已持有有效 server_cert_sn 时复用持久化证书，不再重复签发。
@@ -444,7 +481,6 @@ class DouBaoFullFlow:
         # 紧接 get_client_cert 立刻取 sec-ts（真机时序 +8.0s），后续请求即可带 static-sign
         try:
             if not getattr(self.device, "badger_sec_ts", ""):
-                from doubao_chat_complete import DouBaoChat
                 DouBaoChat(self.device).fetch_sec_ts()
         except Exception as exc:
             print(f"  ⚠️ 前置 get_sec_ts 异常（继续流程）: {exc}")
@@ -893,14 +929,16 @@ class DouBaoFullFlow:
             if raw_data and not gf_config:
                 gf_config = json.dumps(raw_data, ensure_ascii=False)
             self._stats_collect_gf_config = gf_config
+            if gf_config and isinstance(getattr(self.device, "device_info", None), dict):
+                self.device.device_info["gf_config"] = gf_config
             print(f"     message={sc_result.get('message')}, gf_config_len={len(gf_config)}")
             self._update_stats_collect_delay_from(raw_data)
             if sc_result.get("delay_sec") is not None:
                 self._update_stats_collect_delay_from({"delay_sec": sc_result.get("delay_sec")})
             if gf_config:
                 try:
-                    inject_resp = requests.post(
-                        f"{self.sign_service}/api/enhanced/gf-config",
+                    inject_resp = self._post_sign_service(
+                        "/api/enhanced/gf-config",
                         params={"config": gf_config},
                         timeout=10,
                     )
@@ -934,8 +972,7 @@ class DouBaoFullFlow:
                     elif isinstance(raw, str) and raw.strip().lstrip("-").isdigit():
                         delay = int(raw.strip())
             except (ValueError, TypeError):
-                import re as _re
-                m = _re.search(r'"delay_sec"\s*:\s*(-?\d+)', text)
+                m = re.search(r'"delay_sec"\s*:\s*(-?\d+)', text)
                 if m:
                     delay = int(m.group(1))
         if delay is not None:
@@ -1070,8 +1107,8 @@ class DouBaoFullFlow:
         """调用签名服原生 -[BDInstallGFManager swordData:] 将 JSON 打包为 Sword Base64 帧。"""
         try:
             raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-            resp = requests.post(
-                f"{self.sign_service}/api/enhanced/sword-pack",
+            resp = self._post_sign_service(
+                "/api/enhanced/sword-pack",
                 data=raw,
                 headers={"Content-Type": "application/json"},
                 timeout=30,
@@ -1123,8 +1160,8 @@ class DouBaoFullFlow:
         inner_header: Dict[str, Any] = {
             "aid": int(V16_BUILD_META["aid"]),
             "app_name": V16_BUILD_META["app_name"],
-            "app_version": "16.0.0.47",
-            "version_code": "16.0.0.47",
+            "app_version": APP_LOG_APP_VERSION,
+            "version_code": APP_LOG_APP_VERSION,
             "channel": V16_BUILD_META["channel"],
             "display_name": "豆包",
             "package": "com.bot.doubao",
@@ -1178,8 +1215,8 @@ class DouBaoFullFlow:
                 form["deviceModel"] = str(self.device.device_type)
             if self.device.os_version:
                 form["osVersion"] = str(self.device.os_version)
-            resp = requests.post(
-                f"{self.sign_service}/api/enhanced/stats-collect/second",
+            resp = self._post_sign_service(
+                "/api/enhanced/stats-collect/second",
                 data=form,
                 timeout=30,
             )
@@ -1231,8 +1268,8 @@ class DouBaoFullFlow:
         if self._stats_collect_gf_config:
             params["gfConfig"] = self._stats_collect_gf_config
         try:
-            resp = requests.post(
-                f"{self.sign_service}/api/enhanced/dtrait/generate",
+            resp = self._post_sign_service(
+                "/api/enhanced/dtrait/generate",
                 params=params,
                 timeout=30,
             )
@@ -1330,7 +1367,12 @@ class DouBaoFullFlow:
             print("  ⚠️ 缺少 device_id，跳过 MetaSec 上报")
             return summary
 
-        def _send_mssdk_request(target_url: str, body_bytes: bytes, raw_hdrs: Optional[Dict[str, Any]] = None):
+        def _send_mssdk_request(
+            target_url: str,
+            body_bytes: bytes,
+            raw_hdrs: Optional[Dict[str, Any]] = None,
+            timeout: int = 20,
+        ):
             hdrs_map = raw_hdrs if isinstance(raw_hdrs, dict) else {}
             extra_headers = {
                 "User-Agent": str(hdrs_map.get("user-agent") or "ByteDance-MSSDK"),
@@ -1370,6 +1412,7 @@ class DouBaoFullFlow:
                 device_register=False,
                 log_service=True,
                 extra_headers=extra_headers,
+                timeout=timeout,
             )
 
         params: Dict[str, str] = {"deviceId": str(self.device.device_id), "scene": scene}
@@ -1387,16 +1430,21 @@ class DouBaoFullFlow:
         relay_thread = None
         relayed_ok = [0]
         relayed_counts: Dict[str, int] = {"get_token": 0, "report": 0}
+        relay_lock = threading.Lock()
 
         if live_relay:
-            import threading
-            from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-
             class _RelayHandler(BaseHTTPRequestHandler):
+                timeout = 25
+
                 def log_message(self, format, *args):  # noqa: A002
                     return
 
                 def do_POST(self):  # noqa: N802
+                    try:
+                        if self.connection is not None:
+                            self.connection.settimeout(25)
+                    except OSError:
+                        pass
                     length = int(self.headers.get("Content-Length") or 0)
                     raw = self.rfile.read(length) if length > 0 else b"{}"
                     out_payload: Dict[str, Any] = {"status": 0, "bodyBase64": ""}
@@ -1404,24 +1452,28 @@ class DouBaoFullFlow:
                         req_obj = json.loads(raw.decode("utf-8"))
                         t_url = str(req_obj.get("url") or "")
                         b_bytes = base64.b64decode(str(req_obj.get("bodyBase64") or ""))
+                        raw_hdrs = req_obj.get("headers") if isinstance(req_obj.get("headers"), dict) else None
                         key = "get_token" if "/sdi/get_token" in t_url else ("report" if "/ri/report" in t_url else "other")
-                        resp = _send_mssdk_request(t_url, b_bytes)
-                        ok = resp.status_code == 200
-                        resp_bytes = resp.content or b""
-                        if ok:
-                            relayed_ok[0] += 1
-                        if key in ("get_token", "report"):
-                            relayed_counts[key] += 1
-                            summary[key] = {
-                                "ok": ok,
-                                "http_status": resp.status_code,
-                                "body_len": len(b_bytes),
-                                "resp_len": len(resp_bytes),
-                                "relayed": True,
-                                "count": relayed_counts[key],
-                            }
+                        # 保护对 self.device（含代理刷新/Cookie）与 summary/relayed_counts 的并发访问
+                        with relay_lock:
+                            resp = _send_mssdk_request(t_url, b_bytes, raw_hdrs, timeout=20)
+                            ok = resp.status_code == 200
+                            resp_bytes = resp.content or b""
+                            if ok:
+                                relayed_ok[0] += 1
+                            if key in ("get_token", "report"):
+                                relayed_counts[key] += 1
+                                summary[key] = {
+                                    "ok": ok,
+                                    "http_status": resp.status_code,
+                                    "body_len": len(b_bytes),
+                                    "resp_len": len(resp_bytes),
+                                    "relayed": True,
+                                    "count": relayed_counts[key],
+                                }
+                            seq_no = relayed_counts.get(key, 1)
                         print(
-                            f"  {'✓' if ok else '⚠️'} [RELAY] POST mssdk {key}#{relayed_counts.get(key, 1)} (body={len(b_bytes)}B) "
+                            f"  {'✓' if ok else '⚠️'} [RELAY] POST mssdk {key}#{seq_no} (body={len(b_bytes)}B) "
                             f"-> HTTP {resp.status_code} ({len(resp_bytes)}B) 回灌 MetaSec"
                         )
                         out_payload = {
@@ -1438,14 +1490,15 @@ class DouBaoFullFlow:
                     self.wfile.write(resp_json)
 
             relay_server = ThreadingHTTPServer(("127.0.0.1", 0), _RelayHandler)
+            relay_server.daemon_threads = True
             relay_port = relay_server.server_address[1]
             relay_thread = threading.Thread(target=relay_server.serve_forever, daemon=True)
             relay_thread.start()
             params["relayUrl"] = f"http://127.0.0.1:{relay_port}/relay"
 
         try:
-            cap_resp = requests.post(
-                f"{self.sign_service}/api/mssdk/capture",
+            cap_resp = self._post_sign_service(
+                "/api/mssdk/capture",
                 params=params,
                 timeout=90,
             )
@@ -1527,6 +1580,7 @@ class DouBaoFullFlow:
         open_method = str(self.device.device_info.get("open_method") or "app_icon")
 
         # 2.1 log_settings：日志配置 + 服务端时间
+        log_settings_ok = False
         settings_body = {
             "magic_tag": "ss_app_log",
             "header": self.app_log_header(open_method=open_method, network_quality=5),
@@ -1546,9 +1600,9 @@ class DouBaoFullFlow:
                     "x-tt-request-tag": "t=0;n=0;s=-1",
                 },
             )
-            ok = resp.status_code == 200
-            print(f"  {'✓' if ok else '⚠️'} POST /service/2/log_settings/ -> HTTP {resp.status_code} ({len(resp.content)}B)")
-            if ok:
+            log_settings_ok = resp.status_code == 200
+            print(f"  {'✓' if log_settings_ok else '⚠️'} POST /service/2/log_settings/ -> HTTP {resp.status_code} ({len(resp.content)}B)")
+            if log_settings_ok:
                 settings = decrypt_app_log_response(resp, key, iv)
                 self._server_time = int(settings.get("server_time") or self._server_time)
                 config = settings.get("config") or {}
@@ -1562,6 +1616,7 @@ class DouBaoFullFlow:
         # 2.2 app_alert_check：激活状态检查（空 body，form 类型）
         # HAR #120 + IPA BDInstall.m (kTTInstallServiceIsActivated) + APK com.bytedance.bdinstall.c：
         # 新设备激活前必须传 is_activated=0，仅在服务端返回 data.is_activated=1 后本地才标记为 1。
+        alert_ok = False
         is_activated_flag = "1" if self.device.device_info.get("is_activated") in (1, "1", True) else "0"
         try:
             alert_resp = self.device.call_api(
@@ -1604,7 +1659,7 @@ class DouBaoFullFlow:
                     pass
         except Exception as exc:
             print(f"  ⚠️ app_alert_check 异常（可跳过）: {exc}")
-        return True
+        return bool(log_settings_ok and alert_ok)
 
     def step_app_log_batch1(self) -> bool:
         """app_log 首包（launch + launch_trace，固定 s=-1；真机时序在 dtrait 之后）。"""
@@ -1642,10 +1697,12 @@ class DouBaoFullFlow:
             # 对齐 HAR entry #100：GET /model/api/arithmetics（www.doubao.com），响应 Set-Cookie 下发新 odin_tt
             ("GET", "https://www.doubao.com/model/api/arithmetics", None, None),
         ]
+        ok_count = 0
         for method, url, payload, ct in endpoints:
             try:
                 arith_params = None
                 arith_override = False
+                prev_odin_tt = str(getattr(self.device, "odin_tt", "") or "")
                 if "arithmetics" in url:
                     # 对齐 HAR entry101(1-based; www.doubao.com,200) 的 14 键口径：
                     # status/app_name=Grace/channel/app_version/device_platform/sdk_version/
@@ -1675,43 +1732,35 @@ class DouBaoFullFlow:
                     override_params=arith_override,
                 )
                 print(f"  {'✓' if resp.status_code == 200 else '⚠️'} {method} {url} -> HTTP {resp.status_code}")
+                if resp.status_code == 200:
+                    ok_count += 1
                 if "abtest-ch" in url and resp.status_code == 200:
                     self._backfill_ab_sdk_version(resp)
-                # 解析 Set-Cookie 中的 odin_tt，更新设备会话（HAR entry #100：odin_tt 由该接口下发）
+                # 通过 call_api 前后 self.device.odin_tt 变化判定是否由 arithmetics 下发了新 odin_tt
+                # （call_api 内已调用 sync_cookies_from_response 完整解析 Set-Cookie）。
                 if "arithmetics" in url and resp.status_code == 200:
-                    new_odin = resp.cookies.get("odin_tt") or ""
-                    if not new_odin:
-                        # 兜底读原始 Set-Cookie 头（多值头时 CookieJar 可能漏收录）。
-                        _sc = resp.headers.get("Set-Cookie", "") or ""
-                        for _part in _sc.split(";"):
-                            _part = _part.strip()
-                            if _part.startswith("odin_tt="):
-                                new_odin = _part.split("=", 1)[1].strip()
-                                break
-                    if new_odin:
-                        self.device.odin_tt = new_odin
-                        self.device.device_info["odin_tt"] = new_odin
-                        print(f"     ✓ odin_tt 已刷新: len={len(new_odin)}")
-                        # 修复②：仅 arithmetics 响应真含新 odin_tt 才清除早期标记；
-                        # status==200 但无新值时保持早期态（HAR101 后真机仍渐进切换，不能全局清）。
+                    curr_odin_tt = str(getattr(self.device, "odin_tt", "") or "")
+                    odin_updated = bool(curr_odin_tt) and (curr_odin_tt != prev_odin_tt)
+                    if odin_updated:
+                        self.device.device_info["odin_tt"] = curr_odin_tt
+                        print(f"     ✓ odin_tt 已刷新: len={len(curr_odin_tt)}")
                         if getattr(self.device, "xss_early_stage", False):
                             self.device.xss_early_stage = False
                             self.device.device_info["xss_early_stage"] = False
-                            print("     ✓ x-ss-cookie 早期阶段已结束（切换 odin_tt 单值，依据：arithmetics 响应含新 odin_tt）")
+                            print("     ✓ x-ss-cookie 早期阶段已结束（切换 odin_tt 单值，依据：arithmetics 响应刷新了 odin_tt）")
                     elif getattr(self.device, "xss_early_stage", False):
                         print(
                             "     ⚠️ arithmetics HTTP 200 但响应无新 odin_tt，保持 xss_early_stage=True"
-                            "（原因：Set-Cookie/resp.cookies 无 odin_tt，不清标记）"
+                            "（原因：call_api 后 device.odin_tt 未变化，不清标记）"
                         )
                     if self.device_file:
-                            try:
-                                with open(self.device_file, "w", encoding="utf-8") as f:
-                                    json.dump(self.device.device_info, f, ensure_ascii=False, indent=2)
-                            except Exception:
-                                pass
-            except Exception as exc:
+                        try:
+                            self.device.save_device_file(self.device_file)
+                        except Exception as save_exc:
+                            print(f"     ⚠️ 持久化设备文件失败: {save_exc}")
+            except (requests.RequestException, ValueError) as exc:
                 print(f"  ⚠️ {method} {url} 异常（可跳过）: {exc}")
-        return True
+        return ok_count > 0
 
     def _backfill_ab_sdk_version(self, resp: Any) -> None:
         """解析 abtest 响应，把实验 vid 回填为 device_info["ab_sdk_version"]。
@@ -1767,15 +1816,19 @@ class DouBaoFullFlow:
         ]
         core_ok = True
         for path, payload, required in launches:
-            resp = self.device.call_api(method="POST", url=path, body=payload)
-            ok = resp.status_code == 200
-            code = None
-            if ok:
-                try:
-                    code = resp.json().get("code")
-                except Exception:
-                    pass
-            print(f"  {'✓' if ok else '⚠️'} {path} -> HTTP {resp.status_code} code={code}")
+            try:
+                resp = self.device.call_api(method="POST", url=path, body=payload)
+                ok = resp.status_code == 200
+                code = None
+                if ok:
+                    try:
+                        code = resp.json().get("code")
+                    except (ValueError, AttributeError):
+                        pass
+                print(f"  {'✓' if ok else '⚠️'} {path} -> HTTP {resp.status_code} code={code}")
+            except (requests.RequestException, ValueError) as exc:
+                ok = False
+                print(f"  ⚠️ {path} 异常: {exc}")
             if required and not ok:
                 core_ok = False
         return core_ok
@@ -1827,12 +1880,11 @@ class DouBaoFullFlow:
     def _step_pitaya_distribute(self) -> bool:
         """真机 16.3.0 T+6.59s: POST pitaya.bytedance.com/api/v4/pitaya/distribute。"""
         try:
-            app_ver = str(V16_BUILD_META["app_version"])
             body = {
                 "fast": {"bridge": "3.16.0", "version": "2.16.0"},
                 "sdk_version": "2.16.0",
                 "model_selector": {"coreml": "1"},
-                "app_version": f"{app_ver}.45",
+                "app_version": APP_LOG_APP_VERSION,
                 "update": "all",
                 "native": {"operation": "1.0.0"},
                 "local_lib_info": {},
@@ -1876,10 +1928,6 @@ class DouBaoFullFlow:
 
     def _send_location_info(self, upload_source: str = "bdlocation_background_switch") -> bool:
         """POST /location/info/（XOR-0x9d + base64 + locinfo= 编码）。"""
-        import base64 as _b64
-        import json as _json
-        import time as _time
-
         try:
             payload = {
                 "status": {
@@ -1893,7 +1941,7 @@ class DouBaoFullFlow:
                 },
                 "is_vpn": False,
                 "is_proxy": False,
-                "timestamp": int(_time.time()),
+                "timestamp": int(time.time()),
                 "upload_source": upload_source,
                 "region_info": {
                     "locale": "zh-CN",
@@ -1901,9 +1949,9 @@ class DouBaoFullFlow:
                     "system_region": "CN",
                 },
             }
-            raw = _json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             xored = bytes(c ^ 0x9D for c in raw)
-            enc = _b64.b64encode(xored).decode("ascii")
+            enc = base64.b64encode(xored).decode("ascii")
             body = "locinfo=" + urllib.parse.quote(enc, safe="")
             resp = self.device.call_api(
                 method="POST",
@@ -1921,10 +1969,8 @@ class DouBaoFullFlow:
 
     def _send_monitor_collect_batch(self, host: str = "mon.doubao.com", phase: str = "launch") -> bool:
         """POST https://{host}/monitor/collect/batch/（对齐真机 tc 帧 + settings_params + list 事件）。"""
-        import time as _time
-
         try:
-            now_ms = int(_time.time() * 1000)
+            now_ms = int(time.time() * 1000)
             now_sec = str(now_ms // 1000)
             app_ver = str(V16_BUILD_META["app_version"])
             upd_ver = str(V16_BUILD_META["update_version_code"])
@@ -1949,13 +1995,13 @@ class DouBaoFullFlow:
                 "device_model": dev_model,
                 "appName": "nova_ai",
                 "version_name": app_ver,
-                "user_is_login": "0",
+                "user_is_login": str(self.device.user_is_login or "0"),
                 "klink_egdi": str(self.device.klink_egdi or ""),
                 "access": "WIFI",
                 "os": "iOS",
                 "device_id": str(self.device.device_id or "0"),
                 "device_brand": "iPhone",
-                "resolution": "1170*2532",
+                "resolution": self.app_log_resolution(),
                 "app_language": "zh",
                 "package_name": "com.bot.doubao",
                 "flow_app_variant": "doubao",
@@ -1978,7 +2024,7 @@ class DouBaoFullFlow:
                 "doubao_device_type": dev_model,
                 "version_code": app_ver,
                 "doubao_device_brand": "iPhone",
-                "uid": "",
+                "uid": str(self.device.uid or ""),
                 "minor_version": "1",
                 "device_type": dev_model,
                 "build_number": upd_ver,
@@ -2132,22 +2178,29 @@ class DouBaoFullFlow:
                 },
             ),
         ]
+        ok_count = 0
         for path, payload in preload_calls:
-            resp = self.device.call_api(method="POST", url=path, body=payload)
-            extra = ""
-            if path == "/im/message/send_rate_limit" and resp.status_code == 200:
-                try:
-                    rl = (
-                        resp.json()
-                        .get("downlink_body", {})
-                        .get("check_message_send_rate_limit_downlink_body", {})
-                    )
-                    if rl:
-                        extra = f" is_limit={rl.get('is_limit')} limit_time={rl.get('limit_time')}"
-                except Exception:
-                    pass
-            print(f"  {'✓' if resp.status_code == 200 else '⚠️'} {path} -> HTTP {resp.status_code}{extra}")
-        return True
+            try:
+                resp = self.device.call_api(method="POST", url=path, body=payload)
+                ok = resp.status_code == 200
+                extra = ""
+                if path == "/im/message/send_rate_limit" and ok:
+                    try:
+                        rl = (
+                            resp.json()
+                            .get("downlink_body", {})
+                            .get("check_message_send_rate_limit_downlink_body", {})
+                        )
+                        if rl:
+                            extra = f" is_limit={rl.get('is_limit')} limit_time={rl.get('limit_time')}"
+                    except (ValueError, AttributeError):
+                        pass
+                if ok:
+                    ok_count += 1
+                print(f"  {'✓' if ok else '⚠️'} {path} -> HTTP {resp.status_code}{extra}")
+            except (requests.RequestException, ValueError) as exc:
+                print(f"  ⚠️ {path} 异常（可跳过）: {exc}")
+        return ok_count > 0
 
     def step5_chat_lifecycle(
         self,
@@ -2164,21 +2217,13 @@ class DouBaoFullFlow:
 
         chat = DouBaoChat(self.device)
         self.last_chat = chat
-        chat_kwargs: Dict[str, Any] = {}
-        try:
-            import inspect
-
-            params = inspect.signature(chat.chat).parameters
-            if "sinr_wait_seconds" in params:
-                chat_kwargs["sinr_wait_seconds"] = sinr_wait_seconds
-            if "skip_dtrait_sinr" in params and skip_dtrait_sinr:
-                chat_kwargs["skip_dtrait_sinr"] = True
-            for name in params:
-                if name.startswith("retry_on_") and name.endswith("_delay"):
-                    chat_kwargs[name] = retry_chat_delay
-        except (TypeError, ValueError):
-            pass
-        result = chat.chat(message, close_after=close_after, **chat_kwargs)
+        result = chat.chat(
+            message,
+            close_after=close_after,
+            sinr_wait_seconds=sinr_wait_seconds,
+            retry_on_710022002_delay=retry_chat_delay,
+            skip_dtrait_sinr=skip_dtrait_sinr,
+        )
         self.last_sse_result = result
         return result
 
@@ -2193,8 +2238,9 @@ class DouBaoFullFlow:
         """模拟真机冷启 #2（对齐 fast-extract-doubao-guests.py 25/25 PASS 时序）。
 
         真机在冷启 #1 首问收到 710022002 后会继续停留（总冷启 #1 ~82s），随后杀掉重开进入冷启 #2：
-        刷新 stats_collect fetch_config、is_activated=1 二次 device_register、app_log launch、
-        settings/alice launch 及可选二次 mssdk 上报，再补等 cold2_wait_seconds。
+        重置进程级会话态（session_id / tracker key&iv / batch 计数 / 旧 Badger 载荷），
+        刷新 stats_collect fetch_config、is_activated=0 二次 device_register（真机 [380]）、
+        app_log launch、settings/alice launch 及可选二次 mssdk 上报，再补等 cold2_wait_seconds。
         """
         elapsed_c1 = time.time() - float(cold1_started_at or 0.0)
         rem_c1 = float(cold1_min_seconds) - elapsed_c1
@@ -2202,8 +2248,10 @@ class DouBaoFullFlow:
             print(f"\n  ⏳ [冷启 #1 尾声] 当前已运行 {elapsed_c1:.1f}s，补等 {rem_c1:.1f}s 对齐真机冷启 #1 窗口...")
             time.sleep(rem_c1)
 
+        self.reset_cold_session_state()
+
         print("\n" + "=" * 80)
-        print("[冷启 #2] 二次冷启动刷新（fetch_config -> device_register(activated=0) -> app_log -> mssdk×2 -> alice）")
+        print("[冷启 #2] 二次冷启动刷新（fetch_config -> device_register(is_activated=0) -> app_log -> mssdk×2 -> alice）")
         print("=" * 80)
         self.step_stats_collect_fetch_config()
         time.sleep(0.3)
@@ -2269,9 +2317,11 @@ class DouBaoFullFlow:
 
         # b. 设备注册（内部已含 get_client_cert → get_sec_ts → account/info/v2）
         ok = self.step1_device_register()
-        self.step_results["device_register"] = ok
-        if not ok:
+        did = str(getattr(self.device, "device_id", "") or "").strip()
+        if not ok or not did or did == "0":
+            self.step_results["device_register"] = False
             return False
+        self.step_results["device_register"] = True
         self._sync_device_timing()
         if callable(on_device_ready):
             try:
@@ -2281,8 +2331,7 @@ class DouBaoFullFlow:
         time.sleep(0.5)
 
         # c. log_settings + app_alert_check（真机在 dtrait 之前；app_log #1 在 dtrait 之后）
-        self.step_log_settings_and_alert()
-        self.step_results["log_settings_and_alert"] = True
+        self.step_results["log_settings_and_alert"] = bool(self.step_log_settings_and_alert())
         time.sleep(0.5)
 
         # d. dtrait 生成并绑定（bind_dtrait=true 时 POST /service/2/dtrait/）
@@ -2329,8 +2378,7 @@ class DouBaoFullFlow:
         time.sleep(0.5)
 
         # g. 配置中心 / AB 实验 / 策略配置 + Alice 启动模块
-        self.step2_settings_and_risk_config()
-        self.step_results["settings_and_risk_config"] = True
+        self.step_results["settings_and_risk_config"] = bool(self.step2_settings_and_risk_config())
         time.sleep(0.8)
         if not self.step3_alice_launch_modules():
             print("❌ 核心启动步骤失败，终止流程")
@@ -2379,8 +2427,7 @@ class DouBaoFullFlow:
         time.sleep(0.3)
 
         # j. 用户配置预热 + 会话闭环
-        self.step4_preload_user_and_creativity()
-        self.step_results["preload_user_and_creativity"] = True
+        self.step_results["preload_user_and_creativity"] = bool(self.step4_preload_user_and_creativity())
         time.sleep(0.5)
         result = self.step5_chat_lifecycle(
             message=message,
@@ -2398,7 +2445,7 @@ class DouBaoFullFlow:
                 mssdk_live_relay=mssdk_live_relay,
             )
             self.step_results["cold2_restart"] = bool(ok_c2)
-            self.step4_preload_user_and_creativity()
+            self.step_results["preload_user_and_creativity"] = bool(self.step4_preload_user_and_creativity())
             time.sleep(0.5)
             result = self.step5_chat_lifecycle(
                 message=message,
@@ -2432,21 +2479,22 @@ class DouBaoFullFlow:
         time.sleep(0.2)
 
         ok = self.step1_device_register()
-        self.step_results["device_register"] = bool(ok)
-        if not ok or not self.device.device_id or self.device.device_id == "0":
+        did = str(getattr(self.device, "device_id", "") or "").strip()
+        if not ok or not did or did == "0":
+            self.step_results["device_register"] = False
             return {
                 "ok": False,
                 "stage": "device_register_failed",
                 "device_id": self.device.device_id,
                 "steps": dict(self.step_results),
             }
+        self.step_results["device_register"] = True
         self._sync_device_timing()
         if persist_file:
             self.device.save_device_file(persist_file)
         time.sleep(0.3)
 
-        self.step_log_settings_and_alert()
-        self.step_results["log_settings_and_alert"] = True
+        self.step_results["log_settings_and_alert"] = bool(self.step_log_settings_and_alert())
         time.sleep(0.3)
 
         encrypted_dtrait = self.step_dtrait_generate_and_bind()
@@ -2465,8 +2513,7 @@ class DouBaoFullFlow:
         self.step_results["mssdk_report_and_token"] = bool(mssdk_res.get("ok"))
 
         if include_launch_steps:
-            self.step2_settings_and_risk_config()
-            self.step_results["settings_and_risk_config"] = True
+            self.step_results["settings_and_risk_config"] = bool(self.step2_settings_and_risk_config())
             time.sleep(0.4)
             alice_ok = self.step3_alice_launch_modules()
             self.step_results["alice_launch"] = bool(alice_ok)

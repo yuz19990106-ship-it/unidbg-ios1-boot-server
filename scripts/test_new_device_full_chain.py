@@ -11,8 +11,11 @@
 结果 JSON 落 reports/new-device-chain-<ts>.json，控制台打印逐步结论。
 """
 import argparse
+import atexit
 import json
 import os
+import secrets
+import signal
 import socket
 import subprocess
 import sys
@@ -26,42 +29,18 @@ from doubao_chat_complete import DouBaoChat  # noqa: E402
 from doubao_full_flow import DouBaoFullFlow  # noqa: E402
 
 
+def _unique_file_suffix() -> str:
+    """生成带毫秒与短随机串的文件后缀，防止并发运行文件名冲突。"""
+    now = time.time()
+    ms = int((now - int(now)) * 1000)
+    ts = time.strftime("%Y%m%d%H%M%S", time.localtime(now))
+    return f"{ts}_{ms:03d}_{secrets.token_hex(3)}"
+
+
 def persist_device(flow, path):
-    info = dict(flow.device.device_info)
-    for k in ("device_id", "install_id", "device_token", "klink_egdi",
-              "odin_tt", "odin_tt_v2", "ttreq", "dtrait_pk1", "dtrait_pk2",
-              "dtrait_pk1_version", "dtrait_pk2_version",
-              "device_type", "os_version",
-              "badger_sec_ts", "badger_sec_ts_v2", "badger_signal", "badger_payload_data",
-              "encrypted_dtrait", "x_ms_token"):
-        v = getattr(flow.device, k, None)
-        if v:
-            info[k] = v
-    rebuilt_cookie = ""
-    try:
-        rebuilt_cookie = flow.device.build_cookie_header() or getattr(flow.device, "cookie", "") or ""
-    except Exception:
-        rebuilt_cookie = getattr(flow.device, "cookie", "") or ""
-    if rebuilt_cookie:
-        info["cookie"] = rebuilt_cookie
-    # 兼容并行改动中的设备契约字段（device_info 内也可能有，取并集）
-    for k in ("encrypted_dtrait", "x_ms_token"):
-        v = flow.device.device_info.get(k)
-        if v:
-            info[k] = v
-    for k in ("bd_ree_private_key_pem", "bd_ree_public_key", "bd_ticket_client_cert",
-              "bd_ticket_server_cert_sn", "bd_ticket_server_cert_pem",
-              "bd_ticket_client_cert_x509"):
-        v = flow.device.device_info.get(k)
-        if v:
-            info[k] = v
-    if getattr(flow.device, "xss_early_stage", False):
-        info["xss_early_stage"] = True
-    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(info, f, ensure_ascii=False, indent=2)
-    print(f"设备已落盘: {path} device_id={info.get('device_id')}")
-    return path
+    saved_path = flow.device.save_device_file(path)
+    print(f"设备已落盘: {saved_path} device_id={flow.device.device_info.get('device_id')}")
+    return saved_path
 
 
 def step_share(flow: DouBaoFullFlow, sse, chat_conv_id=None) -> dict:
@@ -151,9 +130,42 @@ def main() -> int:
     # 全新设备落盘路径：register-and-chat 中途失败也能用同一设备只重试对话/分享
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     new_device_file = os.path.join(root, "data", "devices",
-                                   f"device_chain_{time.strftime('%Y%m%d%H%M%S')}.json")
+                                   f"device_chain_{_unique_file_suffix()}.json")
     phase2_proc = [None]
     phase2_log_fp = [None]
+
+    def _cleanup_phase2():
+        proc = phase2_proc[0]
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=5)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        phase2_proc[0] = None
+        if phase2_log_fp[0] is not None:
+            try:
+                phase2_log_fp[0].close()
+            except Exception:
+                pass
+            phase2_log_fp[0] = None
+
+    atexit.register(_cleanup_phase2)
+    prev_handlers = {}
+
+    def _signal_cleanup_handler(signum, _frame):
+        _cleanup_phase2()
+        raise SystemExit(128 + signum)
+
+    for _sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            prev_handlers[_sig] = signal.getsignal(_sig)
+            signal.signal(_sig, _signal_cleanup_handler)
+        except (ValueError, OSError):
+            pass
 
     def _start_per_device_signer(exported_dir: str, _mssdk_res: dict):
         jar_path = args.signer_jar or os.path.join(root, "target", "unidbg-boot-server-0.0.1-SNAPSHOT.jar")
@@ -194,47 +206,33 @@ def main() -> int:
         phase2_proc[0] = proc
         url = f"http://127.0.0.1:{port}"
         deadline = time.time() + 120
-        while time.time() < deadline:
-            if proc.poll() is not None:
-                print(f"  ❌ Phase-2 签名服异常退出 rc={proc.returncode}，日志: {log_path}")
-                _cleanup_phase2()
-                return None
-            try:
-                r = requests.get(f"{url}/api/unified/ready", timeout=2)
-                if r.status_code == 200:
-                    print(f"  ✓ Phase-2 签名服就绪: {url}")
-                    report["phase2_signer"] = {
-                        "url": url,
-                        "seed_dir": exported_dir,
-                        "idfv": vendor_id or None,
-                        "log": log_path,
-                    }
-                    return url
-            except Exception:
-                pass
-            time.sleep(1.5)
+        probe_session = requests.Session()
+        probe_session.trust_env = False
+        try:
+            while time.time() < deadline:
+                if proc.poll() is not None:
+                    print(f"  ❌ Phase-2 签名服异常退出 rc={proc.returncode}，日志: {log_path}")
+                    _cleanup_phase2()
+                    return None
+                try:
+                    r = probe_session.get(f"{url}/api/unified/ready", timeout=2)
+                    if r.status_code == 200:
+                        print(f"  ✓ Phase-2 签名服就绪: {url}")
+                        report["phase2_signer"] = {
+                            "url": url,
+                            "seed_dir": exported_dir,
+                            "idfv": vendor_id or None,
+                            "log": log_path,
+                        }
+                        return url
+                except Exception:
+                    pass
+                time.sleep(1.5)
+        finally:
+            probe_session.close()
         print(f"  ❌ Phase-2 签名服启动超时，已清理进程，日志: {log_path}")
         _cleanup_phase2()
         return None
-
-    def _cleanup_phase2():
-        proc = phase2_proc[0]
-        if proc is not None and proc.poll() is None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=5)
-            except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
-        phase2_proc[0] = None
-        if phase2_log_fp[0] is not None:
-            try:
-                phase2_log_fp[0].close()
-            except Exception:
-                pass
-            phase2_log_fp[0] = None
 
     def _persist_new_device():
         try:
@@ -339,6 +337,12 @@ def main() -> int:
         return finish(report)
     finally:
         _cleanup_phase2()
+        atexit.unregister(_cleanup_phase2)
+        for _sig, _prev in prev_handlers.items():
+            try:
+                signal.signal(_sig, _prev)
+            except (ValueError, OSError):
+                pass
 
 
 def finish(report: dict) -> int:
@@ -346,7 +350,7 @@ def finish(report: dict) -> int:
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     out_dir = os.path.join(root, "reports")
     os.makedirs(out_dir, exist_ok=True)
-    path = os.path.join(out_dir, f"new-device-chain-{time.strftime('%Y%m%d-%H%M%S')}.json")
+    path = os.path.join(out_dir, f"new-device-chain-{_unique_file_suffix()}.json")
     with open(path, "w", encoding="utf-8") as f:
         json.dump(report, f, ensure_ascii=False, indent=2)
     print("\n" + "=" * 80)

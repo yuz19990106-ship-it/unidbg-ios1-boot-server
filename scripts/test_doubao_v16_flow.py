@@ -21,12 +21,14 @@ from doubao_full_flow import (
 
 
 class FakeResponse:
-    def __init__(self, status_code=200, json_data=None, text="", lines=None, content=None):
+    def __init__(self, status_code=200, json_data=None, text="", lines=None, content=None, headers=None):
         self.status_code = status_code
         self._json = json_data
         self.text = text if text else (json.dumps(json_data) if json_data is not None else "")
         self._lines = lines or []
         self.content = content if content is not None else (self.text or "").encode("utf-8")
+        self.headers = dict(headers or {})
+        self.closed = False
 
     def json(self):
         return self._json
@@ -34,6 +36,9 @@ class FakeResponse:
     def iter_lines(self, decode_unicode=True):
         for line in self._lines:
             yield line
+
+    def close(self):
+        self.closed = True
 
 
 class DouBaoV16FlowTest(unittest.TestCase):
@@ -326,7 +331,8 @@ class DouBaoV16FlowTest(unittest.TestCase):
             return FakeResponse(200, {"code": 0})
 
         flow.device.call_api = fake_call_api
-        with patch("doubao_full_flow.time.sleep", return_value=None):
+        with patch.object(flow.device.sign_session, "post", return_value=FakeResponse(404, {})), \
+             patch("doubao_full_flow.time.sleep", return_value=None):
             ok = flow.run_full_flow("你好")
 
         self.assertTrue(ok)
@@ -384,11 +390,11 @@ class DouBaoV16FlowTest(unittest.TestCase):
 
         flow.device.call_api = fake_call_api
 
-        # GF 注入改为直连 requests.post（不走 SOCKS 代理），patch doubao_full_flow.requests
+        # GF 注入通过 sign_session.post（trust_env=False，不走 SOCKS/环境代理）
         # 同时 mock 静态引导帧读取，保证干净仓库/CI（无本地 data/captured/）下也可离线复现
         with patch("doubao_full_flow.load_stats_collect_fetch_config_body", return_value="FAKE_FETCH_CFG_FRAME=="), \
              patch("doubao_full_flow.load_stats_collect_dtrait_body", return_value="FAKE_DTRAIT_FRAME=="), \
-             patch("doubao_full_flow.requests.post", return_value=FakeResponse(200, {"config_len": 9, "engine_ready": True})) as mock_inject:
+             patch.object(flow.device.sign_session, "post", return_value=FakeResponse(200, {"config_len": 9, "engine_ready": True})) as mock_inject:
             ok = flow.step_app_log_reporting()
 
         self.assertTrue(ok)
@@ -399,9 +405,10 @@ class DouBaoV16FlowTest(unittest.TestCase):
         stats_params = next(p for u, p in calls if "stats_collect" in u)
         self.assertEqual(stats_params, STATS_COLLECT_EXTRA_PARAMS)
 
-        inject_url = mock_inject.call_args[0][0]
-        self.assertEqual(inject_url, "http://127.0.0.1:9999/api/enhanced/gf-config")
-        self.assertEqual(mock_inject.call_args[1]["params"], {"config": "GFCFG0001"})
+        gf_calls = [c for c in mock_inject.call_args_list if c[0][0].endswith("/api/enhanced/gf-config")]
+        self.assertTrue(gf_calls)
+        self.assertEqual(gf_calls[0][0][0], "http://127.0.0.1:9999/api/enhanced/gf-config")
+        self.assertEqual(gf_calls[0][1]["params"], {"config": "GFCFG0001"})
 
     def test_app_log_reporting_skips_injection_when_stats_collect_fails(self):
         flow = DouBaoFullFlow(allow_static_stats_collect_frame=True)
@@ -415,8 +422,9 @@ class DouBaoV16FlowTest(unittest.TestCase):
         flow.device.call_api = fake_call_api
         flow.device.session.post = MagicMock()
 
-        with patch(
-            "doubao_full_flow.requests.post",
+        with patch.object(
+            flow.device.sign_session,
+            "post",
             return_value=FakeResponse(200, {"config_len": 9, "engine_ready": True}),
         ):
             ok = flow.step_app_log_reporting()
@@ -427,10 +435,8 @@ class DouBaoV16FlowTest(unittest.TestCase):
 
 
     def test_tc_encrypt_uses_v16_endpoint_with_gzip(self):
-        import doubao_device_manager as manager
-
         device = DouBaoDevice()
-        with patch.object(manager.requests, "post", return_value=FakeResponse(200, text="74630510")) as post:
+        with patch.object(device.sign_session, "post", return_value=FakeResponse(200, text="74630510")) as post:
             out = device.tc_encrypt('{"a":1}')
 
         url = post.call_args[0][0]
@@ -458,7 +464,7 @@ class DouBaoV16FlowTest(unittest.TestCase):
         flow.device.call_api = fake_call_api
         with patch.object(full_flow, "load_stats_collect_fetch_config_body", return_value=None), \
              patch.object(full_flow, "load_stats_collect_dtrait_body", return_value=frame), \
-             patch("doubao_full_flow.requests.post", return_value=FakeResponse(200, {"config_len": 9, "engine_ready": True})):
+             patch.object(flow.device.sign_session, "post", return_value=FakeResponse(200, {"config_len": 9, "engine_ready": True})):
             ok = flow.step_app_log_reporting()
 
         self.assertTrue(ok)
@@ -488,12 +494,12 @@ class DouBaoV16FlowTest(unittest.TestCase):
         self.assertEqual(json.loads(base64.b64decode(hdrs2["bd-ticket-guard-client-data"]))["req_sign_ree"], "SIGN")
 
     def test_bd_ticket_guard_headers_from_sign_service_mock(self):
-        # 签名服回 200 available 材料时（mock，直连 requests.post 不走代理 session）带全头
+        # 签名服回 200 available 材料时（mock，直连 sign_session.post 不走代理 session）带全头
         dev = DouBaoDevice(device_info={"device_id": "1001"}, bd_ticket_guard_from_sign_service=True)
         fake = FakeResponse(200, {"available": True, "material": {
             "client_cert": "SCERT", "server_cert_sn": "SSN",
             "req_sign_ree": "SSIGN", "ree_public_key": "SREE"}})
-        with patch("doubao_device_manager.requests.post", return_value=fake) as mock_post:
+        with patch.object(dev.sign_session, "post", return_value=fake) as mock_post:
             hdrs = dev.build_bd_ticket_guard_headers()
         self.assertTrue(mock_post.call_args.args[0].endswith("/api/bd-ticket-guard/material"))
         self.assertEqual(hdrs["bd-ticket-guard-client-cert"], "SCERT")
@@ -504,19 +510,19 @@ class DouBaoV16FlowTest(unittest.TestCase):
         # 签名服 501 缺口（当前契约）时整组头不发、不填充空签名、不抛异常
         dev2 = DouBaoDevice(device_info={"device_id": "1001"}, bd_ticket_guard_from_sign_service=True)
         fake501 = FakeResponse(501, {"available": False, "missing": ["no DCAppAttestService"]})
-        with patch("doubao_device_manager.requests.post", return_value=fake501):
+        with patch.object(dev2.sign_session, "post", return_value=fake501):
             hdrs2 = dev2.build_bd_ticket_guard_headers()
         self.assertEqual(hdrs2, {})
 
         # 默认不调签名服；设备文件有材料时也不调（设备字段优先）
         dev3 = DouBaoDevice(device_info={"device_id": "1001", "bd_ticket_client_cert": "CERT"})
-        with patch("doubao_device_manager.requests.post") as mock_post3:
+        with patch.object(dev3.sign_session, "post") as mock_post3:
             dev3.build_bd_ticket_guard_headers()
             mock_post3.assert_not_called()
         dev4 = DouBaoDevice(
             device_info={"device_id": "1001", "bd_ticket_client_cert": "CERT"},
             bd_ticket_guard_from_sign_service=True)
-        with patch("doubao_device_manager.requests.post") as mock_post4:
+        with patch.object(dev4.sign_session, "post") as mock_post4:
             dev4.build_bd_ticket_guard_headers()
             mock_post4.assert_not_called()
 
@@ -582,7 +588,7 @@ class DouBaoV16FlowTest(unittest.TestCase):
         # 无显式/设备载荷时走签名服 dtrait/generate 生成路径（mock 离线）
         chat2 = DouBaoChat(DouBaoDevice(device_info={"device_id": "1001", "dtrait_pk1": "PK1", "dtrait_pk2": "PK2"}))
         chat2.device.call_api = lambda method, url, **kw: FakeResponse(200, {"data": {"error_code": 0}, "message": "success"})
-        with patch.object(chat_mod.requests, "post", return_value=FakeResponse(200, {"badger_payload_data": "GEN=="})) as post:
+        with patch.object(chat2.device.sign_session, "post", return_value=FakeResponse(200, {"badger_payload_data": "GEN=="})) as post:
             self.assertTrue(chat2.report_dtrait_sinr())
         self.assertTrue(post.call_args[0][0].endswith("/api/enhanced/dtrait/generate"))
         self.assertEqual(chat2.device.badger_payload_data, "GEN==")
@@ -598,7 +604,7 @@ class DouBaoV16FlowTest(unittest.TestCase):
         # 签名服不可达/无 pk 时显式跳过：返回 False 且不发 sinr 请求
         chat3 = DouBaoChat(DouBaoDevice(device_info={"device_id": "1001"}))
         chat3.device.call_api = MagicMock(side_effect=AssertionError("不应发请求"))
-        with patch.object(chat_mod.requests, "post", side_effect=RuntimeError("down")):
+        with patch.object(chat3.device.sign_session, "post", side_effect=RuntimeError("down")):
             self.assertFalse(chat3.report_dtrait_sinr())
 
     def test_fresh_devices_have_unique_timing_tails_and_same_device_id_is_deterministic(self):
@@ -732,7 +738,7 @@ class DouBaoV16FlowTest(unittest.TestCase):
         chat_fetch_on.device.dtrait_pk1, chat_fetch_on.device.dtrait_pk2 = "PK1", "PK2"
         chat_fetch_on.device.badger_sec_ts = "s_ts"
         with patch.object(
-            chat_mod.requests, "post",
+            chat_fetch_on.device.sign_session, "post",
             return_value=FakeResponse(200, {"badger_payload_data": payload, "signal": 123}),
         ):
             got_on = chat_fetch_on._fetch_badger_payload_from_sign_service()
@@ -746,7 +752,7 @@ class DouBaoV16FlowTest(unittest.TestCase):
         chat_fetch_off.device.dtrait_pk1, chat_fetch_off.device.dtrait_pk2 = "PK1", "PK2"
         chat_fetch_off.device.badger_sec_ts = "s_ts"
         with patch.object(
-            chat_mod.requests, "post",
+            chat_fetch_off.device.sign_session, "post",
             return_value=FakeResponse(200, {"badger_payload_data": payload, "signal": 123}),
         ):
             got_off = chat_fetch_off._fetch_badger_payload_from_sign_service()
@@ -885,7 +891,7 @@ class DouBaoV16FlowTest(unittest.TestCase):
         flow.device.call_api = fake_call_api
         # 无 fetch_config 帧且 allow_static_stats_collect_frame=False 时不发送老设备静态 stats_collect 帧
         with patch.object(full_flow, "load_stats_collect_fetch_config_body", return_value=None), \
-             patch("doubao_full_flow.requests.post", return_value=FakeResponse(500, {})):
+             patch.object(flow.device.sign_session, "post", return_value=FakeResponse(500, {})):
             ok = flow.step_app_log_reporting()
         self.assertFalse(ok)
         self.assertNotIn("stats_collect", captured)
@@ -1044,8 +1050,9 @@ class DouBaoV16FlowTest(unittest.TestCase):
         flow.device.call_api = fake_call_api
         with patch("doubao_full_flow.load_stats_collect_fetch_config_body", return_value="FAKE_FETCH_CFG_FRAME=="), \
              patch("doubao_full_flow.load_stats_collect_dtrait_body", return_value="FAKE_DTRAIT_FRAME=="), \
-             patch("doubao_full_flow.time.sleep", return_value=None), patch(
-            "doubao_full_flow.requests.post",
+             patch("doubao_full_flow.time.sleep", return_value=None), patch.object(
+            flow.device.sign_session,
+            "post",
             return_value=FakeResponse(200, {"config_len": 10, "engine_ready": True}),
         ):
             ok = flow.run_full_flow("你好")
@@ -1132,7 +1139,7 @@ class DouBaoV16FlowTest(unittest.TestCase):
 
         flow.device.call_api = fake_call_api
         with patch.object(full_flow, "load_stats_collect_fetch_config_body", side_effect=AssertionError("不应回退静态 #46")), \
-             patch("doubao_full_flow.requests.post", side_effect=fake_sign_post):
+             patch.object(flow.device.sign_session, "post", side_effect=fake_sign_post):
             ok = flow.step_stats_collect()
 
         self.assertTrue(ok)
@@ -1164,11 +1171,9 @@ class DouBaoV16FlowTest(unittest.TestCase):
         self.assertEqual(bind_bodies[0]["encrypted_dtrait"], raw_a0)
 
     def test_bd_ticket_guard_caches_501_to_avoid_repeated_sign_service_probes(self):
-        import doubao_device_manager as manager
-
         dev = DouBaoDevice(device_info={"device_id": "1001"}, bd_ticket_guard_from_sign_service=True)
         with patch.object(
-            manager.requests,
+            dev.sign_session,
             "post",
             return_value=FakeResponse(501, {"available": False, "missing": ["DCAppAttestService"]}),
         ) as mock_post:
@@ -1271,7 +1276,7 @@ class DouBaoV16FlowTest(unittest.TestCase):
 
         flow.device.call_api = fake_call_api
         with patch.object(full_flow, "load_stats_collect_dtrait_body", side_effect=AssertionError("不应回退静态 #43")), \
-             patch("doubao_full_flow.requests.post", side_effect=fake_sign_post):
+             patch.object(flow.device.sign_session, "post", side_effect=fake_sign_post):
             ok = flow.step_stats_collect()
 
         self.assertTrue(ok)
@@ -1327,14 +1332,14 @@ class DouBaoV16FlowTest(unittest.TestCase):
             return FakeResponse(200, content=b"OK_RESP_56B")
 
         flow.device.call_api = fake_call_api
-        with patch("doubao_full_flow.requests.post", return_value=FakeResponse(200, capture_payload)) as mock_cap:
+        with patch.object(flow.device.sign_session, "post", return_value=FakeResponse(200, capture_payload)) as mock_cap:
             res = flow.step_mssdk_report_and_token()
 
         self.assertTrue(res["ok"])
         self.assertEqual(mock_cap.call_count, 1)
         self.assertTrue(mock_cap.call_args.args[0].endswith("/api/mssdk/capture"))
         self.assertEqual(len(sent), 2)
-        self.assertIn("https://mssdk.doubao.com/sdi/get_token?", sent[0][1])
+        self.assertIn("https://mssdk.bytedance.com/sdi/get_token?", sent[0][1])
         self.assertIn("https://mssdk.doubao.com/ri/report?", sent[1][1])
         self.assertFalse(sent[0][2]["device_register"])
         self.assertFalse(sent[1][2]["device_register"])
@@ -1353,8 +1358,9 @@ class DouBaoV16FlowTest(unittest.TestCase):
         flow = DouBaoFullFlow(allow_static_stats_collect_frame=False)
         flow.device.device_id = "3656300820434215"
         flow.device.call_api = MagicMock(side_effect=AssertionError("不可发送时不应发请求"))
-        with patch(
-            "doubao_full_flow.requests.post",
+        with patch.object(
+            flow.device.sign_session,
+            "post",
             return_value=FakeResponse(200, {
                 "status": "capture_empty",
                 "get_token": {"sendable": False, "envelope_status": "capture_empty"},
@@ -1467,7 +1473,7 @@ class DouBaoV16FlowTest(unittest.TestCase):
                 "iphonems_files": {"mssdk/ml/token": 64},
             })
 
-        with patch("doubao_full_flow.requests.post", side_effect=fake_capture_post):
+        with patch.object(flow.device.sign_session, "post", side_effect=fake_capture_post):
             res = flow.step_mssdk_report_and_token(
                 scene="cold_start",
                 live_relay=True,
@@ -1496,7 +1502,7 @@ class DouBaoV16FlowTest(unittest.TestCase):
             captured["params"] = dict(params or {})
             return FakeResponse(200, {"status": "success"})
 
-        with patch("doubao_device_manager.requests.post", side_effect=fake_post):
+        with patch.object(dev.sign_session, "post", side_effect=fake_post):
             ok = dev.sync_timing_to_sign_service(force=True)
 
         self.assertTrue(ok)
@@ -1710,7 +1716,7 @@ class DouBaoV16FlowTest(unittest.TestCase):
 
         chat.device.call_api = fake_call_api
         with patch.object(
-            chat_mod.requests,
+            chat.device.sign_session,
             "post",
             return_value=FakeResponse(200, {"badger_payload_data": "FRESH_PAYLOAD==", "signal": str(fresh_signal)}),
         ) as mock_gen:
@@ -1723,7 +1729,7 @@ class DouBaoV16FlowTest(unittest.TestCase):
         self.assertEqual(dev.device_info["badger_signal"], fresh_signal)
 
         # 未过期的缓存直接复用，不重复请求签名服
-        with patch.object(chat_mod.requests, "post", side_effect=AssertionError("新鲜缓存不应重复生成")):
+        with patch.object(chat.device.sign_session, "post", side_effect=AssertionError("新鲜缓存不应重复生成")):
             self.assertTrue(chat.report_dtrait_sinr())
 
     def test_bind_dtrait_service_checks_json_message_and_forwards_headers_and_version(self):
@@ -1734,8 +1740,9 @@ class DouBaoV16FlowTest(unittest.TestCase):
         flow.device.device_info["dtrait_version"] = 2
 
         captured_gen = {}
-        with patch(
-            "doubao_full_flow.requests.post",
+        with patch.object(
+            flow.device.sign_session,
+            "post",
             side_effect=lambda url, params=None, timeout=30: (
                 captured_gen.update(url=url, params=dict(params or {})),
                 FakeResponse(200, {"encrypted_dtrait": "a0_TEST", "chain": "bdinstall"}),
@@ -1760,6 +1767,527 @@ class DouBaoV16FlowTest(unittest.TestCase):
         self.assertIn("ecom_sdk_version", calls[0][2]["params"])
         # HTTP 200 + message="success" 才判为 True
         self.assertTrue(flow._bind_dtrait_service("a0_TEST"))
+
+    def test_sign_service_sessions_disable_trust_env_and_fallback_bridge(self):
+        # 1. 标准 DouBaoDevice：sign_session 与回退 session 均禁用 trust_env
+        flow = DouBaoFullFlow(allow_static_stats_collect_frame=False)
+        self.assertFalse(flow.device.sign_session.trust_env)
+        self.assertFalse(flow._fallback_sign_session.trust_env)
+
+        chat = DouBaoChat(flow.device)
+        self.assertFalse(chat._fallback_sign_session.trust_env)
+
+        # 优先委托给 device.post_sign_service
+        with patch.object(flow.device, "post_sign_service", return_value=FakeResponse(200, {"ok": True})) as m_dev:
+            r1 = flow._post_sign_service("/api/enhanced/gf-config", params={"config": "X"}, timeout=5)
+            r2 = chat._post_sign_service("/api/enhanced/dtrait/generate", params={"scene": "23"}, timeout=5)
+        self.assertEqual(r1.status_code, 200)
+        self.assertEqual(r2.status_code, 200)
+        self.assertEqual(m_dev.call_count, 2)
+
+        # 2. 旧/桩设备缺少 post_sign_service 时，回退到自带 _fallback_sign_session (trust_env=False)
+        class LegacyDevice:
+            sign_service = "http://127.0.0.1:19999"
+
+        flow_legacy = DouBaoFullFlow(allow_static_stats_collect_frame=False)
+        flow_legacy.device = LegacyDevice()
+        with patch.object(flow_legacy._fallback_sign_session, "post", return_value=FakeResponse(200, {})) as m_fb:
+            flow_legacy._post_sign_service("/api/enhanced/sword-pack", data=b"{}", timeout=10)
+        self.assertFalse(flow_legacy._fallback_sign_session.trust_env)
+        self.assertEqual(m_fb.call_args.args[0], "http://127.0.0.1:19999/api/enhanced/sword-pack")
+
+        chat_legacy = DouBaoChat(flow.device)
+        chat_legacy.device = LegacyDevice()
+        with patch.object(chat_legacy._fallback_sign_session, "post", return_value=FakeResponse(200, {})) as m_cfb:
+            chat_legacy._post_sign_service("/api/enhanced/dtrait/generate", params={"scene": "23"}, timeout=10)
+        self.assertFalse(chat_legacy._fallback_sign_session.trust_env)
+        self.assertEqual(m_cfb.call_args.args[0], "http://127.0.0.1:19999/api/enhanced/dtrait/generate")
+
+    def test_step1_device_register_returns_false_early_on_zero_or_empty_did(self):
+        for bad_did in (0, "0", "", None):
+            flow = DouBaoFullFlow(allow_static_stats_collect_frame=False)
+            called = []
+
+            def fake_call_api(method, url, **kwargs):
+                called.append(url)
+                if url == "/service/2/device_register/":
+                    return FakeResponse(200, {"device_id": bad_did, "install_id": 0})
+                raise AssertionError(f"device_id 无效时不应继续调用 {url}")
+
+            flow.device.call_api = fake_call_api
+            flow.device.fetch_ticket_guard_client_cert = MagicMock(
+                side_effect=AssertionError("device_id 无效时不应调 get_client_cert")
+            )
+            self.assertFalse(flow.step1_device_register())
+            self.assertEqual(called, ["/service/2/device_register/"])
+            self.assertEqual(flow.device.device_id, "")
+
+        # run_full_flow 核实 device_id 非空非零，否则立即中止
+        flow2 = DouBaoFullFlow(allow_static_stats_collect_frame=False)
+        flow2.step_stats_collect_fetch_config = MagicMock(return_value=False)
+        flow2.step1_device_register = MagicMock(return_value=True)
+        flow2.device.device_id = "0"
+        flow2.step_log_settings_and_alert = MagicMock(side_effect=AssertionError("不应继续"))
+        with patch("doubao_full_flow.time.sleep", return_value=None):
+            ok = flow2.run_full_flow("你好")
+        self.assertFalse(ok)
+        self.assertFalse(flow2.step_results["device_register"])
+
+    def test_parse_sse_stream_resets_current_event_on_blank_line_and_tracks_reply_index(self):
+        sse_lines = [
+            "event: SSE_ACK",
+            'data: {"query_list":[{"message_index":2}],"ack_client_meta":{"conversation_id":"c1","section_id":"s1"}}',
+            "",
+            # 空行后 current_event 已重置为 None，这条无 event: 的 data 不得误当成 SSE_ACK 或 CHUNK_DELTA
+            'data: {"query_list":[{"message_index":99}],"text":"SHOULD_BE_IGNORED"}',
+            "",
+            "event: STREAM_MSG_NOTIFY",
+            'data: {"message":{"message_id":"m_reply","index_in_conv":3,"content":{"content_block":[{"block_type":10000,"content":{"text_block":{"text":"首段"}}}]}}}',
+            "",
+            "event: CHUNK_DELTA",
+            'data: {"text":"续段"}',
+            "",
+            # 空行后再来裸 data 不得被当成 CHUNK_DELTA 拼入正文
+            'data: {"text":"LEAKED_AFTER_BLANK"}',
+            "",
+            "event: SSE_REPLY_END",
+            'data: {"end_type":1,"msg_finish_attr":{"msgid":"m_reply","badge_count":4}}',
+        ]
+        res = parse_sse_stream(sse_lines)
+        self.assertTrue(res.finished)
+        self.assertEqual(res.conversation_id, "c1")
+        self.assertEqual(res.text, "首段续段")
+        self.assertNotIn("LEAKED_AFTER_BLANK", res.text)
+        # STREAM_MSG_NOTIFY 里的回复 index_in_conv=3 覆盖了 SSE_ACK 的 query message_index=2，且忽略了裸 data 的 99
+        self.assertEqual(res.last_message_index, 3)
+
+    def test_send_message_closes_stream_response_and_limits_error_body(self):
+        import requests
+
+        dev = DouBaoDevice(device_info={"device_id": "1001", "install_id": "2002"})
+        chat = DouBaoChat(dev)
+
+        # 1. 正常 200 SSE 流读取完后关闭连接
+        ok_resp = FakeResponse(
+            200,
+            lines=["event: CHUNK_DELTA", 'data: {"text":"hi"}', "event: SSE_REPLY_END", 'data: {"end_type":1}'],
+        )
+        dev.call_api = lambda *a, **kw: ok_resp
+        res_ok = chat.send_message("hello")
+        self.assertTrue(ok_resp.closed)
+        self.assertEqual(res_ok.text, "hi")
+
+        # 2. 流读取途中抛 RequestException 仍关闭连接
+        class BrokenStreamResp(FakeResponse):
+            def iter_lines(self, decode_unicode=True):
+                raise requests.ConnectionError("stream broken")
+
+        broken_resp = BrokenStreamResp(200)
+        dev.call_api = lambda *a, **kw: broken_resp
+        res_broken = chat.send_message("hello")
+        self.assertTrue(broken_resp.closed)
+        self.assertEqual(res_broken.error_type, "stream_exception")
+        self.assertIn("stream broken", res_broken.error)
+
+        # 3. 非 200 时限制最多读取 4096 字节并关闭连接
+        chunks_yielded = [0]
+
+        class HugeErrorResp:
+            status_code = 502
+            closed = False
+
+            def iter_content(self, chunk_size=1024):
+                for _ in range(50):
+                    chunks_yielded[0] += 1
+                    yield b"E" * 1024
+
+            def close(self):
+                self.closed = True
+
+        huge_resp = HugeErrorResp()
+        dev.call_api = lambda *a, **kw: huge_resp
+        res_err = chat.send_message("hello")
+        self.assertTrue(huge_resp.closed)
+        # 4096B / 1024B = 最多拉取 4 个 chunk，绝不拉完 50 个 chunk
+        self.assertLessEqual(chunks_yielded[0], 4)
+        self.assertEqual(res_err.error_code, 502)
+        self.assertEqual(res_err.error_type, "http_error")
+        self.assertIn("HTTP 502", res_err.error)
+
+    def test_live_relay_forwards_native_headers_and_serializes_concurrent_requests(self):
+        import concurrent.futures
+        import threading
+        import time
+        import urllib.request
+
+        flow = DouBaoFullFlow(allow_static_stats_collect_frame=False)
+        flow.device.device_id = "3656300820434215"
+        flow.device.install_id = "3656300820438311"
+
+        active = [0]
+        peak_active = [0]
+        guard = threading.Lock()
+        captured = []
+
+        def fake_call_api(method, url, **kwargs):
+            with guard:
+                active[0] += 1
+                peak_active[0] = max(peak_active[0], active[0])
+            time.sleep(0.03)
+            with guard:
+                captured.append((url, kwargs))
+                active[0] -= 1
+            return FakeResponse(200, content=b"R" * 56)
+
+        flow.device.call_api = fake_call_api
+
+        def fake_capture_post(url, params=None, timeout=90, **kwargs):
+            relay_url = params["relayUrl"]
+
+            def _fire(idx):
+                ep = (
+                    "https://mssdk.bytedance.com/sdi/get_token?aid=482431&mode=2"
+                    if idx % 2 == 0
+                    else "https://mssdk.bytedance.com/ri/report?aid=482431&mode=3"
+                )
+                req_data = json.dumps({
+                    "url": ep,
+                    "bodyBase64": base64.b64encode(f"BODY_{idx}".encode("ascii")).decode("ascii"),
+                    "headers": {
+                        "user-agent": f"NativeUA-{idx}",
+                        "x-tt-request-tag": f"t=1;n={idx};s=-1",
+                        "tt-request-time": f"179900000000{idx}",
+                    },
+                }).encode("utf-8")
+                req = urllib.request.Request(
+                    relay_url, data=req_data, headers={"Content-Type": "application/json"}, method="POST"
+                )
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    return json.loads(r.read().decode("utf-8"))
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                results = list(pool.map(_fire, range(4)))
+            self.assertTrue(all(r["status"] == 200 for r in results))
+            return FakeResponse(200, {"status": "ok", "captured_count": 4})
+
+        with patch.object(flow.device.sign_session, "post", side_effect=fake_capture_post):
+            res = flow.step_mssdk_report_and_token(scene="cold_start", live_relay=True)
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(len(captured), 4)
+        # 锁保护生效：并发 4 个 relay 请求串行进入 device.call_api，并发峰值必为 1
+        self.assertEqual(peak_active[0], 1)
+        # Java 原生请求头已完整透传，且带合理 timeout
+        uas = {kw["extra_headers"]["User-Agent"] for _, kw in captured}
+        tags = {kw["extra_headers"]["x-tt-request-tag"] for _, kw in captured}
+        self.assertEqual(uas, {"NativeUA-0", "NativeUA-1", "NativeUA-2", "NativeUA-3"})
+        self.assertEqual(tags, {"t=1;n=0;s=-1", "t=1;n=1;s=-1", "t=1;n=2;s=-1", "t=1;n=3;s=-1"})
+        self.assertTrue(all(kw.get("timeout") == 20 for _, kw in captured))
+        self.assertEqual(res["get_token"]["count"], 2)
+        self.assertEqual(res["report"]["count"], 2)
+
+    def test_badger_generate_forwards_dtrait_version_gf_config_and_rejects_zero_signal(self):
+        dev = DouBaoDevice(device_info={
+            "device_id": "1001",
+            "install_id": "2002",
+            "dtrait_pk1": "PK1",
+            "dtrait_pk2": "PK2",
+            "dtrait_version": 2,
+            "gf_config": "GFCFG_FROM_DEVICE_INFO",
+            "badger_sec_ts": "#sec_ts",
+        })
+        chat = DouBaoChat(dev, align_badger_fts=False)
+        dev.call_api = MagicMock(side_effect=AssertionError("signal=0 时不得伪造时间戳并发送 sinr"))
+        seen_params = {}
+
+        def fake_sign_post(url, params=None, timeout=30, **kwargs):
+            seen_params.update(params or {})
+            return FakeResponse(200, {"badger_payload_data": "GEN_BAD_SIG==", "signal": "0"})
+
+        with patch.object(dev.sign_session, "post", side_effect=fake_sign_post):
+            ok = chat.report_dtrait_sinr()
+
+        self.assertFalse(ok)
+        self.assertEqual(seen_params.get("dtraitVersion"), "2")
+        self.assertEqual(seen_params.get("gfConfig"), "GFCFG_FROM_DEVICE_INFO")
+        self.assertEqual(dev.badger_signal, 0)
+        self.assertNotIn("badger_signal", dev.device_info)
+        dev.call_api.assert_not_called()
+
+    def test_multi_turn_clear_context_and_chat_result_structured_error_downgrade(self):
+        import io
+        from contextlib import redirect_stdout
+        from doubao_chat_complete import ChatResult, SSEResult
+
+        self.assertIs(ChatResult, SSEResult)
+
+        dev = DouBaoDevice(device_info={"device_id": "1001", "install_id": "2002"})
+        sent_bodies = []
+
+        def fake_call_api(method, url, **kwargs):
+            if url == "/chat/completion":
+                sent_bodies.append(kwargs["body"])
+                if len(sent_bodies) == 1:
+                    return FakeResponse(
+                        200,
+                        lines=[
+                            "event: SSE_ACK",
+                            'data: {"query_list":[{"message_index":1}],"ack_client_meta":{"conversation_id":"conv_mt","section_id":"sec_1"}}',
+                            "event: STREAM_MSG_NOTIFY",
+                            'data: {"message":{"message_id":"m1","index_in_conv":2,"ext":{"mode_downgrade_scene":"guest_limit","mode_downgrade_reason":"quota","model_id":"doubao_lite"},"content":{"content_block":[{"block_type":10000,"content":{"text_block":{"text":"R1"}}}]}}}',
+                            "event: SSE_REPLY_END",
+                            'data: {"end_type":1}',
+                        ],
+                    )
+                if len(sent_bodies) == 2:
+                    return FakeResponse(
+                        200,
+                        lines=[
+                            "event: STREAM_ERROR",
+                            'data: {"error_code":710022002,"error_msg":"risk blocked"}',
+                        ],
+                    )
+                return FakeResponse(
+                    200,
+                    lines=[
+                        "event: CHUNK_DELTA",
+                        'data: {"text":"R3"}',
+                        "event: SSE_REPLY_END",
+                        'data: {"end_type":1}',
+                    ],
+                )
+            if url == "/im/conversation/main":
+                return FakeResponse(200, {"downlink_body": {"get_conv_main_downlink_body": {"conversation_info": {"conversation_id": "conv_mt"}}}})
+            if url == "/im/chain/single":
+                return FakeResponse(200, {"downlink_body": {"pull_singe_chain_downlink_body": {"messages": []}}})
+            return FakeResponse(200, {"code": 0})
+
+        dev.call_api = fake_call_api
+        chat = DouBaoChat(dev)
+
+        # 第 1 轮：新会话首轮默认 click_clear_context=True，并校验降级告警与标记
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            r1 = chat.send_message("第一轮")
+        self.assertTrue(sent_bodies[0]["option"]["click_clear_context"])
+        self.assertEqual(sent_bodies[0]["ext"]["click_clear_context"], "true")
+        self.assertTrue(r1.mode_downgraded)
+        self.assertEqual(r1.mode_downgrade_scene, "guest_limit")
+        self.assertIn("检测到对话模式被降级", buf.getvalue())
+        self.assertEqual(chat.last_message_index, 2)
+
+        # 第 2 轮：同会话续聊（显式 clear_context=False 或默认 last_message_index>0）发送 click_clear_context=False
+        r2 = chat.send_message("第二轮", clear_context=False)
+        self.assertFalse(sent_bodies[1]["option"]["click_clear_context"])
+        self.assertEqual(sent_bodies[1]["ext"]["click_clear_context"], "false")
+        self.assertEqual(sent_bodies[1]["client_meta"]["last_message_index"], 2)
+        self.assertEqual(r2.error_code, 710022002)
+        self.assertEqual(r2.error_type, "risk_control")
+
+        # 第 3 轮：通过 chat(close_after=False) 多轮模式（即便空历史也发送 click_clear_context=False）
+        chat2 = DouBaoChat(dev)
+        chat2.chat("第三轮", close_after=False, skip_dtrait_sinr=True)
+        self.assertFalse(sent_bodies[2]["option"]["click_clear_context"])
+        self.assertEqual(sent_bodies[2]["ext"]["click_clear_context"], "false")
+
+    def test_cold2_cycle_resets_session_state_and_clears_old_badger_payload(self):
+        import time
+
+        flow = DouBaoFullFlow(allow_static_stats_collect_frame=False)
+        flow.device.badger_payload_data = "OLD_BADGER_PAYLOAD"
+        flow.device.badger_signal = 1790000000000
+        flow.device.device_info["badger_payload_data"] = "OLD_BADGER_PAYLOAD"
+        flow.device.device_info["badger_signal"] = 1790000000000
+        flow._app_log_batch_count = 3
+        flow._session_event_idx = 12
+        old_sid = flow._session_id
+        old_key = flow._tracker_key
+        old_iv = flow._tracker_iv
+        old_sidx = flow._session_index
+        old_mono = flow._launch_monotonic
+
+        flow.step_stats_collect_fetch_config = MagicMock(return_value=True)
+        flow.step1_device_register = MagicMock(return_value=True)
+        flow.step_log_settings_and_alert = MagicMock(return_value=True)
+        flow.step_app_log_batch1 = MagicMock(return_value=True)
+        flow.step2_settings_and_risk_config = MagicMock(return_value=True)
+        flow.step3_alice_launch_modules = MagicMock(return_value=True)
+        flow.step_post_launch_app_log_batch = MagicMock(return_value=True)
+        flow.step_stats_collect_second = MagicMock(return_value=True)
+
+        with patch("doubao_full_flow.time.sleep", return_value=None):
+            ok = flow.step_cold2_restart_cycle(
+                cold1_started_at=time.time() - 100.0,
+                cold1_min_seconds=75.0,
+                cold2_wait_seconds=0.0,
+            )
+
+        self.assertTrue(ok)
+        self.assertNotEqual(flow._session_id, old_sid)
+        self.assertNotEqual((flow._tracker_key, flow._tracker_iv), (old_key, old_iv))
+        self.assertGreaterEqual(flow._launch_monotonic, old_mono)
+        self.assertEqual(flow._app_log_batch_count, 0)
+        self.assertEqual(flow._session_event_idx, 0)
+        self.assertEqual(flow._session_index, old_sidx + 1)
+        self.assertEqual(flow.device.device_info["tea_session_index"], old_sidx + 1)
+        self.assertIsNone(flow.device.badger_payload_data)
+        self.assertEqual(flow.device.badger_signal, 0)
+        self.assertNotIn("badger_payload_data", flow.device.device_info)
+        self.assertNotIn("badger_signal", flow.device.device_info)
+
+    def test_step2_arithmetics_detects_odin_tt_change_and_saves_via_device_method(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dev_path = str(Path(tmpdir) / "dev.json")
+            Path(dev_path).write_text(
+                json.dumps({"device_id": "1001", "install_id": "2002", "odin_tt": "OLD_ODIN", "xss_early_stage": True}),
+                encoding="utf-8",
+            )
+            flow = DouBaoFullFlow(device_file=dev_path, allow_static_stats_collect_frame=False)
+            self.assertTrue(flow.device.xss_early_stage)
+
+            # 1) arithmetics 未刷新 odin_tt：保持 xss_early_stage=True
+            flow.device.call_api = lambda method, url, **kw: FakeResponse(200, {"code": 0})
+            with patch.object(flow.device, "save_device_file", wraps=flow.device.save_device_file) as spy_save:
+                self.assertTrue(flow.step2_settings_and_risk_config())
+            self.assertTrue(flow.device.xss_early_stage)
+            spy_save.assert_called_once_with(dev_path)
+
+            # 2) arithmetics 通过 call_api/sync_cookies_from_response 刷新了 odin_tt：清除 xss_early_stage 并用 save_device_file 落盘
+            def fake_call_update(method, url, **kw):
+                if "arithmetics" in url:
+                    flow.device.odin_tt = "NEW_ODIN_FROM_ARITH"
+                return FakeResponse(200, {"code": 0})
+
+            flow.device.call_api = fake_call_update
+            with patch.object(flow.device, "save_device_file", wraps=flow.device.save_device_file) as spy_save2:
+                self.assertTrue(flow.step2_settings_and_risk_config())
+            self.assertFalse(flow.device.xss_early_stage)
+            self.assertEqual(flow.device.device_info["odin_tt"], "NEW_ODIN_FROM_ARITH")
+            spy_save2.assert_called_once_with(dev_path)
+            saved = json.loads(Path(dev_path).read_text(encoding="utf-8"))
+            self.assertEqual(saved["odin_tt"], "NEW_ODIN_FROM_ARITH")
+            self.assertFalse(saved["xss_early_stage"])
+
+    def test_step_results_reflect_real_failures_without_false_positives(self):
+        import requests
+
+        flow = DouBaoFullFlow(allow_static_stats_collect_frame=False)
+        flow.device.call_api = MagicMock(side_effect=requests.ConnectionError("net down"))
+        # 不抛未捕获异常且真实返回 False
+        self.assertFalse(flow.step_log_settings_and_alert())
+        self.assertFalse(flow.step2_settings_and_risk_config())
+        self.assertFalse(flow.step3_alice_launch_modules())
+        self.assertFalse(flow.step4_preload_user_and_creativity())
+
+        # DouBaoChat 辅助预热/收尾接口异常保护
+        chat = DouBaoChat(flow.device)
+        chat.conversation_id = "conv_1"
+        self.assertFalse(chat.get_bot_list())
+        self.assertFalse(chat.get_conversation_main())
+        self.assertFalse(chat.get_conversation_info())
+        self.assertFalse(chat.get_conversation_history())
+        self.assertFalse(chat.get_action_bar())
+        self.assertFalse(chat.enter_conversation())
+        self.assertFalse(chat.report_thinkmode_memory())
+        self.assertFalse(chat.leave_conversation())
+        self.assertFalse(chat.mark_conversation_read())
+        self.assertFalse(chat.refresh_recent_conversations())
+
+        # run_full_flow 真实记录失败结果到 step_results，不硬写 True
+        flow2 = DouBaoFullFlow(allow_static_stats_collect_frame=False)
+
+        def fake_call_partial(method, url, **kwargs):
+            if url == "/service/2/device_register/":
+                return FakeResponse(200, {"device_id": 12345, "install_id": 67890, "device_token": "tok"})
+            if url == "/alice/user/launch/core":
+                return FakeResponse(200, {"code": 0})
+            if url == "/chat/completion":
+                return FakeResponse(200, lines=["event: CHUNK_DELTA", 'data: {"text":"ok"}', "event: SSE_REPLY_END", 'data: {"end_type":1}'])
+            return FakeResponse(500, {"error": "down"})
+
+        flow2.device.call_api = fake_call_partial
+        with patch.object(flow2.device.sign_session, "post", return_value=FakeResponse(500, {})), \
+             patch("doubao_full_flow.time.sleep", return_value=None):
+            ok = flow2.run_full_flow("你好")
+        self.assertTrue(ok)
+        self.assertFalse(flow2.step_results["log_settings_and_alert"])
+        self.assertFalse(flow2.step_results["settings_and_risk_config"])
+        self.assertFalse(flow2.step_results["preload_user_and_creativity"])
+
+    def test_pitaya_version_monitor_dynamic_fields_and_sinr_resolution(self):
+        flow = DouBaoFullFlow(allow_static_stats_collect_frame=False)
+        flow.device.device_id = "1001"
+        flow.device.install_id = "2002"
+        flow.device.uid = "888999"
+        flow.device.user_is_login = "1"
+        flow.device.device_info["resolution"] = "1290*2796"
+
+        captured = {}
+
+        def fake_call_api(method, url, **kwargs):
+            captured[url] = kwargs
+            return FakeResponse(200, {"code": 0})
+
+        flow.device.call_api = fake_call_api
+        self.assertTrue(flow._step_pitaya_distribute())
+        pitaya_body = captured["https://pitaya.bytedance.com/api/v4/pitaya/distribute"]["body"]
+        self.assertEqual(pitaya_body["app_version"], "16.0.0.47")
+
+        self.assertTrue(flow._send_monitor_collect_batch(host="mon.doubao.com", phase="post_launch"))
+        mon_settings = captured["https://mon.doubao.com/monitor/collect/batch/"]["body"]["settings_params"]["482431"]
+        self.assertEqual(mon_settings["resolution"], "1290*2796")
+        self.assertEqual(mon_settings["user_is_login"], "1")
+        self.assertEqual(mon_settings["uid"], "888999")
+
+        # DouBaoChat 共享 13 键 sinr_params 并动态读取设备分辨率
+        chat = DouBaoChat(flow.device)
+        params = chat._build_passport_sinr_params()
+        self.assertEqual(len(params), 13)
+        self.assertEqual(params["resolution"], "1290*2796")
+        self.assertEqual(params["install_id"], "2002")
+
+    def test_badger_codec_self_test_and_pretty_fallback_on_bad_json(self):
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        import badger_codec as bc
+
+        self.assertTrue(bc.run_self_test())
+
+        # 非法密文 + --pretty：不抛 JSONDecodeError，回退输出原文并保留退出码 2
+        bad_wire = bc.encrypt_wire(b"not-a-json-payload", device_id="1001", sid=23)
+        tampered = bytearray(bad_wire)
+        tampered[0] ^= 0xFF
+        bad_b64 = base64.b64encode(bytes(tampered)).decode("ascii")
+
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        with patch.object(sys, "argv", ["badger_codec.py", "decrypt", bad_b64, "--device-id", "1001", "--pretty"]), \
+             redirect_stdout(out_buf), redirect_stderr(err_buf):
+            rc = bc.main()
+        self.assertEqual(rc, 2)
+        self.assertIn("hash_ok=False", err_buf.getvalue())
+        self.assertTrue(out_buf.getvalue())
+
+    def test_new_device_full_chain_persist_and_unique_suffix(self):
+        import tempfile
+        import test_new_device_full_chain as full_chain
+
+        flow = DouBaoFullFlow(allow_static_stats_collect_frame=False)
+        flow.device.device_id = "777888"
+        flow.device.install_id = "999000"
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            target = str(Path(tmpdir) / "chain_dev.json")
+            with patch.object(flow.device, "save_device_file", wraps=flow.device.save_device_file) as spy_save:
+                saved = full_chain.persist_device(flow, target)
+            self.assertEqual(saved, target)
+            spy_save.assert_called_once_with(target)
+            self.assertEqual(json.loads(Path(target).read_text(encoding="utf-8"))["device_id"], "777888")
+
+        suffixes = {full_chain._unique_file_suffix() for _ in range(20)}
+        self.assertEqual(len(suffixes), 20)
 
 
 if __name__ == "__main__":
