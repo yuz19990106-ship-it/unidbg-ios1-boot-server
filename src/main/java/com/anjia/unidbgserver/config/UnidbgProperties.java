@@ -40,10 +40,10 @@ public class UnidbgProperties {
     private long maxRequests = 0;
 
     /**
-     * 单次原生调用的等待上限（毫秒，0 表示不限制）。
-     * 原生代码异常 abort 后模拟器线程会永久停住，不设上限会阻塞调用线程；测试/排障建议设置 60000~180000。
+     * 单次原生调用的等待上限（毫秒，默认 60000；0 表示不限制）。
+     * 原生代码异常 abort 后模拟器线程会永久停住，不设上限会阻塞调用线程；可通过 UNIDBG_OP_TIMEOUT_MS 覆盖。
      */
-    private long opTimeoutMs = 0;
+    private long opTimeoutMs = 60_000L;
 
     public UnidbgProperties copy() {
         UnidbgProperties copy = new UnidbgProperties();

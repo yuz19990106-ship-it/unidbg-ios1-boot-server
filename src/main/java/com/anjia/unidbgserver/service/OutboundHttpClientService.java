@@ -40,6 +40,40 @@ public class OutboundHttpClientService {
 
     private static final int DEFAULT_CONNECT_TIMEOUT_MS = 10_000;
     private static final int DEFAULT_READ_TIMEOUT_MS = 65_000;
+    static final int MAX_RESPONSE_BODY_BYTES = 32 * 1024 * 1024;
+
+    static void validateHeaderNameAndValue(String name, String value) {
+        if (containsCrlf(name)) {
+            throw new IllegalArgumentException("HTTP 请求头名称包含非法换行符 (CRLF)");
+        }
+        if (containsCrlf(value)) {
+            throw new IllegalArgumentException("HTTP 请求头值包含非法换行符 (CRLF): " + name);
+        }
+    }
+
+    static void validateHeaders(Map<String, String> headers) {
+        if (headers == null || headers.isEmpty()) {
+            return;
+        }
+        for (Map.Entry<String, String> entry : headers.entrySet()) {
+            if (entry.getKey() != null || entry.getValue() != null) {
+                validateHeaderNameAndValue(entry.getKey(), entry.getValue());
+            }
+        }
+    }
+
+    private static boolean containsCrlf(String s) {
+        if (s == null) {
+            return false;
+        }
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '\r' || c == '\n') {
+                return true;
+            }
+        }
+        return false;
+    }
 
     public OutboundResponse send(String method, String targetUrl, Map<String, String> headers, byte[] body)
             throws IOException {
@@ -48,7 +82,11 @@ public class OutboundHttpClientService {
 
     public OutboundResponse send(String method, String targetUrl, Map<String, String> headers, byte[] body, String proxySpec)
             throws IOException {
+        if (containsCrlf(method)) {
+            throw new IllegalArgumentException("HTTP 方法包含非法换行符 (CRLF)");
+        }
         String safeMethod = (method == null || method.trim().isEmpty()) ? "POST" : method.trim().toUpperCase();
+        validateHeaders(headers);
         byte[] safeBody = body != null ? body : new byte[0];
         String effectiveProxy = resolveEffectiveProxy(proxySpec);
         ParsedProxy parsedProxy = parseProxy(effectiveProxy);
@@ -317,6 +355,10 @@ public class OutboundHttpClientService {
             }
 
             // 4. Write HTTP/1.1 request
+            if (containsCrlf(requestTarget) || containsCrlf(targetHost)) {
+                throw new IllegalArgumentException("HTTP 请求目标或 Host 包含非法换行符 (CRLF)");
+            }
+            validateHeaders(headers);
             StringBuilder httpReq = new StringBuilder();
             httpReq.append(method).append(' ').append(requestTarget).append(" HTTP/1.1\r\n");
             String hostHeader = (urlObj.getPort() > 0 && urlObj.getPort() != (isHttps ? 443 : 80))
@@ -398,7 +440,10 @@ public class OutboundHttpClientService {
             if (transferEncoding != null && transferEncoding.toLowerCase().contains("chunked")) {
                 rawBodyBytes = readChunkedBody(in);
             } else if (contentLength >= 0L) {
-                rawBodyBytes = readExactBytes(in, (int) Math.min(contentLength, 32 * 1024 * 1024));
+                if (contentLength > MAX_RESPONSE_BODY_BYTES) {
+                    throw new IOException("响应 Content-Length 超过上限 " + MAX_RESPONSE_BODY_BYTES + " 字节: " + contentLength);
+                }
+                rawBodyBytes = readExactBytes(in, (int) contentLength);
             } else {
                 rawBodyBytes = readAll(in);
             }
@@ -457,7 +502,12 @@ public class OutboundHttpClientService {
     }
 
     static byte[] readChunkedBody(InputStream in) throws IOException {
+        return readChunkedBody(in, MAX_RESPONSE_BODY_BYTES);
+    }
+
+    static byte[] readChunkedBody(InputStream in, int maxBytes) throws IOException {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
+        long totalBytes = 0L;
         while (true) {
             String sizeLine = readHttpLine(in);
             if (sizeLine == null) {
@@ -468,8 +518,16 @@ public class OutboundHttpClientService {
             if (hex.isEmpty()) {
                 continue;
             }
-            int chunkSize = Integer.parseInt(hex, 16);
-            if (chunkSize <= 0) {
+            long chunkSize;
+            try {
+                chunkSize = Long.parseLong(hex, 16);
+            } catch (NumberFormatException e) {
+                throw new IOException("非法 chunk 长度: " + hex, e);
+            }
+            if (chunkSize < 0L) {
+                throw new IOException("非法负 chunk 长度: " + chunkSize);
+            }
+            if (chunkSize == 0L) {
                 // consume trailing headers until empty line
                 String trailer;
                 while ((trailer = readHttpLine(in)) != null && !trailer.isEmpty()) {
@@ -477,7 +535,14 @@ public class OutboundHttpClientService {
                 }
                 break;
             }
-            byte[] chunk = readExactBytes(in, chunkSize);
+            if (chunkSize > maxBytes || totalBytes + chunkSize > maxBytes) {
+                throw new IOException("chunked 响应体超过上限 " + maxBytes + " 字节");
+            }
+            byte[] chunk = readExactBytes(in, (int) chunkSize);
+            totalBytes += chunk.length;
+            if (totalBytes > maxBytes) {
+                throw new IOException("chunked 响应体超过上限 " + maxBytes + " 字节");
+            }
             out.write(chunk);
             readHttpLine(in); // consume CRLF after chunk data
         }
@@ -535,10 +600,19 @@ public class OutboundHttpClientService {
     }
 
     private static byte[] readAll(InputStream in) throws IOException {
+        return readAll(in, MAX_RESPONSE_BODY_BYTES);
+    }
+
+    static byte[] readAll(InputStream in, int maxBytes) throws IOException {
         ByteArrayOutputStream bos = new ByteArrayOutputStream();
         byte[] buf = new byte[8192];
+        long total = 0L;
         int n;
         while ((n = in.read(buf)) != -1) {
+            total += n;
+            if (total > maxBytes) {
+                throw new IOException("HTTP 响应体超过上限 " + maxBytes + " 字节");
+            }
             bos.write(buf, 0, n);
         }
         return bos.toByteArray();

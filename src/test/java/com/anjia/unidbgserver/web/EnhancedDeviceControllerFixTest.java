@@ -267,7 +267,8 @@ class EnhancedDeviceControllerFixTest {
                 org.mockito.ArgumentMatchers.eq(0),
                 org.mockito.ArgumentMatchers.eq(true),
                 org.mockito.ArgumentMatchers.eq(15000L),
-                org.mockito.ArgumentMatchers.eq(0L)))
+                org.mockito.ArgumentMatchers.eq(0L),
+                org.mockito.ArgumentMatchers.eq("GFCFG_INLINE")))
                 .thenReturn(rawDtrait.getBytes(java.nio.charset.StandardCharsets.UTF_8));
 
         ReflectionTestUtils.setField(controller, "fingerprintService", fpService);
@@ -287,11 +288,117 @@ class EnhancedDeviceControllerFixTest {
                 .andExpect(jsonPath("$.encrypted_dtrait").value(rawDtrait))
                 .andExpect(jsonPath("$.payload_length").value(rawDtrait.length()));
 
-        org.mockito.Mockito.verify(engine).setGfCollectConfig("GFCFG_INLINE");
+        // 验证走隔离入口传递 gfConfig，不再在入队前污染全局单例状态
+        org.mockito.Mockito.verify(engine).generateBdInstallDtraitPayload(
+                "123456", "PK1_PEM", "PK2_PEM", "a0", "b0", 0, true, 15000L, 0L, "GFCFG_INLINE");
+        org.mockito.Mockito.verify(engine, org.mockito.Mockito.never()).setGfCollectConfig(anyString());
+        org.mockito.Mockito.verify(engine, org.mockito.Mockito.never()).activateDeviceTiming(anyString());
+        assertEquals(null, fpService.generateFullFingerprint().getDtraitPk1(),
+                "dtrait/generate 不应把单次请求的 pk1Override 写回全局设备档案");
     }
 
     @Test
-    void swordPack_returnsBase64FrameAndHeadHex() throws Exception {
+    void generateDtrait_badgerScene23ForwardsDtraitVersionAndGfConfigIsolated() throws Exception {
+        EnhancedDeviceController controller = new EnhancedDeviceController();
+        EnhancedDeviceFingerprintService fpService = new EnhancedDeviceFingerprintService();
+        com.anjia.unidbgserver.service.GraceIpaEngine engine =
+                mock(com.anjia.unidbgserver.service.GraceIpaEngine.class);
+        when(engine.isReady()).thenReturn(true);
+        String validB64 = java.util.Base64.getEncoder().encodeToString(new byte[1205]);
+        when(engine.generateBadgerPayload(
+                org.mockito.ArgumentMatchers.eq("dev-23"),
+                org.mockito.ArgumentMatchers.eq("PK1_B"),
+                org.mockito.ArgumentMatchers.eq("PK2_B"),
+                org.mockito.ArgumentMatchers.eq("a1"),
+                org.mockito.ArgumentMatchers.eq("b1"),
+                org.mockito.ArgumentMatchers.eq(7),
+                org.mockito.ArgumentMatchers.eq(true),
+                org.mockito.ArgumentMatchers.eq(15000L),
+                isNull(),
+                isNull(),
+                org.mockito.ArgumentMatchers.eq("GFCFG_BADGER")))
+                .thenReturn(new com.anjia.unidbgserver.service.GraceIpaEngine.BadgerCollectResult(
+                        validB64, 1205, "0102030405060708", true, null, 1798000000123L));
+
+        ReflectionTestUtils.setField(controller, "fingerprintService", fpService);
+        ReflectionTestUtils.setField(controller, "graceIpaEngine", engine);
+
+        MockMvc mvc = MockMvcBuilders.standaloneSetup(controller).build();
+        mvc.perform(post("/api/enhanced/dtrait/generate")
+                        .param("scene", "23")
+                        .param("deviceId", "dev-23")
+                        .param("pk1Override", "PK1_B")
+                        .param("pk2Override", "PK2_B")
+                        .param("pk1Version", "a1")
+                        .param("pk2Version", "b1")
+                        .param("dtraitVersion", "7")
+                        .param("gfConfig", "GFCFG_BADGER"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("success"))
+                .andExpect(jsonPath("$.chain").value("badger"))
+                .andExpect(jsonPath("$.badger_payload_data").value(validB64))
+                .andExpect(jsonPath("$.signal").value("1798000000123"));
+
+        org.mockito.Mockito.verify(engine, org.mockito.Mockito.never()).setGfCollectConfig(anyString());
+        org.mockito.Mockito.verify(engine, org.mockito.Mockito.never()).activateDeviceTiming(anyString());
+    }
+
+    @Test
+    void registerDeviceTiming_bindsVendorIdPerDevice() throws Exception {
+        EnhancedDeviceController controller = new EnhancedDeviceController();
+        com.anjia.unidbgserver.service.GraceIpaEngine engine =
+                mock(com.anjia.unidbgserver.service.GraceIpaEngine.class);
+        when(engine.registerDeviceTiming(
+                org.mockito.ArgumentMatchers.eq("dev-100"),
+                org.mockito.ArgumentMatchers.eq("1754714669.332471"),
+                isNull(), isNull(), isNull(), isNull(), isNull(), isNull()))
+                .thenReturn(new com.anjia.unidbgserver.service.GraceIpaEngine.DeviceTiming(
+                        "dev-100", 1754714644L, 1797402491L, 332471000L, 1L, 2L, 3L));
+        ReflectionTestUtils.setField(controller, "graceIpaEngine", engine);
+
+        MockMvc mvc = MockMvcBuilders.standaloneSetup(controller).build();
+        mvc.perform(post("/api/enhanced/device-timing")
+                        .param("deviceId", "dev-100")
+                        .param("mbTime", "1754714669.332471")
+                        .param("vendorId", "11223344-5566-7788-99aa-bbccddeeff00"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("success"))
+                .andExpect(jsonPath("$.vendor_id").value("11223344-5566-7788-99AA-BBCCDDEEFF00"));
+
+        org.mockito.Mockito.verify(engine).setDeviceVendorId("dev-100", "11223344-5566-7788-99aa-bbccddeeff00");
+        org.mockito.Mockito.verify(engine, org.mockito.Mockito.never()).setActiveVendorId(anyString());
+    }
+
+    @Test
+    void swordPack_returnsBase64FrameAndHeadHexUsingPureJavaWithoutUnidbg() throws Exception {
+        EnhancedDeviceController controller = new EnhancedDeviceController();
+        com.anjia.unidbgserver.service.GraceIpaEngine engine =
+                mock(com.anjia.unidbgserver.service.GraceIpaEngine.class);
+        when(engine.isReady()).thenReturn(false);
+        ReflectionTestUtils.setField(controller, "graceIpaEngine", engine);
+
+        String payload = "{\"fetch_config\":true}";
+        MockMvc mvc = MockMvcBuilders.standaloneSetup(controller).build();
+        String respBody = mvc.perform(post("/api/enhanced/sword-pack")
+                        .contentType(org.springframework.http.MediaType.APPLICATION_JSON)
+                        .content(payload))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("success"))
+                .andExpect(jsonPath("$.engine").value("java"))
+                .andExpect(jsonPath("$.head_hex").value(org.hamcrest.Matchers.startsWith("ac001400")))
+                .andReturn().getResponse().getContentAsString();
+
+        com.alibaba.fastjson.JSONObject json = com.alibaba.fastjson.JSON.parseObject(respBody);
+        String swordB64 = json.getString("sword_b64");
+        assertNotNull(swordB64);
+        assertEquals(payload, new String(
+                com.anjia.unidbgserver.service.SwordCodec.decryptRequestBase64(swordB64),
+                java.nio.charset.StandardCharsets.UTF_8));
+        org.mockito.Mockito.verify(engine, org.mockito.Mockito.never()).swordPack(any(byte[].class));
+    }
+
+    @Test
+    void swordPack_nativeModeDelegatesToGraceEngine() throws Exception {
         EnhancedDeviceController controller = new EnhancedDeviceController();
         com.anjia.unidbgserver.service.GraceIpaEngine engine =
                 mock(com.anjia.unidbgserver.service.GraceIpaEngine.class);
@@ -304,13 +411,30 @@ class EnhancedDeviceControllerFixTest {
 
         MockMvc mvc = MockMvcBuilders.standaloneSetup(controller).build();
         mvc.perform(post("/api/enhanced/sword-pack")
+                        .param("mode", "native")
                         .contentType(org.springframework.http.MediaType.APPLICATION_JSON)
                         .content("{\"fetch_config\":true}"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("success"))
+                .andExpect(jsonPath("$.engine").value("native"))
                 .andExpect(jsonPath("$.sword_b64").value(mockSword))
                 .andExpect(jsonPath("$.bin_length").value(8))
                 .andExpect(jsonPath("$.head_hex").value("ac00140001020304"));
+    }
+
+    @Test
+    void containsTopLevelKey_usesStructuredJsonParseAndAvoidsFalsePositives() {
+        assertTrue(EnhancedDeviceController.containsTopLevelKey(
+                "{\"aid\":482431,\"encrypted_dtrait\":\"abc\"}", "encrypted_dtrait"));
+        assertFalse(EnhancedDeviceController.containsTopLevelKey(
+                "{\"aid\":482431,\"nested\":{\"encrypted_dtrait\":\"abc\"}}", "encrypted_dtrait"));
+        assertFalse(EnhancedDeviceController.containsTopLevelKey(
+                "{\"other\":\"\\\"encrypted_dtrait\\\":1\"}", "encrypted_dtrait"));
+        assertFalse(EnhancedDeviceController.containsTopLevelKey(
+                "{\"my_encrypted_dtrait\":\"abc\"}", "encrypted_dtrait"));
+        assertFalse(EnhancedDeviceController.containsTopLevelKey("not-json", "encrypted_dtrait"));
+        assertFalse(EnhancedDeviceController.containsTopLevelKey("[\"encrypted_dtrait\"]", "encrypted_dtrait"));
+        assertFalse(EnhancedDeviceController.containsTopLevelKey(null, "encrypted_dtrait"));
     }
 
     @Test

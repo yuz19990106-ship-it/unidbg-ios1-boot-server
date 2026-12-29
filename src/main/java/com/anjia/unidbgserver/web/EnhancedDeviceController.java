@@ -81,7 +81,7 @@ public class EnhancedDeviceController {
             GraceIpaEngine.DeviceTiming timing = graceIpaEngine.registerDeviceTiming(
                 deviceId, mbTime, sysInstallSec, bootTimeSec, mcmetaNsec, carrierNsec, overlayNsec, bootUsec);
             if (vendorId != null && !vendorId.trim().isEmpty()) {
-                graceIpaEngine.setActiveVendorId(vendorId);
+                graceIpaEngine.setDeviceVendorId(deviceId, vendorId);
             }
             result.put("status", "success");
             result.putAll(timing.toMap());
@@ -350,25 +350,19 @@ public class EnhancedDeviceController {
                 String bPk2 = (pk2Override != null && !pk2Override.trim().isEmpty()) ? pk2Override : fpBadger.getDtraitPk2();
                 String bPk1Ver = (pk1Version != null && !pk1Version.trim().isEmpty()) ? pk1Version.trim() : fpBadger.getDtraitPk1Version();
                 String bPk2Ver = (pk2Version != null && !pk2Version.trim().isEmpty()) ? pk2Version.trim() : fpBadger.getDtraitPk2Version();
-                if (pk1Override != null && !pk1Override.trim().isEmpty()) {
-                    fingerprintService.applyDtraitConfig(pk1Override, pk2Override, bPk1Ver, bPk2Ver, dtraitVersion, null, bindDtrait);
-                }
                 if (bPk1 == null || bPk1.isEmpty() || bPk2 == null || bPk2.isEmpty()) {
                     Map<String, Object> err = new HashMap<>();
                     err.put("status", "error");
                     err.put("message", "缺少 dtrait_pk1/pk2，请先 POST /api/enhanced/register?fresh=true 完成注册");
                     return ResponseEntity.status(HttpStatus.BAD_REQUEST).body(err);
                 }
-                if (gfConfig != null && !gfConfig.trim().isEmpty()) {
-                    graceIpaEngine.setGfCollectConfig(gfConfig.trim());
-                }
+                String cleanGfConfig = (gfConfig != null && !gfConfig.trim().isEmpty()) ? gfConfig.trim() : null;
                 int bVersion = dtraitVersion != null
                     ? dtraitVersion
                     : (fpBadger.getDtraitVersion() != null ? fpBadger.getDtraitVersion() : 0);
-                graceIpaEngine.activateDeviceTiming(badgerDeviceId);
                 GraceIpaEngine.BadgerCollectResult coll = graceIpaEngine.generateBadgerPayload(
                     badgerDeviceId, bPk1, bPk2, bPk1Ver, bPk2Ver, bVersion, bindDtrait, timeoutMs,
-                    cleanSecTs, secTsV2);
+                    cleanSecTs, secTsV2, cleanGfConfig);
                 if (coll.valid && coll.payloadB64 != null) {
                     Map<String, Object> ok = new LinkedHashMap<>();
                     ok.put("status", "success");
@@ -391,7 +385,7 @@ public class EnhancedDeviceController {
                 err.put("badger_scene", "23");
                 err.put("bdinstall_type", type);
                 err.put("badger_report_ready", graceIpaEngine.isBadgerReportDataReady(badgerDeviceId));
-                err.put("gf_config_present", graceIpaEngine.hasGfCollectConfig());
+                err.put("gf_config_present", cleanGfConfig != null || graceIpaEngine.hasGfCollectConfig());
                 err.put("decoded_len", coll.decodedLen);
                 err.put("head8_hex", coll.head8Hex);
                 err.put("error", coll.error);
@@ -407,32 +401,25 @@ public class EnhancedDeviceController {
             if (deviceId == null || deviceId.trim().isEmpty()) {
                 deviceId = fp.getDeviceId() != null ? String.valueOf(fp.getDeviceId()) : null;
             }
-            // 优先用调用方传入的 pk（容器重启后内存状态丢失时可直接传设备文件里的值）
+            // 优先用调用方传入的 pk（按请求参数隔离，不覆盖全局设备档案避免并发串号）
             String pk1 = (pk1Override != null && !pk1Override.trim().isEmpty()) ? pk1Override : fp.getDtraitPk1();
             String pk2 = (pk2Override != null && !pk2Override.trim().isEmpty()) ? pk2Override : fp.getDtraitPk2();
             String pk1Ver = (pk1Version != null && !pk1Version.trim().isEmpty()) ? pk1Version.trim() : fp.getDtraitPk1Version();
             String pk2Ver = (pk2Version != null && !pk2Version.trim().isEmpty()) ? pk2Version.trim() : fp.getDtraitPk2Version();
-            // 如果调用方传了 pk，同步写回内存档案，让后续请求不用重复传
-            if (pk1Override != null && !pk1Override.trim().isEmpty()) {
-                fingerprintService.applyDtraitConfig(pk1Override, pk2Override, pk1Ver, pk2Ver, dtraitVersion, null, bindDtrait);
-            }
             if (pk1 == null || pk1.isEmpty() || pk2 == null || pk2.isEmpty()) {
                 Map<String, Object> err = new HashMap<>();
                 err.put("status", "error");
                 err.put("message", "缺少 dtrait_pk1/pk2，请先 POST /api/enhanced/register?fresh=true 完成注册");
                 return ResponseEntity.status(HttpStatus.BAD_REQUEST).body(err);
             }
-            if (gfConfig != null && !gfConfig.trim().isEmpty()) {
-                graceIpaEngine.setGfCollectConfig(gfConfig.trim());
-            }
+            String cleanGfConfig = (gfConfig != null && !gfConfig.trim().isEmpty()) ? gfConfig.trim() : null;
             int effectiveDtraitVersion = dtraitVersion != null
                 ? dtraitVersion
                 : (fp.getDtraitVersion() != null ? fp.getDtraitVersion() : 0);
-            graceIpaEngine.activateDeviceTiming(deviceId);
             byte[] payload = graceIpaEngine.generateBdInstallDtraitPayload(
                 deviceId, pk1, pk2,
                 pk1Ver, pk2Ver,
-                effectiveDtraitVersion, bindDtrait, timeoutMs, type);
+                effectiveDtraitVersion, bindDtrait, timeoutMs, type, cleanGfConfig);
             if (payload == null || payload.length == 0) {
                 Map<String, Object> err = new HashMap<>();
                 err.put("status", "error");
@@ -508,33 +495,55 @@ public class EnhancedDeviceController {
 
     /**
      * POST /api/enhanced/sword-pack
-     * 调用原生 {@code -[BDInstallGFManager swordData:]} 将请求体明文（JSON/UTF-8 字节）
-     * 封装为 BDInstall Sword 帧（Base64 文本，解码后以 {@code AC 00 14 00} 开头），
-     * 用于动态构造 {@code /service/3/device_sdk/stats_collect/} 的 {@code header} 与外层请求体。
+     * 将请求体明文（JSON/UTF-8 字节）封装为 BDInstall Sword 帧（Base64 文本，解码后以
+     * {@code AC 00 14 00} 开头），用于动态构造 {@code /service/3/device_sdk/stats_collect/}
+     * 的 {@code header} 与外层请求体。
+     *
+     * <p>默认优先使用纯 Java {@link SwordCodec#encryptRequestBase64(byte[])} 卸载 Unidbg 引擎压力；
+     * 传 {@code mode=native} 或纯 Java 异常时回退原生 {@code -[BDInstallGFManager swordData:]}。
      */
+    public ResponseEntity<Map<String, Object>> swordPack(byte[] body) {
+        return swordPack(body, null);
+    }
+
     @PostMapping("sword-pack")
     public ResponseEntity<Map<String, Object>> swordPack(
-        @RequestBody(required = false) byte[] body
+        @RequestBody(required = false) byte[] body,
+        @RequestParam(required = false) String mode
     ) {
         Map<String, Object> result = new LinkedHashMap<>();
         try {
-            if (graceIpaEngine == null || !graceIpaEngine.isReady()) {
-                result.put("status", "error");
-                result.put("message", "GraceIpaEngine 未就绪（IPA 缺失或未加载完成）");
-                return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(result);
-            }
             if (body == null || body.length == 0) {
                 result.put("status", "error");
                 result.put("message", "body 不能为空");
                 return ResponseEntity.status(HttpStatus.BAD_REQUEST).body(result);
             }
-            String swordB64 = graceIpaEngine.swordPack(body);
+            boolean forceNative = "native".equalsIgnoreCase(mode != null ? mode.trim() : "");
+            String swordB64 = null;
+            String usedEngine = "java";
+            if (!forceNative) {
+                try {
+                    swordB64 = SwordCodec.encryptRequestBase64(body);
+                } catch (Exception ex) {
+                    log.warn("[SWORD-PACK] 纯 Java SwordCodec 封装失败，尝试回退原生: {}", ex.getMessage());
+                }
+            }
             if (swordB64 == null || swordB64.isEmpty()) {
-                result.put("status", "error");
-                result.put("message", "原生 BDInstallGFManager.swordData: 返回为空");
-                return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(result);
+                if (graceIpaEngine == null || !graceIpaEngine.isReady()) {
+                    result.put("status", "error");
+                    result.put("message", "GraceIpaEngine 未就绪（IPA 缺失或未加载完成）");
+                    return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(result);
+                }
+                usedEngine = "native";
+                swordB64 = graceIpaEngine.swordPack(body);
+                if (swordB64 == null || swordB64.isEmpty()) {
+                    result.put("status", "error");
+                    result.put("message", "原生 BDInstallGFManager.swordData: 返回为空");
+                    return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(result);
+                }
             }
             result.put("status", "success");
+            result.put("engine", usedEngine);
             result.put("sword_b64", swordB64);
             result.put("b64_length", swordB64.length());
             try {
@@ -724,13 +733,11 @@ public class EnhancedDeviceController {
                 result.put("message", "GraceIpaEngine 未就绪（IPA 缺失或未加载完成）");
                 return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(result);
             }
-            if (deviceId != null && !deviceId.trim().isEmpty()
+            String cleanDeviceId = (deviceId != null && !deviceId.trim().isEmpty()) ? deviceId.trim() : null;
+            if (cleanDeviceId != null
                 && (mbTime != null || sysInstallSec != null || bootTimeSec != null)) {
-                graceIpaEngine.registerDeviceTiming(deviceId, mbTime, sysInstallSec, bootTimeSec,
+                graceIpaEngine.registerDeviceTiming(cleanDeviceId, mbTime, sysInstallSec, bootTimeSec,
                     null, null, null, null);
-            }
-            if (deviceId != null && !deviceId.trim().isEmpty()) {
-                graceIpaEngine.activateDeviceTiming(deviceId);
             }
 
             // 1) 参数前置校验：header 二选一必填；dataJson/versionJson 若调用方提供则校验合法 JSON，
@@ -764,12 +771,12 @@ public class EnhancedDeviceController {
                 return ResponseEntity.status(HttpStatus.UNPROCESSABLE_ENTITY).body(result);
             }
 
-            // 2) GF 配置注入 -> 原生安装（与 dtrait 链 installGfCollectConfigIfPresent 同路径）
-            if (gfConfig != null && !gfConfig.trim().isEmpty()) {
-                graceIpaEngine.setGfCollectConfig(gfConfig.trim());
-            }
-            boolean gfInstalled = graceIpaEngine.ensureGfCollectConfigInstalled();
-            result.put("gf_config_present", graceIpaEngine.hasGfCollectConfig());
+            // 2) GF 配置安装（按请求参数在模拟器单线程内原子绑定与还原，不污染全局单例）
+            String cleanGfConfig = (gfConfig != null && !gfConfig.trim().isEmpty()) ? gfConfig.trim() : null;
+            boolean gfInstalled = cleanGfConfig != null
+                ? graceIpaEngine.ensureGfCollectConfigInstalled(cleanGfConfig)
+                : graceIpaEngine.ensureGfCollectConfigInstalled();
+            result.put("gf_config_present", cleanGfConfig != null || graceIpaEngine.hasGfCollectConfig());
             result.put("gf_config_installed", gfInstalled);
             if (!gfInstalled) {
                 result.put("status", "incomplete");
@@ -787,7 +794,9 @@ public class EnhancedDeviceController {
             String headerSource = "caller";
             List<String> headerOverrides = new ArrayList<>();
             if (!headerFromCaller) {
-                String generated = graceIpaEngine.generateGfCollectHeader(encryptedDtraitValue);
+                String generated = cleanDeviceId != null
+                    ? graceIpaEngine.generateGfCollectHeader(cleanDeviceId, encryptedDtraitValue)
+                    : graceIpaEngine.generateGfCollectHeader(encryptedDtraitValue);
                 if (generated == null || generated.trim().isEmpty()) {
                     result.put("status", "error");
                     result.put("message", "原生 generateGFCollectHeader: 生成 header 返回为空");
@@ -816,7 +825,9 @@ public class EnhancedDeviceController {
             String effectiveDataJson = callerData;
             String dataSource = "caller";
             if (!dataFromCaller) {
-                String generatedBody = graceIpaEngine.generateGfCollectBody();
+                String generatedBody = (cleanDeviceId != null || cleanGfConfig != null)
+                    ? graceIpaEngine.generateGfCollectBody(cleanDeviceId, cleanGfConfig)
+                    : graceIpaEngine.generateGfCollectBody();
                 if (generatedBody == null || generatedBody.trim().isEmpty() || !isValidJsonValue(generatedBody.trim())) {
                     result.put("status", "error");
                     result.put("message", "原生 generateGFCollectBody 生成 data 返回为空或非合法 JSON");
@@ -1090,51 +1101,17 @@ public class EnhancedDeviceController {
         }
     }
 
-    /** 仅在顶层键中查找 key（跳过字符串内内容与嵌套对象），避免误判嵌套同名字段。 */
+    /** 仅在顶层键中查找 key（通过 fastjson 结构化解析，避免字符串值/嵌套对象误判）。 */
     static boolean containsTopLevelKey(String jsonObjectText, String key) {
-        int depth = 0;
-        boolean inString = false;
-        boolean escaped = false;
-        for (int i = 0; i < jsonObjectText.length(); i++) {
-            char c = jsonObjectText.charAt(i);
-            if (inString) {
-                if (escaped) {
-                    escaped = false;
-                } else if (c == '\\') {
-                    escaped = true;
-                } else if (c == '"') {
-                    inString = false;
-                    // 字符串结束且深度为 1 时，若其后跟 ':' 则为顶层键
-                    if (depth == 1) {
-                        int j = i + 1;
-                        while (j < jsonObjectText.length()
-                            && Character.isWhitespace(jsonObjectText.charAt(j))) {
-                            j++;
-                        }
-                        if (j < jsonObjectText.length() && jsonObjectText.charAt(j) == ':') {
-                            int start = i;
-                            // 回溯找该字符串起点：简单方式从当前位置向前找未转义引号较复杂，
-                            // 改为在上方入串时记录起点（见下方实现替代路径）
-                            if (jsonObjectText.substring(
-                                Math.max(0, start - key.length() - 2), start + 1)
-                                .contains("\"" + key + "\"")) {
-                                // 可能命中值字符串，靠前面的 parseObject 结构化校验兜底
-                                return true;
-                            }
-                        }
-                    }
-                }
-                continue;
-            }
-            if (c == '"') {
-                inString = true;
-            } else if (c == '{' || c == '[') {
-                depth++;
-            } else if (c == '}' || c == ']') {
-                depth--;
-            }
+        if (jsonObjectText == null || key == null) {
+            return false;
         }
-        return false;
+        try {
+            com.alibaba.fastjson.JSONObject obj = com.alibaba.fastjson.JSON.parseObject(jsonObjectText);
+            return obj != null && obj.containsKey(key);
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     /**

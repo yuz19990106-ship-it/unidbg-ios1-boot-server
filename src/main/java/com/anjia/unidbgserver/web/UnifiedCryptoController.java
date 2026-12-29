@@ -839,6 +839,10 @@ public class UnifiedCryptoController {
         String currentEvent = null;
 
         for (String line : sseText.split("\\r?\\n")) {
+            if (line.trim().isEmpty()) {
+                currentEvent = null;
+                continue;
+            }
             if (line.startsWith("event:")) {
                 currentEvent = line.substring(6).trim();
             } else if (line.startsWith("data:")) {

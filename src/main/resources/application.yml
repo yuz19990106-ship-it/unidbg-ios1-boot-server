@@ -9,6 +9,7 @@ application:
     preload: ${UNIDBG_PRELOAD:true}
     ipa-path: ${UNIDBG_IPA_PATH:./research/豆包-16.0.0.ipa}
     max-requests: ${UNIDBG_MAX_REQUESTS:0}
+    op-timeout-ms: ${UNIDBG_OP_TIMEOUT_MS:60000}
   logging:
     # 调试日志总开关：非 dev 环境默认关闭；dev 调试环境默认打开（见 application-dev.yml）
     enabled: ${UNIDBG_DEBUG_LOG:false}

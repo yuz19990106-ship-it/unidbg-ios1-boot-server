@@ -53,6 +53,7 @@ class StatsCollectSecondTest {
         when(engine.isReady()).thenReturn(true);
         when(engine.hasGfCollectConfig()).thenReturn(true);
         when(engine.ensureGfCollectConfigInstalled()).thenReturn(true);
+        when(engine.ensureGfCollectConfigInstalled(any(String.class))).thenReturn(true);
 
         setField(controller, "graceIpaEngine", engine);
         setField(controller, "ttEncryptWorker", ttEncryptWorker);
@@ -99,13 +100,14 @@ class StatsCollectSecondTest {
 
     @Test
     void gfNotInstalledIsIncomplete() {
-        when(engine.ensureGfCollectConfigInstalled()).thenReturn(false);
+        when(engine.ensureGfCollectConfigInstalled("GF-CIPHER")).thenReturn(false);
         String headerJson = "{\"aid\":\"482431\",\"encrypted_dtrait\":\"caller-provided\"}";
         ResponseEntity<Map<String, Object>> resp = controller.statsCollectSecond(
             "GF-CIPHER", headerJson, null, 1700000000L, "{\"d_c0\":\"x\"}", "\"v1\"", null);
 
         assertEquals(HttpStatus.UNPROCESSABLE_ENTITY, resp.getStatusCode());
         assertEquals("GF_CONFIG_NOT_INSTALLED", resp.getBody().get("code"));
+        verify(engine, never()).setGfCollectConfig(any(String.class));
         verify(engine, never()).swordPack(any(byte[].class));
     }
 
@@ -219,7 +221,7 @@ class StatsCollectSecondTest {
             + "\"os_version\":\"7.1\",\"package\":\"com.bot.doubao\",\"sdk_version\":\"4934809456\","
             + "\"version_code\":\"16.0.0\"}");
         String nativeBodyJson = "{\"d_o0\":\"rAAU_O0\",\"d_m1\":\"rAAU_M1\",\"d_c0\":\"rAAU_C0\"}";
-        when(engine.generateGfCollectBody()).thenReturn(nativeBodyJson);
+        when(engine.generateGfCollectBody(null, "GF-CIPHER")).thenReturn(nativeBodyJson);
         when(engine.swordPack(any(byte[].class)))
             .thenReturn("PACKED_HEADER_B64")
             .thenReturn("PACKED_OUTER_B64");
@@ -238,7 +240,9 @@ class StatsCollectSecondTest {
         assertEquals(Boolean.FALSE, body.get("fetch_config"));
 
         ArgumentCaptor<byte[]> cap = ArgumentCaptor.forClass(byte[].class);
-        verify(engine).generateGfCollectBody();
+        verify(engine).generateGfCollectBody(null, "GF-CIPHER");
+        verify(engine, never()).setGfCollectConfig(any(String.class));
+        verify(engine, never()).activateDeviceTiming(any(String.class));
         verify(engine, org.mockito.Mockito.times(2)).swordPack(cap.capture());
         String outer = new String(cap.getAllValues().get(1), StandardCharsets.UTF_8);
         assertEquals(
@@ -253,7 +257,7 @@ class StatsCollectSecondTest {
 
     @Test
     void nativeBodyGenerationFailureIsError() {
-        when(engine.generateGfCollectBody()).thenReturn(null);
+        when(engine.generateGfCollectBody(null, "GF-CIPHER")).thenReturn(null);
         String headerJson = "{\"aid\":\"482431\",\"encrypted_dtrait\":\"caller-provided\"}";
         ResponseEntity<Map<String, Object>> resp = controller.statsCollectSecond(
             "GF-CIPHER", headerJson, null, 1700000000L, null, null, null);

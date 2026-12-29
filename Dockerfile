@@ -15,6 +15,8 @@ ENV TZ=Asia/Shanghai \
     UNIDBG_VERBOSE=false \
     UNIDBG_DYNARMIC=false \
     UNIDBG_MAX_REQUESTS=0 \
+    UNIDBG_OP_TIMEOUT_MS=60000 \
+    UNIDBG_MS_WORKER_XMX=2g \
     JAVA_OPTS="-Xms512m -Xmx2g -XX:+UseG1GC -Dfile.encoding=UTF-8 -Djava.security.egd=file:/dev/./urandom"
 
 EXPOSE 9999

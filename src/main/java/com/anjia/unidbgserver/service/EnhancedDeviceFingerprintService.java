@@ -69,7 +69,7 @@ public class EnhancedDeviceFingerprintService {
         private String secUserId;
         private String mobile;
         private String xTtToken;
-        private final Map<String, String> sessionCookies = new LinkedHashMap<>();
+        private final Map<String, String> sessionCookies = new ConcurrentHashMap<>();
 
         public String getIdfv() { return idfv; }
         public void setIdfv(String idfv) { this.idfv = idfv; }

@@ -133,14 +133,32 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
     private final AtomicLong topSignatureCalls = new AtomicLong(0);
     private final AtomicLong degradedHeaderCalls = new AtomicLong(0);
     private final AtomicLong dtraitCalls = new AtomicLong(0);
+    static final int MAX_DEVICE_CACHE_ENTRIES = 1000;
+    static final int MAX_CONSTANT_ENUMERATORS = 2048;
+    static final int MAX_STUB_CALLER_ENTRIES = 256;
+
+    static <K, V> Map<K, V> newBoundedLruMap(int maxEntries) {
+        return Collections.synchronizedMap(new LinkedHashMap<K, V>(64, 0.75f, true) {
+            @Override
+            protected boolean removeEldestEntry(Map.Entry<K, V> eldest) {
+                return size() > maxEntries;
+            }
+        });
+    }
+
+    static <E> java.util.Set<E> newBoundedLruSet(int maxEntries) {
+        return Collections.newSetFromMap(newBoundedLruMap(maxEntries));
+    }
+
     /** Security 兼容层：dtrait 用的 RSA 公钥（DER SPKI）、按数据/句柄隔离表与调用计数。 */
     private volatile byte[] securityPublicKeyDer;
     private volatile long securityKeyHandlePeer;
     private volatile long securityKeyHandlePeer2;
-    private final java.util.concurrent.ConcurrentHashMap<Long, byte[]> securityPublicKeyDerByDataPtr =
-        new java.util.concurrent.ConcurrentHashMap<>();
+    private final Map<Long, byte[]> securityPublicKeyDerByDataPtr =
+        newBoundedLruMap(MAX_DEVICE_CACHE_ENTRIES);
     private final java.util.concurrent.ConcurrentHashMap<Long, byte[]> securityPublicKeyDerByHandle =
         new java.util.concurrent.ConcurrentHashMap<>();
+    private final AtomicBoolean poisoned = new AtomicBoolean(false);
     private final AtomicLong securityCreateKeyCalls = new AtomicLong(0);
     private final AtomicLong securityGetBlockSizeCalls = new AtomicLong(0);
     private final AtomicLong securityEncryptCalls = new AtomicLong(0);
@@ -155,11 +173,11 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
     /** 真机 sinr 信封解码后约 1205B（含 RSA-2048 块）；降级 nil-cert 产物仅 ~475–517B，以此下界判有效。 */
     private static final int BADGER_REAL_PAYLOAD_BYTES = 1205;
     /** 按设备登记的已校验 Badger reportData（base64 NSString 原文），仅校验通过时写入。 */
-    private final Map<String, String> badgerPayloadByDevice = new ConcurrentHashMap<>();
+    private final Map<String, String> badgerPayloadByDevice = newBoundedLruMap(MAX_DEVICE_CACHE_ENTRIES);
     /** Badger scene=23 已校验通过的设备集合（按设备判定 ready，避免全局单布尔串扰）。 */
-    private final java.util.Set<String> badgerReadyDevices = ConcurrentHashMap.newKeySet();
+    private final java.util.Set<String> badgerReadyDevices = newBoundedLruSet(MAX_DEVICE_CACHE_ENTRIES);
     /** 按设备登记的回调 arg1 真实 signal（cached 复用时回传生成时值，不合成时间戳）；未登记返回 null。 */
-    private final Map<String, Long> badgerSignalByDevice = new ConcurrentHashMap<>();
+    private final Map<String, Long> badgerSignalByDevice = newBoundedLruMap(MAX_DEVICE_CACHE_ENTRIES);
     /** @deprecated 全局单值已弃用：多设备响应请以 getBadgerPayload(deviceId) 现场计算长度。保留字段仅为兼容旧诊断。 */
     private volatile int badgerPayloadDecodedLen;
     private volatile String badgerPayloadHead8Hex;
@@ -226,26 +244,52 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         }
     }
 
-    /** deviceId → 设备时间上下文。 */
-    private final Map<String, DeviceTiming> deviceTimings = new ConcurrentHashMap<>();
-    /** 当前 emulator 线程正在执行的设备时间上下文（由各设备级入口激活）。 */
+    /** deviceId → 设备时间上下文（LRU 上限防内存泄漏）。 */
+    private final Map<String, DeviceTiming> deviceTimings = newBoundedLruMap(MAX_DEVICE_CACHE_ENTRIES);
+    /** deviceId → 真实 vendor_id (IDFV) 绑定表（per-device 隔离，LRU 上限防内存泄漏）。 */
+    private final Map<String, String> vendorIdByDevice = newBoundedLruMap(MAX_DEVICE_CACHE_ENTRIES);
+    /** emulator 线程级隔离上下文，避免并发请求在入队前覆盖全局字段造成串号。 */
+    private final ThreadLocal<DeviceTiming> threadLocalTiming = new ThreadLocal<>();
+    private final ThreadLocal<String> threadLocalDeviceId = new ThreadLocal<>();
+    private final ThreadLocal<String> threadLocalVendorId = new ThreadLocal<>();
+    /** 当前 emulator 线程正在执行的设备时间上下文（由各设备级入口激活，兼容旧单线程调用）。 */
     private volatile DeviceTiming activeTiming;
     /** 当前捕获/签名线程激活的 deviceId（worker 场景兜底）与真实 vendor_id (IDFV)。 */
     private volatile String activeCaptureDeviceId;
     private volatile String activeVendorId;
     /** 未注册设备时的进程级兜底时间上下文（保持旧行为）。 */
     private volatile DeviceTiming legacyTiming;
-    /** deviceId → 该设备专属 .iphonems 种子目录（MetaSec 激活态回流）。 */
-    private final Map<String, String> msSeedDirByDevice = new ConcurrentHashMap<>();
+    /** deviceId → 该设备专属 .iphonems 种子目录（MetaSec 激活态回流，LRU 上限防泄漏）。 */
+    private final Map<String, String> msSeedDirByDevice = newBoundedLruMap(MAX_DEVICE_CACHE_ENTRIES);
     /** 已把种子目录灌入沙盒的设备（仅首次 MSManagerML 初始化前灌入才真正生效）。 */
-    private final java.util.Set<String> msSeedAppliedDevices = ConcurrentHashMap.newKeySet();
+    private final java.util.Set<String> msSeedAppliedDevices = newBoundedLruSet(MAX_DEVICE_CACHE_ENTRIES);
     /** dispatch_after 泵：HookZz 拦 {@code _dispatch_after} 时入队的 block 指针（when, blockAddr）。 */
     private final ConcurrentLinkedQueue<long[]> pendingAfterBlocks = new ConcurrentLinkedQueue<>();
     private volatile Emulator<DarwinFileIO> afterPumpEmulator;
     private final AtomicBoolean degradedWarnLogged = new AtomicBoolean(false);
     private final Map<String, Boolean> resolvedObjcClasses = new ConcurrentHashMap<>();
     private final Map<String, ObjcClass> objcClassCache = new ConcurrentHashMap<>();
-    private final Map<Long, com.github.unidbg.memory.MemoryBlock> constantEnumerators = new ConcurrentHashMap<>();
+    /** 一次性初始化分配的常驻原生内存块（kSec 常量、NXArchInfo、运动传感器数组），绝不随 LRU 淘汰。 */
+    private final java.util.List<com.github.unidbg.memory.MemoryBlock> permanentNativeBlocks =
+        Collections.synchronizedList(new ArrayList<>());
+    /** 运行期 NSConstantDictionary 枚举器原生内存块（带安全 LRU 上限，淘汰时释放避免泄漏）。 */
+    private final Map<Long, com.github.unidbg.memory.MemoryBlock> constantEnumerators =
+        Collections.synchronizedMap(new LinkedHashMap<Long, com.github.unidbg.memory.MemoryBlock>(64, 0.75f, true) {
+            @Override
+            protected boolean removeEldestEntry(Map.Entry<Long, com.github.unidbg.memory.MemoryBlock> eldest) {
+                if (size() > MAX_CONSTANT_ENUMERATORS) {
+                    com.github.unidbg.memory.MemoryBlock blk = eldest.getValue();
+                    if (blk != null) {
+                        try {
+                            blk.free();
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                    return true;
+                }
+                return false;
+            }
+        });
     private volatile long constantDictionaryEnumeratorIsa;
 
     private volatile Emulator<DarwinFileIO> emulator;
@@ -255,7 +299,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
     private Symbol autoreleasePoolPop;
     /** f4 缺口诊断：未解析导入桩命中统计 symbol -> 次数，以及 symbol -> 调用方 LR -> 次数。 */
     private final Map<String, AtomicLong> stubCallCounts = new ConcurrentHashMap<>();
-    private final Map<String, Map<String, AtomicLong>> stubCallerCounts = new ConcurrentHashMap<>();
+    private final Map<String, Map<String, AtomicLong>> stubCallerCounts = newBoundedLruMap(MAX_DEVICE_CACHE_ENTRIES);
     /** f4 缺口诊断：sysctl/sysctlbyname 未处理或失败的键（mib/name）计数。 */
     private final Map<String, AtomicLong> sysctlUnhandledCounts = new ConcurrentHashMap<>();
     private final Map<String, AtomicLong> sysctlFailedCounts = new ConcurrentHashMap<>();
@@ -486,7 +530,43 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         return ipaFile != null && ipaFile.isFile();
     }
 
+    static long resolveGraceBase(long moduleBase) {
+        return moduleBase >= 0x100000000L ? moduleBase : 0x100000000L;
+    }
+
+    long graceBase() {
+        return resolveGraceBase(graceModule != null ? graceModule.base : 0L);
+    }
+
+    public boolean isPoisoned() {
+        return poisoned.get();
+    }
+
+    static boolean isUnrecoverableNativeError(Throwable t) {
+        Throwable cur = t;
+        int depth = 0;
+        while (cur != null && depth++ < 16) {
+            if (cur instanceof Error) {
+                return true;
+            }
+            if (cur instanceof com.github.unidbg.arm.backend.BackendException) {
+                return true;
+            }
+            String cls = cur.getClass().getName();
+            if ("unicorn.UnicornException".equals(cls)
+                    || cls.endsWith(".BackendException")
+                    || cls.endsWith(".UnicornException")) {
+                return true;
+            }
+            cur = cur.getCause();
+        }
+        return false;
+    }
+
     public boolean needsRestart() {
+        if (poisoned.get()) {
+            return true;
+        }
         return props.getMaxRequests() > 0 && callSeq.get() >= props.getMaxRequests();
     }
 
@@ -548,6 +628,11 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                     return res;
                 } catch (Throwable t) {
                     long execMs = System.currentTimeMillis() - startAt;
+                    if (isUnrecoverableNativeError(t)) {
+                        poisoned.set(true);
+                        log.error("[UNIDBG-TRACE][Engine#{}][REQ#{}][POISONED] op={} unrecoverable native error: {}",
+                            engineId, reqId, opName, t.toString());
+                    }
                     logEmulatorFailureContext(opName, reqId, execMs, t);
                     if (t instanceof Exception) {
                         throw (Exception) t;
@@ -562,9 +647,10 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             try {
                 return future.get(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS);
             } catch (java.util.concurrent.TimeoutException e) {
+                poisoned.set(true);
                 boolean cancelled = future.cancel(true);
                 log.error("[UNIDBG-TRACE][Engine#{}][REQ#{}][TIMEOUT] op={} timeoutMs={} cancelled={} "
-                        + "(emulator thread may be stuck in native abort; engine needs restart)",
+                        + "(emulator thread may be stuck in native abort; engine poisoned & needs restart)",
                     engineId, reqId, opName, timeoutMs, cancelled);
                 // 超时时把当前寄存器/PC 打出来，便于定位挂在哪段原生代码（如 dispatch_sync / 自旋锁）
                 logEmulatorFailureContext(opName, reqId, timeoutMs, e);
@@ -583,6 +669,9 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
     }
 
     private void logEmulatorFailureContext(String opName, long reqId, long execMs, Throwable t) {
+        if (isUnrecoverableNativeError(t)) {
+            poisoned.set(true);
+        }
         if (emulator != null) {
             try {
                 EditableArm64RegisterContext ctx = emulator.getContext();
@@ -1880,13 +1969,10 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                 log.info("[UNIDBG-TRACE][Engine#{}][NET-SHIM] _CNCopyCurrentNetworkInfo not found", engineId);
                 return;
             }
-            UnidbgPointer stub = emu.getSvcMemory().allocate(16, "cncopy_current_network_info_null");
-            stub.setInt(0, 0xd2800000); // mov x0, #0
-            stub.setInt(4, 0xd65f03c0); // ret
             UnidbgPointer fn = UnidbgPointer.pointer(emu, sym.getAddress());
             if (fn != null) {
-                fn.setInt(0, 0xd2800000);
-                fn.setInt(4, 0xd65f03c0);
+                fn.setInt(0, 0xd2800000); // mov x0, #0
+                fn.setInt(4, 0xd65f03c0); // ret
                 log.info("[UNIDBG-TRACE][Engine#{}][NET-SHIM] _CNCopyCurrentNetworkInfo -> NULL patched at 0x{}",
                     engineId, Long.toHexString(sym.getAddress()));
             }
@@ -1898,12 +1984,10 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
     private void installUnresolvedImportStubs(Emulator<DarwinFileIO> emu) {
         // slot 地址来自 __DATA_CONST __got（chained fixups 解码：ordinal 15505 = _bd_log_write_OC）
         patchBdLogWriteOcSlot(emu, 0x11dd1f6f8L);
-        // Security.framework 的 SecKey* 在 unidbg 的 iOS 7.1 stub 里没有导出，
-        // chained-fixup 槽留 0，dtrait 的 RSA 组装一调用 br 到 0 就 FETCH_UNMAPPED。
-        patchSecKeySlot(emu, 0x11dd27518L, "_SecKeyGetBlockSize");
-        patchSecKeySlot(emu, 0x11dd27510L, "_SecKeyEncrypt");
+        // Security.framework 的 SecKey* 在 unidbg 的 iOS 7.1 stub 里没有导出；
+        // _SecKeyCreateWithData(0x11dd27500) / _SecKeyEncrypt(0x11dd27510) / _SecKeyGetBlockSize(0x11dd27518)
+        // 由 installSecurityCompatShims 统一安装完整 RSA 兼容桩，此处不再重复注册浪费 SvcMemory。
         patchSecKeySlot(emu, 0x11dd27508L, "_SecKeyDecrypt");
-        patchSecKeySlot(emu, 0x11dd27500L, "_SecKeyCreateWithData");
         patchSecKeySlot(emu, 0x11dd27568L, "_SecRandomCopyBytes");
         // iOS 7.1 libSystem（unidbg 内置）不导出 _fstatat / _faccessat / _unlinkat，
         // MetaSec setDeviceID / getReportRaw 路径通过 GOT 0x11dd28680 与 __data 表 0x120b3b580 调 _fstatat，
@@ -1991,10 +2075,29 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
     }
 
     /**
+     * Apple Security.framework ABI: {@code int SecRandomCopyBytes(SecRandomRef rnd, size_t count, void *bytes)}
+     * 即 x0=rnd, x1=count, x2=bytes。
+     */
+    static long fillSecRandomCopyBytes(long rnd, long count, long bytesPtr,
+                                       SecureRandom rng,
+                                       java.util.function.BiConsumer<Long, byte[]> writer) {
+        if (count == 0L) {
+            return 0L;
+        }
+        if (count < 0L || count > 65536L || bytesPtr == 0L || writer == null) {
+            return -1L;
+        }
+        byte[] random = new byte[(int) count];
+        (rng != null ? rng : new SecureRandom()).nextBytes(random);
+        writer.accept(bytesPtr, random);
+        return 0L;
+    }
+
+    /**
      * 给 Security 的未绑定导入槽装桩：
      * SecKeyGetBlockSize 返回 RSA-2048 的 256（dtrait 信封里固定 256B 密文块），
-     * SecRandomCopyBytes 用 SecureRandom 真填充缓冲区，其余只记录调用并返回 0，
-     * 便于在日志里看出原生链路实际用到哪些 SecKey API。
+     * SecRandomCopyBytes 按 Apple ABI (x0=rnd, x1=count, x2=bytes) 用 SecureRandom 真填充缓冲区，
+     * 其余只记录调用并返回 0，便于在日志里看出原生链路实际用到哪些 SecKey API。
      */
     private void patchSecKeySlot(Emulator<DarwinFileIO> emu, long slotAddress, String symbolName) {
         try {
@@ -2020,13 +2123,13 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                     }
                     if ("_SecRandomCopyBytes".equals(symbolName)) {
                         try {
-                            byte[] random = new byte[(int) a0];
-                            new java.security.SecureRandom().nextBytes(random);
-                            UnidbgPointer buf = UnidbgPointer.pointer(emu, a1);
-                            if (buf != null && a0 > 0) {
+                            return fillSecRandomCopyBytes(a0, a1, a2, secureRandom, (ptr, random) -> {
+                                UnidbgPointer buf = UnidbgPointer.pointer(emu, ptr);
+                                if (buf == null) {
+                                    throw new IllegalStateException("unmapped bytes pointer 0x" + Long.toHexString(ptr));
+                                }
                                 buf.write(0, random, 0, random.length);
-                                return 0L;
-                            }
+                            });
                         } catch (Throwable t) {
                             log.warn("[UNIDBG-TRACE][Engine#{}][SEC-STUB] SecRandomCopyBytes fill failed: {}",
                                 engineId, t.getMessage());
@@ -2490,7 +2593,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             UnidbgPointer cellPtr = cell.getPointer();
             cellPtr.setLong(0, strPeer);
             long cellPeer = UnidbgPointer.nativeValue(cellPtr);
-            constantEnumerators.put(cellPeer, cell);
+            permanentNativeBlocks.add(cell);
             slot.setLong(0, cellPeer);
             log.debug("[UNIDBG-TRACE][Engine#{}][SEC-STUB] bound const slot 0x{} -> &0x{} -> 0x{} ({})",
                 engineId, Long.toHexString(slotAddress), Long.toHexString(cellPeer), Long.toHexString(strPeer), name);
@@ -3366,8 +3469,12 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             stubCallCounts.computeIfAbsent(symbolName, k -> new AtomicLong()).incrementAndGet();
             String caller = describeAddress(emu, lr);
             Map<String, AtomicLong> callers = stubCallerCounts.computeIfAbsent(symbolName,
-                k -> new ConcurrentHashMap<>());
-            long n = callers.computeIfAbsent(caller, k -> new AtomicLong()).incrementAndGet();
+                k -> newBoundedLruMap(MAX_STUB_CALLER_ENTRIES));
+            AtomicLong counter;
+            synchronized (callers) {
+                counter = callers.computeIfAbsent(caller, k -> new AtomicLong());
+            }
+            long n = counter.incrementAndGet();
             if (n == 1L) {
                 log.info("[UNIDBG-TRACE][Engine#{}][STUB-HIT] {} caller={} detail={}",
                     engineId, symbolName, caller, detail);
@@ -4035,7 +4142,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             return;
         }
         try {
-            long base = graceModule != null && graceModule.base >= 0x100000000L ? graceModule.base : 0x100000000L;
+            long base = graceBase();
             final long target = base + 0x20b3a9c0L;
             String probe = "";
             try {
@@ -4250,8 +4357,10 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                     sb.append("\n  ").append(e.getKey()).append(" x").append(e.getValue().get());
                     Map<String, AtomicLong> callers = stubCallerCounts.get(e.getKey());
                     if (callers != null) {
-                        for (Map.Entry<String, AtomicLong> c : callers.entrySet()) {
-                            sb.append("\n    caller=").append(c.getKey()).append(" x").append(c.getValue().get());
+                        synchronized (callers) {
+                            for (Map.Entry<String, AtomicLong> c : callers.entrySet()) {
+                                sb.append("\n    caller=").append(c.getKey()).append(" x").append(c.getValue().get());
+                            }
                         }
                     }
                 }
@@ -4791,8 +4900,8 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                 archInfoBlk.getPointer().setInt(0x10, 1);           // NX_LittleEndian
                 archInfoBlk.getPointer().setLong(0x18, namePeer);   // description
                 long infoPeer = UnidbgPointer.nativeValue(archInfoBlk.getPointer());
-                constantEnumerators.put(namePeer, archNameBlk);
-                constantEnumerators.put(infoPeer, archInfoBlk);
+                permanentNativeBlocks.add(archNameBlk);
+                permanentNativeBlocks.add(archInfoBlk);
                 UnidbgPointer nxStub = emu.getSvcMemory().allocate(24, "nx_get_local_arch_info");
                 nxStub.setInt(0, 0x58000040); // ldr x0, [pc, #8]
                 nxStub.setInt(4, 0xd65f03c0); // ret
@@ -5619,10 +5728,6 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         return (h & 0x7FFFFFFL) + 2L;
     }
 
-    /** A/B 实验用：UNIDBG_MS_FILL_814=1 时，把 sec8.14(!noperm!) 替换成 sec8.70(真实 2128B entitlements XML)。 */
-    private final java.util.List<com.github.unidbg.memory.MemoryBlock> f4PatchBlocks =
-        java.util.Collections.synchronizedList(new java.util.ArrayList<>());
-
     private static long[] readVarintAt(byte[] b, int off) {
         long v = 0L;
         int shift = 0;
@@ -6371,11 +6476,17 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
     }
 
     /**
-     * 当前 emulator 线程激活的设备 ID（由 generateNativeSecurityHeaders / badger 等入口在调用前
-     * 通过 activateDeviceTiming 设置）。mode=2 补全按此 device_id 确定性派生 16 个字段，确保
-     * 与当前设备的 vendor_id/device_id 对齐。
+     * 当前 emulator 线程激活的设备 ID（优先读线程隔离上下文，避免多设备并发串号）。
      */
     private String currentDeviceId() {
+        String tlDid = threadLocalDeviceId.get();
+        if (tlDid != null && !tlDid.isEmpty()) {
+            return tlDid;
+        }
+        DeviceTiming tlTiming = threadLocalTiming.get();
+        if (tlTiming != null && tlTiming.deviceId != null && !tlTiming.deviceId.isEmpty()) {
+            return tlTiming.deviceId;
+        }
         DeviceTiming t = activeTiming;
         if (t != null && t.deviceId != null && !t.deviceId.isEmpty()) {
             return t.deviceId;
@@ -6383,9 +6494,112 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         return activeCaptureDeviceId;
     }
 
+    /** 按设备绑定真实 vendor_id (IDFV)，多设备并发不互相覆盖。 */
+    public void setDeviceVendorId(String deviceId, String vendorId) {
+        if (deviceId != null && !deviceId.trim().isEmpty() && vendorId != null && !vendorId.trim().isEmpty()) {
+            vendorIdByDevice.put(deviceId.trim(), vendorId.trim().toUpperCase(java.util.Locale.ROOT));
+        }
+    }
+
+    /** 查询某设备已绑定的 vendor_id (IDFV)；未绑定返回 null。 */
+    public String getDeviceVendorId(String deviceId) {
+        if (deviceId == null || deviceId.trim().isEmpty()) {
+            return null;
+        }
+        return vendorIdByDevice.get(deviceId.trim());
+    }
+
+    /** 兼容旧签名：设置全局兜底 vendor_id（推荐多设备场景使用 {@link #setDeviceVendorId(String, String)}）。 */
     public void setActiveVendorId(String vendorId) {
         if (vendorId != null && !vendorId.trim().isEmpty()) {
-            this.activeVendorId = vendorId.trim().toUpperCase();
+            this.activeVendorId = vendorId.trim().toUpperCase(java.util.Locale.ROOT);
+        }
+    }
+
+    String resolveVendorIdForDevice(String deviceId) {
+        String tlVendor = threadLocalVendorId.get();
+        if (tlVendor != null && tlVendor.length() == 36 && tlVendor.contains("-")) {
+            return tlVendor;
+        }
+        if (deviceId != null && !deviceId.trim().isEmpty()) {
+            String bound = vendorIdByDevice.get(deviceId.trim());
+            if (bound != null && bound.length() == 36 && bound.contains("-")) {
+                return bound;
+            }
+        }
+        String fallback = activeVendorId;
+        if (fallback != null && fallback.length() == 36 && fallback.contains("-")) {
+            return fallback;
+        }
+        String propIdfv = System.getProperty("dtrait.idfv");
+        if (propIdfv != null && propIdfv.trim().length() == 36 && propIdfv.contains("-")) {
+            return propIdfv.trim().toUpperCase(java.util.Locale.ROOT);
+        }
+        String base = (deviceId == null || deviceId.isEmpty()) ? "default-device" : deviceId;
+        return derivedUuid(base, 20);
+    }
+
+    /**
+     * 在 emulator 单线程内原子绑定设备上下文（deviceId / timing / vendorId / gfConfigOverride），
+     * 并在退出时恢复先前状态，消除 HTTP 线程入队前写共享字段导致的并发串号。
+     */
+    <T> T runWithDeviceContextOnEmulatorThread(
+            String deviceId, String vendorId, String gfConfigOverride, Callable<T> body) throws Exception {
+        DeviceTiming prevTlTiming = threadLocalTiming.get();
+        String prevTlDid = threadLocalDeviceId.get();
+        String prevTlVendor = threadLocalVendorId.get();
+        DeviceTiming prevTiming = this.activeTiming;
+        String prevCaptureDid = this.activeCaptureDeviceId;
+        String prevVendorId = this.activeVendorId;
+        String prevGfCipher = this.gfCollectConfigCipher;
+        boolean hasGfOverride = gfConfigOverride != null && !gfConfigOverride.trim().isEmpty();
+        try {
+            if (deviceId != null && !deviceId.trim().isEmpty()) {
+                String cleanDid = deviceId.trim();
+                threadLocalDeviceId.set(cleanDid);
+                this.activeCaptureDeviceId = cleanDid;
+                DeviceTiming t = deviceTimings.get(cleanDid);
+                if (t != null) {
+                    threadLocalTiming.set(t);
+                    this.activeTiming = t;
+                }
+                String boundVendor = vendorIdByDevice.get(cleanDid);
+                if (boundVendor != null && !boundVendor.isEmpty()) {
+                    threadLocalVendorId.set(boundVendor);
+                    this.activeVendorId = boundVendor;
+                }
+            }
+            if (vendorId != null && !vendorId.trim().isEmpty()) {
+                String normVendor = vendorId.trim().toUpperCase(java.util.Locale.ROOT);
+                threadLocalVendorId.set(normVendor);
+                this.activeVendorId = normVendor;
+            }
+            if (hasGfOverride) {
+                this.gfCollectConfigCipher = gfConfigOverride.trim();
+            }
+            return body.call();
+        } finally {
+            if (prevTlTiming != null) {
+                threadLocalTiming.set(prevTlTiming);
+            } else {
+                threadLocalTiming.remove();
+            }
+            if (prevTlDid != null) {
+                threadLocalDeviceId.set(prevTlDid);
+            } else {
+                threadLocalDeviceId.remove();
+            }
+            if (prevTlVendor != null) {
+                threadLocalVendorId.set(prevTlVendor);
+            } else {
+                threadLocalVendorId.remove();
+            }
+            this.activeTiming = prevTiming;
+            this.activeCaptureDeviceId = prevCaptureDid;
+            this.activeVendorId = prevVendorId;
+            if (hasGfOverride) {
+                this.gfCollectConfigCipher = prevGfCipher;
+            }
         }
     }
 
@@ -6405,16 +6619,8 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         java.util.Map<Integer, Object> all = new java.util.LinkedHashMap<>();
         String base = (deviceId == null || deviceId.isEmpty()) ? "default-device" : deviceId;
 
-        // 1.20 / 1.47 / 1.139 — 必须是 36 位标准大写 UUID（优先真实 vendor_id，确保与 device_register / _DTrIDFV 同源）
-        String idfv = activeVendorId;
-        if (idfv == null || idfv.length() != 36 || !idfv.contains("-")) {
-            String propIdfv = System.getProperty("dtrait.idfv");
-            if (propIdfv != null && propIdfv.trim().length() == 36 && propIdfv.contains("-")) {
-                idfv = propIdfv.trim().toUpperCase();
-            } else {
-                idfv = derivedUuid(base, 20);
-            }
-        }
+        // 1.20 / 1.47 / 1.139 — 必须是 36 位标准大写 UUID（优先 per-device 真实 vendor_id，确保与 device_register / _DTrIDFV 同源）
+        String idfv = resolveVendorIdForDevice(deviceId);
         all.put(20, idfv);
         all.put(47, idfv);
         all.put(139, idfv);
@@ -6479,7 +6685,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             return;
         }
         try {
-            long base = graceModule.base >= 0x100000000L ? graceModule.base : 0x100000000L;
+            long base = graceBase();
             final long target = base + 0x133f5604L;
             final java.io.File dir = dumpEnabled
                 ? new java.io.File(System.getenv().getOrDefault("UNIDBG_MS_DUMP_F4_DIR", "/tmp/ms_f4_dumps"))
@@ -6492,7 +6698,9 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             // Unicorn CodeHook 内不可重入调用原生 _malloc，若误用 emu.getMemory().malloc()（unidbg mmap 区）
             // 写入 obj->dataPtr，在双场景（cold_start,after_launch）第二轮复用/析构对象时，
             // 原生 libsystem_malloc._free() 会触发 "pointer being freed was not allocated" -> abort。
-            final int nativePoolBlockBytes = 32768;
+            // 池容量与单块大小均有固定上限（24 x 64KB = 1.5MB），耗尽时安全跳过扩容绝不把 unidbg mmap 指针交给原生 _free。
+            final int nativePoolBlockBytes = 65536;
+            final int nativePoolMaxBlocks = 24;
             final java.util.concurrent.ConcurrentLinkedQueue<Long> nativeHeapPool =
                 new java.util.concurrent.ConcurrentLinkedQueue<>();
             if (fillMode2Enabled || fill814Enabled) {
@@ -6502,7 +6710,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                 }
                 Symbol mallocSym = mallocMod != null ? mallocMod.findSymbolByName("_malloc", true) : null;
                 if (mallocSym != null) {
-                    for (int i = 0; i < 12; i++) {
+                    for (int i = 0; i < nativePoolMaxBlocks; i++) {
                         try {
                             Number ret = mallocSym.call(emu, nativePoolBlockBytes);
                             long p = ret != null ? ret.longValue() : 0L;
@@ -6593,7 +6801,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                         }
                         if (patched != null && !java.util.Arrays.equals(patched, data)) {
                             int newLen = patched.length;
-                            long newPtr;
+                            long newPtr = 0L;
                             int newCap = Math.max(cap, newLen);
                             if (newLen <= cap) {
                                 newPtr = dataPtr;
@@ -6603,20 +6811,22 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                                     newPtr = pooled.longValue();
                                     newCap = nativePoolBlockBytes;
                                 } else {
-                                    com.github.unidbg.memory.MemoryBlock blk =
-                                        emu.getMemory().malloc(newLen, true);
-                                    f4PatchBlocks.add(blk);
-                                    newPtr = blk.getPointer().peer;
+                                    // 严禁把 emu.getMemory().malloc()（unidbg mmap 区）指针写入 obj->dataPtr，
+                                    // 否则原生 _free() 会直接 abort；池耗尽或超限时安全跳过本次扩容补丁。
+                                    log.warn("[UNIDBG-TRACE][Engine#{}][MS-F4] skip out-of-cap patch: newLen={} cap={} poolRemaining={} maxBlock={}",
+                                        engineId, newLen, cap, nativeHeapPool.size(), nativePoolBlockBytes);
                                 }
                             }
-                            UnidbgPointer newData = UnidbgPointer.pointer(emu, newPtr);
-                            newData.write(0, patched, 0, newLen);
-                            UnidbgPointer objPtr = UnidbgPointer.pointer(emu, obj);
-                            objPtr.setInt(8, newCap);
-                            objPtr.setInt(12, newLen);
-                            objPtr.setLong(16, newPtr);
-                            log.info("[UNIDBG-TRACE][Engine#{}][MS-F4] {} patched mode={} len {} -> {} (cap={} ptr=0x{})",
-                                engineId, patchTag, mode, len, newLen, newCap, Long.toHexString(newPtr));
+                            if (newPtr != 0L) {
+                                UnidbgPointer newData = UnidbgPointer.pointer(emu, newPtr);
+                                newData.write(0, patched, 0, newLen);
+                                UnidbgPointer objPtr = UnidbgPointer.pointer(emu, obj);
+                                objPtr.setInt(8, newCap);
+                                objPtr.setInt(12, newLen);
+                                objPtr.setLong(16, newPtr);
+                                log.info("[UNIDBG-TRACE][Engine#{}][MS-F4] {} patched mode={} len {} -> {} (cap={} ptr=0x{})",
+                                    engineId, patchTag, mode, len, newLen, newCap, Long.toHexString(newPtr));
+                            }
                         }
                         if (dumpEnabled) {
                             scanNotSetCopies(emu);
@@ -6987,8 +7197,12 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         }
     }
 
-    /** 当前 emulator 线程读取到的时间上下文；未注册设备时退回进程级兜底值。 */
+    /** 当前 emulator 线程读取到的时间上下文（优先读线程隔离上下文，避免多设备并发串号）。 */
     private DeviceTiming currentTiming() {
+        DeviceTiming tl = threadLocalTiming.get();
+        if (tl != null) {
+            return tl;
+        }
         DeviceTiming t = activeTiming;
         if (t != null) {
             return t;
@@ -8197,8 +8411,8 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             final int sampleCount = 10;
             final com.github.unidbg.memory.MemoryBlock accelArrBlk = emu.getMemory().malloc(sampleCount * 8, true);
             final com.github.unidbg.memory.MemoryBlock gyroArrBlk = emu.getMemory().malloc(sampleCount * 8, true);
-            constantEnumerators.put(UnidbgPointer.nativeValue(accelArrBlk.getPointer()), accelArrBlk);
-            constantEnumerators.put(UnidbgPointer.nativeValue(gyroArrBlk.getPointer()), gyroArrBlk);
+            permanentNativeBlocks.add(accelArrBlk);
+            permanentNativeBlocks.add(gyroArrBlk);
             final String[] accelSamples = new String[]{
                 "18974304,-96960449,-17326354", "17213439,-95816040,-17572021", "18400573,-95823669,-14968872",
                 "19027709,-96965026,-15473937", "21363830,-97914123,-18496704", "19322204,-97552490,-18023681",
@@ -8214,12 +8428,12 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             for (int i = 0; i < sampleCount; i++) {
                 com.github.unidbg.memory.MemoryBlock ab = emu.getMemory().malloc(48, true);
                 ab.getPointer().setString(0, accelSamples[i]);
-                constantEnumerators.put(UnidbgPointer.nativeValue(ab.getPointer()), ab);
+                permanentNativeBlocks.add(ab);
                 accelArrBlk.getPointer().setLong(i * 8L, ab.getPointer().peer);
 
                 com.github.unidbg.memory.MemoryBlock gb = emu.getMemory().malloc(48, true);
                 gb.getPointer().setString(0, gyroSamples[i]);
-                constantEnumerators.put(UnidbgPointer.nativeValue(gb.getPointer()), gb);
+                permanentNativeBlocks.add(gb);
                 gyroArrBlk.getPointer().setLong(i * 8L, gb.getPointer().peer);
             }
             final long accelArrPeer = accelArrBlk.getPointer().peer;
@@ -8723,7 +8937,10 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         }
         msHeaderCalls.incrementAndGet();
         final byte[] safeBody = body != null ? body : new byte[0];
-        return executeOnEmulatorThread("MSManagerML.getFeatureHash", () -> {
+        final String timingDeviceId = firstNonZero(extractQueryParam(url, "device_id"),
+            extractQueryParam(url, "did"));
+        return executeOnEmulatorThread("MSManagerML.getFeatureHash", () -> runWithDeviceContextOnEmulatorThread(
+            timingDeviceId, null, null, () -> {
             Emulator<DarwinFileIO> emu = ensureEmulatorLoaded();
             if (emu == null) {
                 return null;
@@ -8731,11 +8948,8 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             long pool = pushAutoreleasePool(emu);
             try {
                 ObjC objc = ObjC.getInstance(emu);
-                // 按 URL 中的设备身份激活设备时间上下文，并在该设备已有 MetaSec 激活态种子时回灌 .iphonems
-                String timingDeviceId = firstNonZero(extractQueryParam(url, "device_id"),
-                    extractQueryParam(url, "did"));
+                // 按 URL 中的设备身份在该设备已有 MetaSec 激活态种子时回灌 .iphonems
                 if (timingDeviceId != null) {
-                    activateDeviceTiming(timingDeviceId);
                     applyMsSeedForDevice(timingDeviceId);
                 }
                 ObjcObject mgr = ensureMsManagerInitialized(emu, objc);
@@ -8798,7 +9012,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             } finally {
                 popAutoreleasePool(emu, pool);
             }
-        });
+        }));
     }
 
     /**
@@ -8871,7 +9085,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             return;
         }
         try {
-            long base = (graceModule != null && graceModule.base >= 0x100000000L) ? graceModule.base : 0x100000000L;
+            long base = graceBase();
             long targetAddr = base + 0x134d5fbcL;
             IHookZz hookZz = HookZz.getInstance(emu);
             // 0. unidbg UniThreadDispatcher 并发调度多个 BsdThread 时共用同一 TLS autorelease pool 槽位，
@@ -9050,7 +9264,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             dataBlk.getPointer().setByte(len, (byte) 0);
 
             com.github.unidbg.memory.MemoryBlock bufBlk = emu.getMemory().malloc(24, true);
-            bufBlk.getPointer().setLong(0x00, graceModule.base + 0x1ce00c70L); // ByteBuf vtable (0x11ce00c70)
+            bufBlk.getPointer().setLong(0x00, graceBase() + 0x1ce00c70L); // ByteBuf vtable (0x11ce00c70)
             bufBlk.getPointer().setInt(0x08, len + 1);                         // capacity
             bufBlk.getPointer().setInt(0x0c, len);                             // length
             bufBlk.getPointer().setLong(0x10, dataBlk.getPointer().peer);      // dataPtr
@@ -9250,14 +9464,11 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                     deviceId, installId, scene, host, relayUrl, freshSeed, exportIphonemsDir, vendorId);
             }
         }
-        if (deviceId != null && !deviceId.trim().isEmpty()) {
-            this.activeCaptureDeviceId = deviceId.trim();
-            activateDeviceTiming(deviceId.trim());
+        if (deviceId != null && !deviceId.trim().isEmpty() && vendorId != null && !vendorId.trim().isEmpty()) {
+            setDeviceVendorId(deviceId, vendorId);
         }
-        if (vendorId != null && !vendorId.trim().isEmpty()) {
-            setActiveVendorId(vendorId);
-        }
-        java.util.List<CapturedMsHttpRequest> reqs = executeOnEmulatorThread("MSManagerML.triggerReportCapture", () -> {
+        java.util.List<CapturedMsHttpRequest> reqs = executeOnEmulatorThread("MSManagerML.triggerReportCapture",
+            () -> runWithDeviceContextOnEmulatorThread(deviceId, vendorId, null, () -> {
             Emulator<DarwinFileIO> emu = ensureEmulatorLoaded();
             if (emu == null) {
                 return java.util.Collections.emptyList();
@@ -9348,7 +9559,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                     popAutoreleasePool(emu, pool);
                 }
             }
-        });
+        }));
         int postMedusaChars = -1;
         if (msRelayUrl != null || msSkipSeed) {
             try {
@@ -9394,14 +9605,15 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
 
             java.util.List<String> cmd = new java.util.ArrayList<>();
             cmd.add(javaBin);
-            // 子进程需要单独再加载一遍 465MB IPA；Java 8 下 -Xmx2g 会在大对象分配时 OOM，
-            // 默认给 3g，可用 -Dunidbg.ms.workerXmx / UNIDBG_MS_WORKER_XMX 覆盖。
+            // 子进程需要单独加载 IPA；默认给 2g 避免在容器限额下与主进程叠加 OOMKill，
+            // 可用 -Dunidbg.ms.workerXmx / UNIDBG_MS_WORKER_XMX 覆盖（支持 "2g" 或 "-Xmx2g"）。
             String workerXmx = System.getProperty("unidbg.ms.workerXmx",
                 System.getenv("UNIDBG_MS_WORKER_XMX"));
             if (workerXmx == null || workerXmx.trim().isEmpty()) {
-                workerXmx = "3g";
+                workerXmx = "2g";
             }
-            cmd.add("-Xmx" + workerXmx.trim());
+            String xmxTrimmed = workerXmx.trim();
+            cmd.add(xmxTrimmed.startsWith("-Xmx") ? xmxTrimmed : ("-Xmx" + xmxTrimmed));
             String seedDir = System.getProperty("unidbg.ms.seedDir");
             if (!freshSeed && deviceId != null && !deviceId.trim().isEmpty()) {
                 String deviceSeedDir = msSeedDirByDevice.get(deviceId.trim());
@@ -9940,7 +10152,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
 
     /** 按设备取已校验通过的 Badger payload；未登记返回 null。 */
     public String getBadgerPayload(String deviceId) {
-        return deviceId == null ? null : badgerPayloadByDevice.get(deviceId);
+        return deviceId == null ? null : badgerPayloadByDevice.get(deviceId.trim());
     }
 
     /** 按设备取生成时登记的真实回调 signal；未登记返回 null。 */
@@ -9980,24 +10192,32 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                                                      String pk1Version, String pk2Version,
                                                      int dtraitVersion, boolean bindDtrait, long timeoutMs) {
         return generateBadgerPayload(deviceId, dtraitPk1, dtraitPk2, pk1Version, pk2Version,
-            dtraitVersion, bindDtrait, timeoutMs, null, null);
+            dtraitVersion, bindDtrait, timeoutMs, null, null, null);
     }
 
     public BadgerCollectResult generateBadgerPayload(String deviceId, String dtraitPk1, String dtraitPk2,
                                                      String pk1Version, String pk2Version,
                                                      int dtraitVersion, boolean bindDtrait, long timeoutMs,
                                                      String secTs, Long secTsV2) {
+        return generateBadgerPayload(deviceId, dtraitPk1, dtraitPk2, pk1Version, pk2Version,
+            dtraitVersion, bindDtrait, timeoutMs, secTs, secTsV2, null);
+    }
+
+    public BadgerCollectResult generateBadgerPayload(String deviceId, String dtraitPk1, String dtraitPk2,
+                                                     String pk1Version, String pk2Version,
+                                                     int dtraitVersion, boolean bindDtrait, long timeoutMs,
+                                                     String secTs, Long secTsV2, String gfConfigOverride) {
         if (!isIpaAvailable()) {
             return new BadgerCollectResult(null, 0, "", false, "IPA unavailable");
         }
         final long safeTimeout = timeoutMs > 0 ? timeoutMs : 15000L;
         try {
-            return executeOnEmulatorThread("BadgerHandler.collect", () -> {
+            return executeOnEmulatorThread("BadgerHandler.collect", () -> runWithDeviceContextOnEmulatorThread(
+                deviceId, null, gfConfigOverride, () -> {
                 Emulator<DarwinFileIO> emu = ensureEmulatorLoaded();
                 if (emu == null) {
                     return new BadgerCollectResult(null, 0, "", false, "emulator not loaded");
                 }
-                activateDeviceTiming(deviceId);
                 long pool = pushAutoreleasePool(emu);
                 com.github.unidbg.memory.MemoryBlock scratchBlock = null;
                 com.github.unidbg.memory.MemoryBlock descBlock = null;
@@ -10202,10 +10422,11 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                             "degraded payload: decodedLen=" + decodedLen + " expected~" + BADGER_REAL_PAYLOAD_BYTES,
                             callbackSignal);
                     }
-                    if (deviceId != null && !deviceId.isEmpty()) {
-                        badgerPayloadByDevice.put(deviceId, payloadB64);
-                        badgerReadyDevices.add(deviceId.trim());
-                        badgerSignalByDevice.put(deviceId.trim(), callbackSignal);
+                    if (deviceId != null && !deviceId.trim().isEmpty()) {
+                        String trimmedDid = deviceId.trim();
+                        badgerPayloadByDevice.put(trimmedDid, payloadB64);
+                        badgerReadyDevices.add(trimmedDid);
+                        badgerSignalByDevice.put(trimmedDid, callbackSignal);
                     }
                     badgerPayloadDecodedLen = decodedLen;
                     badgerPayloadHead8Hex = head8;
@@ -10226,7 +10447,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                     }
                     popAutoreleasePool(emu, pool);
                 }
-            });
+            }));
         } catch (Throwable t) {
             return new BadgerCollectResult(null, 0, "", false, "collect failed: " + t.getMessage());
         }
@@ -10484,10 +10705,15 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
      * @return header 明文 JSON 文本；引擎未就绪/原生返回 nil/非字典时返回 null
      */
     public String generateGfCollectHeader(String encryptedDtrait) {
+        return generateGfCollectHeader(null, encryptedDtrait);
+    }
+
+    public String generateGfCollectHeader(String deviceId, String encryptedDtrait) {
         if (!isIpaAvailable()) {
             return null;
         }
-        return executeOnEmulatorThread("BDInstallGFManager.generateGFCollectHeader", () -> {
+        return executeOnEmulatorThread("BDInstallGFManager.generateGFCollectHeader",
+            () -> runWithDeviceContextOnEmulatorThread(deviceId, null, null, () -> {
             Emulator<DarwinFileIO> emu = ensureEmulatorLoaded();
             ObjC objc = ObjC.getInstance(emu);
             long pool = pushAutoreleasePool(emu);
@@ -10548,7 +10774,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             } finally {
                 popAutoreleasePool(emu, pool);
             }
-        });
+        }));
     }
 
     /**
@@ -10563,10 +10789,15 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
      * @return data 明文 JSON 对象文本；引擎未就绪、GF 配置未安装或原生返回 nil 时返回 null
      */
     public String generateGfCollectBody() {
+        return generateGfCollectBody(null, null);
+    }
+
+    public String generateGfCollectBody(String deviceId, String gfConfigOverride) {
         if (!isIpaAvailable()) {
             return null;
         }
-        return executeOnEmulatorThread("BDInstallGFManager.generateGFCollectBody", () -> {
+        return executeOnEmulatorThread("BDInstallGFManager.generateGFCollectBody",
+            () -> runWithDeviceContextOnEmulatorThread(deviceId, null, gfConfigOverride, () -> {
             Emulator<DarwinFileIO> emu = ensureEmulatorLoaded();
             ObjC objc = ObjC.getInstance(emu);
             long pool = pushAutoreleasePool(emu);
@@ -10664,7 +10895,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             } finally {
                 popAutoreleasePool(emu, pool);
             }
-        });
+        }));
     }
 
     /**
@@ -10756,11 +10987,17 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
      *         未注入任何配置时返回 false（调用方据此判定 incomplete）
      */
     public boolean ensureGfCollectConfigInstalled() {
-        if (!isIpaAvailable() || !hasGfCollectConfig()) {
+        return ensureGfCollectConfigInstalled(null);
+    }
+
+    public boolean ensureGfCollectConfigInstalled(String gfConfigOverride) {
+        boolean hasOverride = gfConfigOverride != null && !gfConfigOverride.trim().isEmpty();
+        if (!isIpaAvailable() || (!hasOverride && !hasGfCollectConfig())) {
             return false;
         }
         Boolean installed = executeOnEmulatorThread("BDInstallGFManager.installGfCollectConfig",
-            () -> installGfCollectConfigIfPresent(ObjC.getInstance(ensureEmulatorLoaded())));
+            () -> runWithDeviceContextOnEmulatorThread(null, null, gfConfigOverride,
+                () -> installGfCollectConfigIfPresent(ObjC.getInstance(ensureEmulatorLoaded()))));
         return installed != null && installed;
     }
 
@@ -11011,6 +11248,14 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
     public byte[] generateBdInstallDtraitPayload(String didDtrait, String dtraitPk1, String dtraitPk2,
                                               String pk1Version, String pk2Version,
                                               int dtraitVersion, boolean bindDtrait, long timeoutMs, long requestedType) {
+        return generateBdInstallDtraitPayload(didDtrait, dtraitPk1, dtraitPk2, pk1Version, pk2Version,
+            dtraitVersion, bindDtrait, timeoutMs, requestedType, null);
+    }
+
+    public byte[] generateBdInstallDtraitPayload(String didDtrait, String dtraitPk1, String dtraitPk2,
+                                              String pk1Version, String pk2Version,
+                                              int dtraitVersion, boolean bindDtrait, long timeoutMs,
+                                              long requestedType, String gfConfigOverride) {
         // 拆链前置拦截（不进模拟器线程、不触原生）：BDInstallDtrait 链 type 仅 0/1；
         // scene=23 属 Badger 链，未产出有效 reportData 前禁止用 encryptDtraitWithType(23) 撞 nil→500。
         if (!isSupportedBdInstallDtraitType(requestedType)) {
@@ -11021,12 +11266,12 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         }
         dtraitCalls.incrementAndGet();
         final long safeTimeout = timeoutMs > 0 ? timeoutMs : 15000L;
-        return executeOnEmulatorThread("BDInstallDtraitBizUtil.encryptDtraitWithType", () -> {
+        return executeOnEmulatorThread("BDInstallDtraitBizUtil.encryptDtraitWithType",
+            () -> runWithDeviceContextOnEmulatorThread(didDtrait, null, gfConfigOverride, () -> {
             Emulator<DarwinFileIO> emu = ensureEmulatorLoaded();
             if (emu == null) {
                 return null;
             }
-            activateDeviceTiming(didDtrait);
             long pool = pushAutoreleasePool(emu);
             try {
                 ObjC objc = ObjC.getInstance(emu);
@@ -11307,7 +11552,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             } finally {
                 popAutoreleasePool(emu, pool);
             }
-        });
+        }));
     }
 
     /**
@@ -11582,6 +11827,18 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
     private volatile String lastInjectedInstallId = null;
     private volatile String lastInjectedSessionId = null;
 
+    String getLastInjectedDeviceId() {
+        return lastInjectedDeviceId;
+    }
+
+    String getLastInjectedInstallId() {
+        return lastInjectedInstallId;
+    }
+
+    String getLastInjectedSessionId() {
+        return lastInjectedSessionId;
+    }
+
     private static long readU64FromBackend(Emulator<DarwinFileIO> emu, long addr) {
         byte[] b = emu.getBackend().mem_read(addr, 8);
         long v = 0L;
@@ -11601,7 +11858,12 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
      */
     private boolean setMsIdentityViaBlock(Emulator<DarwinFileIO> emu, ObjC objc, ObjcObject mgr,
                                           String selector, String value) {
-        if (mgr == null || selector == null || value == null || value.isEmpty()) {
+        return setMsIdentityViaBlock(emu, objc, mgr, selector, value, false);
+    }
+
+    private boolean setMsIdentityViaBlock(Emulator<DarwinFileIO> emu, ObjC objc, ObjcObject mgr,
+                                          String selector, String value, boolean allowEmpty) {
+        if (mgr == null || selector == null || value == null || (!allowEmpty && value.isEmpty())) {
             return false;
         }
         try {
@@ -11652,36 +11914,63 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
     /**
      * 把 URL query 里的设备身份注入 MSManagerML（真机 metasec 用设备身份派生 x-medusa/x-helios）。
      * 默认开启（可通过 UNIDBG_MS_INJECT_IDENTITY=false 或 -Dunidbg.ms.injectIdentity=false 关闭）；
-     * device_id=0/空（新设备冷注册）自动跳过，保持注册链路不变；同一身份只注入一次避免重复调用。
+     * 当请求 URL 缺少 device_id 或 device_id=0（冷启新设备）时，清除/重置 lastInjectedDeviceId 及原生身份字段，
+     * 防止新设备冷注册沿用前一台设备的 MetaSec 身份；同一非空身份只注入一次避免重复调用。
      */
     private void applyMsIdentityFromUrl(Emulator<DarwinFileIO> emu, ObjC objc, ObjcObject mgr, String url) {
+        applyMsIdentityFromUrl(url, (selector, value) -> setMsIdentityViaBlock(emu, objc, mgr, selector, value, true));
+    }
+
+    void applyMsIdentityFromUrl(String url, java.util.function.BiPredicate<String, String> setter) {
         if (!isMsIdentityInjectionEnabled()) {
             return;
         }
-        String deviceId = firstNonZero(extractQueryParam(url, "device_id"),
-            extractQueryParam(url, "did"),
-            envOrProperty("UNIDBG_MS_DEVICE_ID"));
-        String installId = firstNonZero(extractQueryParam(url, "iid"),
-            extractQueryParam(url, "install_id"),
-            envOrProperty("UNIDBG_MS_INSTALL_ID"));
+        String urlDid = extractQueryParam(url, "device_id");
+        String urlDidAlt = extractQueryParam(url, "did");
+        boolean explicitZeroDid = "0".equals(urlDid) || "0".equals(urlDidAlt);
+        String deviceId = explicitZeroDid ? null : firstNonZero(urlDid, urlDidAlt, envOrProperty("UNIDBG_MS_DEVICE_ID"));
+
+        String urlIid = extractQueryParam(url, "iid");
+        String urlIidAlt = extractQueryParam(url, "install_id");
+        boolean explicitZeroIid = "0".equals(urlIid) || "0".equals(urlIidAlt);
+        String installId = explicitZeroIid ? null : firstNonZero(urlIid, urlIidAlt, envOrProperty("UNIDBG_MS_INSTALL_ID"));
+
         String sessionId = firstNonZero(extractQueryParam(url, "sessionid"),
             extractQueryParam(url, "session_id"),
             envOrProperty("UNIDBG_MS_SESSION_ID"));
 
-        if (deviceId != null && !deviceId.equals(lastInjectedDeviceId)) {
-            boolean ok1 = setMsIdentityViaBlock(emu, objc, mgr, "setDeviceID", deviceId);
-            boolean ok2 = setMsIdentityViaBlock(emu, objc, mgr, "setBDDeviceID", deviceId);
+        if (deviceId == null) {
+            if (lastInjectedDeviceId != null) {
+                setter.test("setDeviceID", "");
+                setter.test("setBDDeviceID", "");
+                lastInjectedDeviceId = null;
+            }
+        } else if (!deviceId.equals(lastInjectedDeviceId)) {
+            boolean ok1 = setter.test("setDeviceID", deviceId);
+            boolean ok2 = setter.test("setBDDeviceID", deviceId);
             if (ok1 || ok2) {
                 lastInjectedDeviceId = deviceId;
             }
         }
-        if (installId != null && !installId.equals(lastInjectedInstallId)) {
-            if (setMsIdentityViaBlock(emu, objc, mgr, "setInstallID", installId)) {
+
+        if (installId == null) {
+            if (lastInjectedInstallId != null) {
+                setter.test("setInstallID", "");
+                lastInjectedInstallId = null;
+            }
+        } else if (!installId.equals(lastInjectedInstallId)) {
+            if (setter.test("setInstallID", installId)) {
                 lastInjectedInstallId = installId;
             }
         }
-        if (sessionId != null && !sessionId.equals(lastInjectedSessionId)) {
-            if (setMsIdentityViaBlock(emu, objc, mgr, "setSessionID", sessionId)) {
+
+        if (sessionId == null) {
+            if (lastInjectedSessionId != null) {
+                setter.test("setSessionID", "");
+                lastInjectedSessionId = null;
+            }
+        } else if (!sessionId.equals(lastInjectedSessionId)) {
+            if (setter.test("setSessionID", sessionId)) {
                 lastInjectedSessionId = sessionId;
             }
         }
@@ -11727,6 +12016,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         diag.put("msManagerInitialized", msManagerInstance != null);
         diag.put("ready", isReady());
         diag.put("needsRestart", needsRestart());
+        diag.put("poisoned", poisoned.get());
         diag.put("maxRequests", props.getMaxRequests());
         diag.put("bundleIdentifier", loadedBundleId);
         diag.put("bundleVersion", loadedBundleVersion);
@@ -11771,6 +12061,8 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                         } finally {
                             emulator = null;
                             objcClassCache.clear();
+                            constantEnumerators.clear();
+                            permanentNativeBlocks.clear();
                         }
                     }
                 }).get(closeTimeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS);
