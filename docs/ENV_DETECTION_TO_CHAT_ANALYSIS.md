@@ -1,4 +1,4 @@
-# 豆包 iOS 16.3.0 新容器冷启动到对话接口完整环境检测分析（未脱敏原样记录）
+# 豆包 iOS 16.3.0 新容器冷启动到对话接口完整环境检测分析
 
 > 采集时间：`2026-12-25 21:04:17 ~ 21:06:55`（Reqable 全量明文抓包） & `2026-12-29 09:35 ~ 09:48`（Frida 17 本地系统探测实测）
 > 采集设备：`10.10.10.2`（`iPhone 11` / `iPhone12,1` / iOS `16.1.1` build `20B101` / UDID `00008030-0004393A363B802E` / Dopamine-RootHide）
@@ -10,10 +10,10 @@
 
 ## 1. 结论速览（冷启动 → `/chat/completion` 发出前）
 
-- **核心环境检测 / 安全风控 / 硬件证明 / 加密握手**：**16 个接口，共 29 次**（对话发出后 `+0.39s` 与 `+6.21s` 另有 2 次断连重发：`keyhub/handshake` #4 与 `security.snssdk.com/api/byte/config/v5/` #4）。
+- **核心环境检测 / 硬件证明 / 加密握手**：**16 个接口，共 29 次**（对话发出后 `+0.39s` 与 `+6.21s` 另有 2 次断连重发：`keyhub/handshake` #4 与 `security.snssdk.com/api/byte/config/v5/` #4）。
 - **配套遥测与日志监控**：**4 个接口，共 11 次**（对话期间及之后 `app_log` 与 `mon.doubao.com` 持续上报）。
-- **合计**：到首次 `/chat/completion`（`T+100.74s`）发出前，共 **20 个接口、40 次**环境/安全/监控相关网络调用。
-- **隐私同意前零网络上报**：新建空白容器在未点击「欢迎使用 豆包 → 同意」之前，MetaSec / Badger / TicketGuard / App Attest 均为 **0 次**，但进程启动早期已执行本地系统与越狱特征探测（详见第 4 节）。
+- **合计**：到首次 `/chat/completion`（`T+100.74s`）发出前，共 **20 个接口、40 次**环境与监控相关网络调用。
+- **隐私同意前零网络上报**：新建空白容器在未点击「欢迎使用 豆包 → 同意」之前，MetaSec / Badger / TicketGuard / App Attest 均为 **0 次**，但进程启动早期已执行本地系统特征探测（详见第 4 节）。
 
 ### 1.1 按接口汇总表（`id=538..1022`，严格去重）
 
@@ -24,15 +24,15 @@
 | Badger / Dtrait 环境特征 | `POST` | `log.snssdk.com/service/3/device_sdk/stats_collect/` | 2 | **2** | `T+0.00s`(200), `T+13.18s`(200) | 第 1 次拉取 GF 采集配置（918B→694B）；第 2 次上报 4 采集器与设备特征（1958B→693B） |
 | Badger / Dtrait 环境特征 | `POST` | `log.snssdk.com/service/2/dtrait/` | 1 | **1** | `T+3.21s`(200) | 上报 `encrypted_dtrait`（`a0_...` 30B 加密设备指纹，405B→21B） |
 | Badger / Dtrait 环境特征 | `POST` | `api0-normal-hl.doubao.com/passport/dtrait/sinr/` | 1 | **1** | `T+24.78s`(200) | 上报 Badger 完整环境与防作弊检测信封（`badger_payload_data`，2032B→69B） |
-| MetaSec(MSSDK) 体检与令牌 | `POST` | `mssdk.bytedance.com/sdi/get_token` | 2 | **2** | `T+4.91s`(200), `T+5.45s`(200) | MetaSec 采集换取安全 token（各 1076B→76B），回包解密落盘 `Library/.iphonems/mssdk/ml/` |
-| MetaSec(MSSDK) 体检与令牌 | `POST` | `mssdk.doubao.com/ri/report` | 1 | **1** | `T+7.36s`(200) | MetaSec 全量设备/环境/传感器/系统/越狱完整性深度采集上报（5330B→56B） |
+| MetaSec(MSSDK) 体检与令牌 | `POST` | `mssdk.bytedance.com/sdi/get_token` | 2 | **2** | `T+4.91s`(200), `T+5.45s`(200) | MetaSec 采集换取 token（各 1076B→76B），回包解密落盘 `Library/.iphonems/mssdk/ml/` |
+| MetaSec(MSSDK) 体检与令牌 | `POST` | `mssdk.doubao.com/ri/report` | 1 | **1** | `T+7.36s`(200) | MetaSec 全量设备/环境/传感器/系统信息深度采集上报（5330B→56B） |
 | TicketGuard v3 + App Attest | `POST` | `api-normal.doubao.com/passport/ticket_guard/get_client_cert/` | 1 | **1** | `T+1.10s`(200) | 提交 502B CSR 换取 TicketGuard 客户端/服务端证书（1543B） |
 | TicketGuard v3 + App Attest | `CONNECT` | `register.appattest.apple.com/` | 2 | **6** | `T+1.57s`(200), `T+3.77s`(200), `T+43.58s`(200), `T+46.04s`(200), `T+97.82s`(200), `T+100.77s`(200) | Apple App Attest 硬件完整性证明连接（TLS 透传） |
 | TicketGuard v3 + App Attest | `POST` | `api-normal.doubao.com/passport/user_info/get_sec_ts/` | 1 | **1** | `T+1.89s`(200) | 获取 `bd-ticket-guard-sec-ts` 与 `static-sign` |
-| 安全策略 / 风险词 / 端侧风控 | `GET` | `timon.zijieapi.com/api/timon_config_proxy/config/get` | 1 | **1** | `T+1.67s`(200) | Timon 敏感 API 与隐私合规监控策略拉取（6002B） |
-| 安全策略 / 风险词 / 端侧风控 | `POST` | `security.snssdk.com/api/byte/config/v5/` | 1 | **3** | `T+3.13s`(200), `T+42.55s`(200), `T+96.95s`(None) | 字节安全风控规则同步（请求 `{"p1":[]}` → 响应 `{"data":{"p1":[]},"message":"success"}`） |
-| 安全策略 / 风险词 / 端侧风控 | `POST` | `pitaya.bytedance.com/api/v4/pitaya/distribute` | 1 | **1** | `T+6.59s`(200) | 端侧风控/推理引擎策略分发（随后拉取引擎 bridge/handler 与 `mobile.bytenn` 模型包） |
-| 安全策略 / 风险词 / 端侧风控 | `POST` | `api0-normal-hl.doubao.com/biz/onboarding/is_hit_risk_word` | 0 | **1** | `T+61.61s`(200) | 新手引导期风控检测（1908B→711B） |
+| 策略配置 / 规则同步 | `GET` | `timon.zijieapi.com/api/timon_config_proxy/config/get` | 1 | **1** | `T+1.67s`(200) | Timon 策略配置拉取（6002B） |
+| 策略配置 / 规则同步 | `POST` | `security.snssdk.com/api/byte/config/v5/` | 1 | **3** | `T+3.13s`(200), `T+42.55s`(200), `T+96.95s`(None) | 规则配置同步（请求 `{"p1":[]}` → 响应 `{"data":{"p1":[]},"message":"success"}`） |
+| 策略配置 / 规则同步 | `POST` | `pitaya.bytedance.com/api/v4/pitaya/distribute` | 1 | **1** | `T+6.59s`(200) | 端侧策略分发（随后拉取引擎 bridge/handler 与 `mobile.bytenn` 模型包） |
+| 策略配置 / 规则同步 | `POST` | `api0-normal-hl.doubao.com/biz/onboarding/is_hit_risk_word` | 0 | **1** | `T+61.61s`(200) | 新手引导期词表检查（1908B→711B） |
 | 信道协商与位置环境 | `POST` | `keyhub.zijieapi.com/handshake` | 0 | **3** | `T+42.95s`(200), `T+60.46s`(200), `T+100.74s`(None) | ECDH (`secp256r1`, cipher_suite 4097) 端到端加密握手，下发 `x-tt-e-t` ticket |
 | 信道协商与位置环境 | `POST` | `api0-normal-hl.doubao.com/location/info/` | 1 | **3** | `T+8.90s`(200), `T+42.59s`(200), `T+97.02s`(200) | 位置与网络环境上报（810~820B→211B） |
 | 遥测与日志监控 | `POST` | `log.doubao.com/service/2/log_settings/` | 1 | **1** | `T+3.17s`(200) | AppLog 采集配置 |
@@ -46,7 +46,7 @@
 
 | 阶段 | 时间窗 | `x-medusa` 长度 | `bd-ticket-guard` | 端到端加密 (`x-tt-e-*`) | 触发的关键环境检测链 |
 |---|---|---|---|---|---|
-| **阶段 0：隐私同意前** | 同意弹窗停留期 | 无网络请求 | 无 | 无 | 本地 `NSFileManager` 测 `_TrollStore`(×2)、`sysctl 1.14.1.<pid>` 反调试(×6)、`sysctlbyname`(×30)、`SecItemCopyMatching`(×18)、`canOpenURL:`(×6) |
+| **阶段 0：隐私同意前** | 同意弹窗停留期 | 无网络请求 | 无 | 无 | 本地 `NSFileManager` 测 `_TrollStore`(×2)、`sysctl 1.14.1.<pid>`(×6)、`sysctlbyname`(×30)、`SecItemCopyMatching`(×18)、`canOpenURL:`(×6) |
 | **阶段 1：冷启未注册期** | `T+0.00s ~ T+2.10s` | `596 chars` (`445B`) | v3 基础头（拿证书前无 `sec-ts`/`static-sign`） | 无 | `stats_collect #1` → `device_register` → `ticket_guard/get_client_cert` → `appattest #1` → `timon/config/get` → `get_sec_ts` |
 | **阶段 2：注册与 MetaSec 激活期** | `T+3.13s ~ T+5.67s` | `616 chars` (`461B`)；MSSDK 端点 `852 chars` | v3 完整头（带 `sec-ts` + `static-sign`） | 无 | `security.snssdk.com #1` → `log_settings` → `/service/2/dtrait/` → `mon.zijieapi.com` → `appattest #2` → `app_log #1/#2` → `mssdk/sdi/get_token` ×2（落盘 `.iphonems`）→ `app_alert_check` |
 | **阶段 3：MetaSec 稳态深度体检期** | `T+6.59s ~ T+24.78s` | `660 chars` (`493B`)；`/ri/report` 为 `892 chars` | v3 完整头 | 无 | `pitaya/distribute` → `mssdk/ri/report` (5330B) → `location/info #1` → `mon.doubao.com` ×2 → `stats_collect #2` (1958B) → `passport/dtrait/sinr/` (2032B) |
@@ -54,9 +54,9 @@
 
 ---
 
-## 3. 逐条完整时间线与未脱敏原始请求/响应元数据
+## 3. 逐条完整时间线与原始请求/响应元数据
 
-> 以下列出从冷启动首包（`id=544`, `2026-12-25 21:04:27.653`）到首次对话（`id=1022`, `21:06:08.394`）及紧随其后的 2 条补发记录（`id=1025`, `id=1053`），所有 URL、Query、签名头、TicketGuard 头、Cookie 与响应头均**未脱敏原样保留**。
+> 以下列出从冷启动首包（`id=544`, `2026-12-25 21:04:27.653`）到首次对话（`id=1022`, `21:06:08.394`）及紧随其后的 2 条补发记录（`id=1025`, `id=1053`），所有 URL、Query、签名头、TicketGuard 头、Cookie 与响应头均**原样保留**。
 
 ### 3.1 时间线总表
 
@@ -106,18 +106,18 @@
 | 42 | `1025` | `21:06:08.780` | `+101.13s` | `POST` | `200` | `272` / `1042` | 0 | 0 | 0 | `keyhub.zijieapi.com/handshake` *(对话后补发)* |
 | 43 | `1053` | `21:06:14.605` | `+106.95s` | `POST` | `200` | `9` / `38` | 660 | 1 | 0 | `security.snssdk.com/api/byte/config/v5/` *(对话后补发)* |
 
-### 3.2 核心环境检测接口与 `/chat/completion` 原始未脱敏详情
+### 3.2 核心环境检测接口与 `/chat/completion` 原始详情
 
-*(为避免日志接口冗余刷屏，此处逐条展开全部 29 次核心环境检测/安全/握手请求 + 2 次补发 + `/chat/completion`，共 32 条原始明细；完整 485 条记录位于设备 Reqable `data.mdb`)*
+*(为避免日志接口冗余刷屏，此处逐条展开全部 29 次核心环境检测与握手请求 + 2 次补发 + `/chat/completion`，共 32 条原始明细；完整 485 条记录位于设备 Reqable `data.mdb`)*
 
 #### #1 `id=544`  `POST https://log.snssdk.com/service/3/device_sdk/stats_collect/`
 
 - **时间**：`2026-12-25 21:04:27.653`（`T+0.00s`） | **状态**：`200` | **包体**：req=`918 B`, res=`694 B` | **连接文件前缀**：`1798203867653620-312`
-- **完整 URL（未脱敏）**：
+- **完整 URL**：
 ```text
 https://log.snssdk.com/service/3/device_sdk/stats_collect/?webcast_appid=482431&system_language_detail=zh-CN&device_platform=iphone&flow_process_name=Grace&flow_process_id=45427&mcc_mnc=&version_code=16.3.0&app_version=16.3.0&screen_height=896.0&ttnet_heartbeat_interval=15&dora_status=0&sim_region=&app_language=zh&flow_git_commit_id=cbebe980312827637edb9246c93c7ac90f08136d&flow_build_job_id=1026699840&build_number=16030045&flow_build_branch=release/261214&doubao_device_brand=iPhone&webcast_sdk_version=3731&region=CN&ac=WIFI&device_type=iPhone12,1&doubao_device_type=iPhone12,1&webcast_language=zh&aid=482431&live_request_from_jsb=1&screen_width=414.0&ecom_sdk_version=45900&doubao_update_version_code=16030045&doubao_device_platform=iphone&channel=App%20Store&tz_name=Asia/Shanghai&cellularProvider=App%20Store&webcast_app_id=482431&is_dora_user=0&user_is_login=0&flow_app_variant=doubao&doubao_os_version=16.1.1&language=zh&device_brand=iPhone&carrier_region=&need_personal_recommend=1&carrier=&app_name=nova_ai&version_name=16.3.0&use-olympus-account=1&uid=&os_version=16.1.1&enterprise_mode=0&live_sdk_version=12010001&pkg_type=release_version&webcast_gps_access=2&gamecp_sdk_version=3730&openudid=&update_version_code=16030045&ttnet_timeout_millis=15000
 ```
-- **请求头（未脱敏）**：
+- **请求头**：
 ```http
 host: log.snssdk.com
 content-length: 918
@@ -145,7 +145,7 @@ x-ladon: AAAAAA==
 x-medusa: 3mkua/YiYaGSHCMo5NyAR/kE4j1OkgEC77sOx0/4aBGjHRlKURt9ABGH25/xd2l6QQoww6AUMeEMahcsYMJG4vsOjZuxKDUjhWc/eY6XspMa0F1XI8s4KCoUz1RkdQwGnKIoAlHOzLPd0Dj2twKn1sp3iZn7oVOoaVVrE6cPSYT815wbhDtXIZCn7V8PRQkcFmSa4GWr5qeVwC+3yWHKmroa7QfdYThGkxzccc8ngMd193Xz5HE7ZrJPiEf1XgBCiCEK+1KlLBHE++Rofl+O80YjvsrpvBoGJZ0T/gM7Ggpp+0RlQx2VtY2XD9dxwAMPOEzGo5LtH7I0F0yIrZlDLIWkoeB3XXtD6lFYk+vPNDDsKD5mTBSyvo03XtxT9MQdamKC+lddugR+Gh9r6887X4rCtbd8Rf/E8iJ35PYMLAFOXFP/0QWpDVbSWhHW9ah3BNT0PvDYF/Ud3T1F51ucXHIjTxCIqT3ecOo9uc1UQlATLFKnmaGZc9FryI5hkmXQ6sCKGFIl7T+6BkoO8EmDAPzN3Uf5FNxQAbGedk+lcUjELQ7IWNxK2OlyESVGCFmWG1uN//1X9//9V/dVXw==
 x-neptune: -11|50:51:59
 ```
-- **响应头（未脱敏）**：
+- **响应头**：
 ```http
 server: Tengine
 content-type: application/json; charset=utf-8
@@ -167,11 +167,11 @@ eagleid: 75959b9b17982038690156546e
 #### #2 `id=556`  `POST https://api-normal.doubao.com/service/2/device_register/`
 
 - **时间**：`2026-12-25 21:04:27.789`（`T+0.14s`） | **状态**：`200` | **包体**：req=`886 B`, res=`1169 B` | **连接文件前缀**：`1798203867789121-325`
-- **完整 URL（未脱敏）**：
+- **完整 URL**：
 ```text
 https://api-normal.doubao.com/service/2/device_register/?device_id=&is_activated=0&aid=482431&tt_data=a&pkg_type=release_version&doubao_device_type=iPhone12,1&channel=App%20Store&flow_build_branch=release/261214&device_type=iPhone12,1&flow_process_id=45427&use-olympus-account=1&aid=482431&ttnet_timeout_millis=15000&carrier_region=&flow_process_name=Grace&region=CN&dora_status=0&device_platform=iphone&mcc_mnc=&doubao_device_brand=iPhone&screen_width=414.0&app_version=16.3.0&update_version_code=16030045&version_name=16.3.0&flow_git_commit_id=cbebe980312827637edb9246c93c7ac90f08136d&ac=WIFI&version_code=16.3.0&carrier=&system_language_detail=zh-CN&cellularProvider=App%20Store&sim_region=&doubao_device_platform=iphone&os_version=16.1.1&flow_app_variant=doubao&doubao_os_version=16.1.1&app_name=nova_ai&enterprise_mode=0&flow_build_job_id=1026699840&tz_name=Asia/Shanghai&language=zh&ttnet_heartbeat_interval=15&app_language=zh&user_is_login=0&device_brand=iPhone&uid=&build_number=16030045&openudid=&is_dora_user=0&doubao_update_version_code=16030045&screen_height=896.0
 ```
-- **请求头（未脱敏）**：
+- **请求头**：
 ```http
 host: api-normal.doubao.com
 content-length: 886
@@ -200,7 +200,7 @@ x-ladon: AAAAAA==
 x-medusa: 3mkua/YiYaGSHCMo5NyAR/kE4j0nRwEC4sgPhYpCAhGcFxnY02Br4V3yoAzFpR1OwVB2kHG2XzlQoEKW9SH7tlmjxoMC7Ju8AtPPw5tk7uz1obaFaFJYNIDAXFBkvM9rI+pRam7oSHo0lhjOOizegp6mcSatAq0lUhgECrWPcE6crnHtxQg5fA3lR4hEQD+7jP3uSdL4X5zvDTwST8V3qV56jz+rFZCHAd/jxL19/rbod8DMlVSf+/Kv+L7+Rl8+balmEr1bt4ipNJ/NvTVozM6JcjkNID/7v9tVWVPYNG57kx6BDcdz6dIwu260W+V9OrxT+XRrhJbZQan2ya1+SWEJRqvtt/qcuAwaPI3n0l7LvH0jVCbvsMFlCH98E3l5TvsZsc22X41fkurEjef9CAmz6t4LoFME0YglWujRaOtS8qz3mwK5m226r180FIeTtyFcAzbgdhW0Q1icMJNnC9B0be7GKD+5tMZvz56n7XH+y8m28oUMhtGRMZ5pkcO8CidtMqJLLLMy/GLF6NM+ZPbGWRKMwgXx56FevkIYlxrc7pn5b9NT1dEYkX6QA5Y6vXIl//nXU//511PFbw==
 x-neptune: -11|50:51:59
 ```
-- **响应头（未脱敏）**：
+- **响应头**：
 ```http
 server: volc-dcdn
 content-type: application/json
@@ -227,11 +227,11 @@ x-dsa-origin-status: 200
 #### #3 `id=574`  `POST https://api-normal.doubao.com/passport/ticket_guard/get_client_cert/`
 
 - **时间**：`2026-12-25 21:04:28.758`（`T+1.10s`） | **状态**：`200` | **包体**：req=`502 B`, res=`1543 B` | **连接文件前缀**：`1798203867789121-325`
-- **完整 URL（未脱敏）**：
+- **完整 URL**：
 ```text
 https://api-normal.doubao.com/passport/ticket_guard/get_client_cert/?is_dora_user=0&aid=482431&flow_build_job_id=1026699840&flow_process_name=Grace&ac=WIFI&app_name=nova_ai&doubao_update_version_code=16030045&os_version=16.1.1&update_version_code=16030045&app_version=16.3.0&version_name=16.3.0&screen_width=414.0&user_is_login=0&use_new_token_expire_rule=1&app_version_in_dbact_sdk=16.3.0.45&doubao_account_sdk_version=0.0.2&flow_build_branch=release/261214&device_id=&device_brand=iPhone&resolution=828*1792&os_type=5&app_language=zh&flow_app_variant=doubao&system_language_detail=zh-CN&passport_support_flow=flow_ban&tz_name=Asia/Shanghai&region=CN&dora_status=0&pkg_type=release_version&passport-sdk-version=5.19.0&ssmix=a&carrier=&mcc_mnc=&channel=App%20Store&flow_git_commit_id=cbebe980312827637edb9246c93c7ac90f08136d&openudid=&disable_dynamic_renewal=0&carrier_region=&is_from_ttaccountsdk=1&screen_height=896.0&doubao_device_type=iPhone12,1&version_code=16.3.0&doubao_device_brand=iPhone&uid=&cellularProvider=App%20Store&device_type=iPhone12,1&build_number=16030045&enterprise_mode=0&device_platform=iphone&use-olympus-account=1&terminal_type=4&language=zh&flow_process_id=45427&doubao_device_platform=iphone&sim_region=&multi_login=1&identity_token_client_request=1&doubao_os_version=16.1.1&pkg_type=release_version&screen_height=896.0&sim_region=&update_version_code=16030045&app_version=16.3.0&cellularProvider=App%20Store&device_type=iPhone12,1&carrier=&user_is_login=0&openudid=&uid=&doubao_os_version=16.1.1&version_name=16.3.0&flow_git_commit_id=cbebe980312827637edb9246c93c7ac90f08136d&flow_build_branch=release/261214&flow_process_name=Grace&app_language=zh&doubao_update_version_code=16030045&doubao_device_platform=iphone&version_code=16.3.0&aid=482431&tz_name=Asia/Shanghai&ttnet_timeout_millis=15000&is_dora_user=0&ttnet_heartbeat_interval=15&app_name=nova_ai&doubao_device_brand=iPhone&use-olympus-account=1&mcc_mnc=&flow_app_variant=doubao&os_version=16.1.1&ac=WIFI&language=zh&system_language_detail=zh-CN&enterprise_mode=0&device_platform=iphone&carrier_region=&flow_build_job_id=1026699840&device_brand=iPhone&doubao_device_type=iPhone12,1&screen_width=414.0&region=CN&channel=App%20Store&flow_process_id=45427&dora_status=0&build_number=16030045
 ```
-- **请求头（未脱敏）**：
+- **请求头**：
 ```http
 host: api-normal.doubao.com
 content-length: 502
@@ -261,7 +261,7 @@ x-ladon: AAAAAA==
 x-medusa: 3mkua/YiYaGSHCMo5NyAR/kE4j1yKQECwf0O5yj5WhEDGBnqDwZxdfrjV4koHHDmVTAi/9dkh3EbyPygMXQknTM7g8pDI2EpJMntdKf6pIM+syhIumv2HkvrpyOepjBfQP49Q4fVekS9Bsl6OKjwThIVA8liuG2gFLchY0SnUP8MtLz8uutQBk5Rs6pv75pAhsfrlT1SEM7xoq9DQ1mowYIvHQXFL/dDGLaYhCx1kBcha6WzwAofUwwi7tYlkkEbTDXaavfj/J+Zn57ujC1xI5Iffq6foHJqCyi8y6f1YEUxnvMRFJnbvVpYk7FmXugf2DLLqk2KjIMVC9U4e6ow9BVEl2NMT/PeRBtvKhTQyPCsN2MQxEtLit7k1fge67BFKhl0+UxPgQMyRaISFNDCv2pJykaDCYIZPSxn/cIW4EdVx0Hy709dg/pIygq76h2cMJVn+NWjfkm43R4TQRadczJsnrm4FX9ehhQsj3VtIx9vsAoeNtZXATajJEnDXDqZVk3R0xYdP6juXH+2FbfSxABfDCDgUrXgrrX/S6QacGLI1aMRXD19JAz7AO4NSoGXB+TA//i/Cf/4vwnoGQ==
 x-neptune: -11|50:51:59
 ```
-- **响应头（未脱敏）**：
+- **响应头**：
 ```http
 server: volc-dcdn
 content-type: application/json
@@ -293,11 +293,11 @@ x-dsa-origin-status: 200
 #### #4 `id=578`  `CONNECT https://register.appattest.apple.com/`
 
 - **时间**：`2026-12-25 21:04:29.223`（`T+1.57s`） | **状态**：`200` | **包体**：req=`0 B`, res=`0 B` | **连接文件前缀**：`1798203869223539-344`
-- **完整 URL（未脱敏）**：
+- **完整 URL**：
 ```text
 https://register.appattest.apple.com/
 ```
-- **请求头（未脱敏）**：
+- **请求头**：
 ```http
 Host: register.appattest.apple.com
 Proxy-Connection: keep-alive
@@ -307,11 +307,11 @@ Connection: keep-alive
 #### #5 `id=547`  `GET https://timon.zijieapi.com/api/timon_config_proxy/config/get`
 
 - **时间**：`2026-12-25 21:04:29.320`（`T+1.67s`） | **状态**：`200` | **包体**：req=`0 B`, res=`6002 B` | **连接文件前缀**：`1798203867670957-316`
-- **完整 URL（未脱敏）**：
+- **完整 URL**：
 ```text
 https://timon.zijieapi.com/api/timon_config_proxy/config/get?app_id=482431&channel=App%20Store&client_version=16030045&did=0&platform=iphone&uid=0&os_version=16.1.1&device_type=iPhone12%2C1&device_brand=iPhone
 ```
-- **请求头（未脱敏）**：
+- **请求头**：
 ```http
 Host: timon.zijieapi.com
 Connection: keep-alive
@@ -321,7 +321,7 @@ User-Agent: Mozilla/5.0 (iPhone; CPU iPhone OS 16_1 like Mac OS X) AppleWebKit/6
 Accept-Encoding: gzip, deflate
 X-Neptune: -11|50:51:59
 ```
-- **响应头（未脱敏）**：
+- **响应头**：
 ```http
 Server: volc-dcdn
 Content-Type: application/json; charset=utf-8
@@ -344,11 +344,11 @@ X-Dsa-Origin-Status: 200
 #### #6 `id=589`  `POST https://api-normal.doubao.com/passport/user_info/get_sec_ts/`
 
 - **时间**：`2026-12-25 21:04:29.544`（`T+1.89s`） | **状态**：`200` | **包体**：req=`0 B`, res=`33 B` | **连接文件前缀**：`1798203867789121-325`
-- **完整 URL（未脱敏）**：
+- **完整 URL**：
 ```text
 https://api-normal.doubao.com/passport/user_info/get_sec_ts/?is_dora_user=0&aid=482431&flow_build_job_id=1026699840&flow_process_name=Grace&ac=WIFI&app_name=nova_ai&doubao_update_version_code=16030045&os_version=16.1.1&update_version_code=16030045&app_version=16.3.0&version_name=16.3.0&screen_width=414.0&user_is_login=0&app_version_in_dbact_sdk=16.3.0.45&doubao_account_sdk_version=0.0.2&flow_build_branch=release/261214&device_id=&device_brand=iPhone&resolution=828*1792&os_type=5&app_language=zh&flow_app_variant=doubao&system_language_detail=zh-CN&passport_support_flow=flow_ban&tz_name=Asia/Shanghai&region=CN&dora_status=0&pkg_type=release_version&passport-sdk-version=5.19.0&ssmix=a&carrier=&mcc_mnc=&channel=App%20Store&flow_git_commit_id=cbebe980312827637edb9246c93c7ac90f08136d&openudid=&disable_dynamic_renewal=0&carrier_region=&is_from_ttaccountsdk=1&screen_height=896.0&doubao_device_type=iPhone12,1&version_code=16.3.0&doubao_device_brand=iPhone&uid=&cellularProvider=App%20Store&device_type=iPhone12,1&build_number=16030045&enterprise_mode=0&device_platform=iphone&use-olympus-account=1&terminal_type=4&language=zh&flow_process_id=45427&doubao_device_platform=iphone&sim_region=&multi_login=1&identity_token_client_request=1&doubao_os_version=16.1.1&update_version_code=16030045&os_version=16.1.1&user_is_login=0&dora_status=0&screen_width=414.0&version_code=16.3.0&flow_build_job_id=1026699840&tz_name=Asia/Shanghai&app_name=nova_ai&flow_app_variant=doubao&build_number=16030045&pkg_type=release_version&system_language_detail=zh-CN&flow_process_name=Grace&doubao_os_version=16.1.1&channel=App%20Store&version_name=16.3.0&language=zh&flow_git_commit_id=cbebe980312827637edb9246c93c7ac90f08136d&openudid=&is_dora_user=0&carrier=&ttnet_heartbeat_interval=15&carrier_region=&enterprise_mode=0&device_type=iPhone12,1&ac=WIFI&mcc_mnc=&app_version=16.3.0&device_brand=iPhone&app_language=zh&sim_region=&doubao_device_type=iPhone12,1&aid=482431&doubao_update_version_code=16030045&uid=&ttnet_timeout_millis=15000&screen_height=896.0&region=CN&device_platform=iphone&flow_process_id=45427&flow_build_branch=release/261214&use-olympus-account=1&doubao_device_platform=iphone&doubao_device_brand=iPhone&cellularProvider=App%20Store
 ```
-- **请求头（未脱敏）**：
+- **请求头**：
 ```http
 host: api-normal.doubao.com
 content-length: 0
@@ -372,7 +372,7 @@ x-ladon: AAAAAA==
 x-medusa: 3mkua/YiYaGSHCMo5NyAR/kE4j05/AECL24OHToOfgG/HRmuw3R1Otb6xZbI2Pfytn0MiMzjKUado/dujpSyef5JiUrYUsz18bAeNrDYazobZMK/0+lZGT1IgRsNDfCb3SW2nQ28Hwjrg/Q9PTS5giEPQRqlBOzyLEOXHzF3UDBrYLfX0DqPRFHEbBM9PBKRADOKLha1roBKG4P75Hc9HbHUlg2F00edQSBhPVmO0l/nx0/7tcmaBAgdeUt3dhXf+EgRtoQJYWUDEQRkeAZuaFAkNdbi1IUPo5YYv84soYzCRBh2V2xSAc01TNEwID+ViVvfk0oIoEYT8c2ALFl+pZ4eN1lKbR4JRbyNnVoYQrxdGYuvE7EdNdLEH978avud4lOSA0rtbbmN1mdlWhhA5Ua1rCjE5j+lw6Z/P2ZjPoIl0Tq15bqElegLLqcJvo1aE/RztkM3NPy/cMNOjqoD2sacIq0tzInaPUF3t6rTe8b/bUN/qBzKN39dhILULORdpTH6ACOtZWQ8xQQMhe6enHLDZTLrFgxLhFBw1sr/rs8qhxxcD0D0rlZ4qCc7sRwLFKqU//u3H//7tx+JbQ==
 x-neptune: -11|50:51:59
 ```
-- **响应头（未脱敏）**：
+- **响应头**：
 ```http
 server: volc-dcdn
 content-type: application/json; charset=utf-8
@@ -399,11 +399,11 @@ x-dsa-origin-status: 200
 #### #7 `id=604`  `POST https://security.snssdk.com/api/byte/config/v5/`
 
 - **时间**：`2026-12-25 21:04:30.787`（`T+3.13s`） | **状态**：`200` | **包体**：req=`9 B`, res=`38 B` | **连接文件前缀**：`1798203870787594-353`
-- **完整 URL（未脱敏）**：
+- **完整 URL**：
 ```text
 https://security.snssdk.com/api/byte/config/v5/?is_dora_user=0&aid=482431&flow_build_job_id=1026699840&flow_process_name=Grace&ac=WIFI&app_name=com.bot.doubao&doubao_update_version_code=16030045&os_version=16.1.1&update_version_code=16030045&app_version=16.3.0&device_model=iPhone12%2C1&version_name=16.3.0&et=0&screen_width=414.0&user_is_login=0&klink_egdi=AAJIctfuKz556wM4YXzpSBLXK38V-ZOvrZLpjs8M9Comi91nXXvcDVHa&flow_build_branch=release%2F261214&device_id=2319294798814256&device_brand=iPhone&app_language=zh&flow_app_variant=doubao&system_language_detail=zh-CN&uvc=16030045&locale_identifier=zh_CN&tz_name=Asia%2FShanghai&region=CN&pkg_type=release_version&dora_status=0&country=CN&carrier=&mcc_mnc=&channel=App%20Store&flow_git_commit_id=cbebe980312827637edb9246c93c7ac90f08136d&openudid=&carrier_region=&screen_height=896.0&doubao_device_type=iPhone12%2C1&version_code=16030045&doubao_device_brand=iPhone&uid=&cellularProvider=App%20Store&dht=iPhone12%2C1&device_type=iPhone12%2C1&build_number=16030045&enterprise_mode=0&device_platform=iphone&use-olympus-account=1&language=zh-Hans-CN&flow_process_id=45427&doubao_device_platform=iphone&sim_region=&aa=Axe_6&doubao_os_version=16.1.1&webcast_app_id=482431&gamecp_sdk_version=3730&need_personal_recommend=1&aid=482431&webcast_sdk_version=3731&webcast_gps_access=2&ecom_sdk_version=45900&live_request_from_jsb=1&webcast_appid=482431&webcast_language=zh&live_sdk_version=12010001
 ```
-- **请求头（未脱敏）**：
+- **请求头**：
 ```http
 host: security.snssdk.com
 content-length: 9
@@ -431,7 +431,7 @@ x-khronos: 1798203870
 x-ladon: AAAAAA==
 x-medusa: 22kua/MiYaGXHCMo4dyAR/wE4j2kEwECoAPOEo9OHhEKHBmPMjOY1lSkfLjzeczTMTcHY41JGMtkaUcP5xt/j9D97GIv0VjsF34TMVBridZGWji/6BXe1/+FepFhU8q3VRLwQy6QoinPuH81NUkR57PGtE5BZ1ILgCdIm7T5QHwKmfqRvNI0qSIb9YfvmAEslanKZk7t3FyeWt8ekvOLo1q8cKnyzn2bKlrrEof2a18HByErQhReBJ8P5HLJ7o1ZGYrsvz7gNJ9lZj3jjWhJBtJvzLfxyDq3TVGKCIRmZb/1+2s8/BiIEMuesELsGmGWovCO87nXaNLMnChtKKsyN/ex80I9Hbpgj7RAwqpL4kUnPVQM7XW3tBXC2MYzzCfhSDHbZoHWWCSwHMoZtJWZMpS6+QfLcrD35hTFjY2egPcOX+XJGdmh2oWQ/je6xD875dckCe4NNSXt4AmwIrnTi9JYHb6k2iaW55aZTyqS+M6mtbgJQG6Id6Z/rmnTh7LamTXV2/5IE+qz8Y8/Z/JXoes+Yfoc9uD3ktI6A836yH5vkrX7h/qcjYHke9Di5AplpzL6kvbrRDhvweiYx40z52Bt2v/+Z77//me+M3M=
 ```
-- **响应头（未脱敏）**：
+- **响应头**：
 ```http
 server: Tengine
 content-type: text/plain; charset=utf-8
@@ -455,11 +455,11 @@ eagleid: 75959ba217982038727337501e
 #### #9 `id=609`  `POST https://log.snssdk.com/service/2/dtrait/`
 
 - **时间**：`2026-12-25 21:04:30.863`（`T+3.21s`） | **状态**：`200` | **包体**：req=`405 B`, res=`21 B` | **连接文件前缀**：`1798203867653620-312`
-- **完整 URL（未脱敏）**：
+- **完整 URL**：
 ```text
 https://log.snssdk.com/service/2/dtrait/?doubao_device_brand=iPhone&doubao_device_platform=iphone&live_sdk_version=12010001&version_code=16.3.0&app_version=16.3.0&pkg_type=release_version&flow_build_job_id=1026699840&webcast_sdk_version=3731&webcast_app_id=482431&doubao_update_version_code=16030045&gamecp_sdk_version=3730&uid=&ac=WIFI&carrier=&screen_height=896.0&device_platform=iphone&sim_region=&ttnet_heartbeat_interval=15&dora_status=0&live_request_from_jsb=1&doubao_os_version=16.1.1&device_type=iPhone12,1&doubao_device_type=iPhone12,1&version_name=16.3.0&region=CN&need_personal_recommend=1&flow_process_name=Grace&klink_egdi=AAJIctfuKz556wM4YXzpSBLXK38V-ZOvrZLpjs8M9Comi91nXXvcDVHa&channel=App%20Store&system_language_detail=zh-CN&tz_name=Asia/Shanghai&aid=482431&cellularProvider=App%20Store&webcast_appid=482431&webcast_gps_access=2&is_dora_user=0&ttnet_timeout_millis=15000&mcc_mnc=&build_number=16030045&flow_process_id=45427&flow_build_branch=release/261214&update_version_code=16030045&app_language=zh&device_id=2319294798814256&language=zh&screen_width=414.0&webcast_language=zh&ecom_sdk_version=45900&flow_app_variant=doubao&openudid=&user_is_login=0&app_name=nova_ai&flow_git_commit_id=cbebe980312827637edb9246c93c7ac90f08136d&os_version=16.1.1&device_brand=iPhone&use-olympus-account=1&carrier_region=&enterprise_mode=0
 ```
-- **请求头（未脱敏）**：
+- **请求头**：
 ```http
 host: log.snssdk.com
 content-length: 405
@@ -488,7 +488,7 @@ x-khronos: 1798203870
 x-ladon: AAAAAA==
 x-medusa: 22kua/MiYaGXHCMo4dyAR/wE4j1J1gECIUjOVVPFWhGPHxhoC0Vg6lKkaDSwnQ5rsvBEb/9yDvyxu/ZE3afy0THY7o6Ki1XitFSo8zC3coW17el13K5h9GVZrV/7XNJx81FNp0Slu9G/y0526gXtDadbO8RztazmTMTTU5/1Y0UsDIWXziD1DGL4IBDxTWLBGqJHkgy/AM/JTE6WmRvDLQgLWHqX4YYjICl/QGrojN+ossfg/B/uw+xQJxbSGDE++Ykh+TmoI17Ko3RW+fhNvyLq1z8XTR9myrz0whRKqno9gNinor2vwXpCBfzpgpZ9uUEDBmqfNKg1sZ1xur84wNBU7iv0Q/L7Ma3NT3TNPJQRwslYWjgoRU98mEa1/m1YUhmqNUZODUD0i1k5dQtr3Bus9r/vtyLxdBpKA2xBjSS6THIAtQ6r+rUWR8z1Vssk/mRCLaS3pgwLOYG0uLtA+5kTlL1aN4uHPwQB3Lij/W21Ubx0/QT+KPtiwwo2F6VT+tHNmvOkE0drX/UuXeL4/qjYnvTB0GBb4zQpIRfjdy+Umcr4XaXmxuVsGGOKhLzxShTAWMKIzDnRBdm7VRAYSH+Ls//5xwH/+ccBxz8=
 ```
-- **响应头（未脱敏）**：
+- **响应头**：
 ```http
 server: Tengine
 content-type: application/json
@@ -509,11 +509,11 @@ eagleid: 75959b9b17982038712134581e
 #### #11 `id=615`  `CONNECT https://register.appattest.apple.com/`
 
 - **时间**：`2026-12-25 21:04:31.418`（`T+3.77s`） | **状态**：`200` | **包体**：req=`0 B`, res=`0 B` | **连接文件前缀**：`1798203871418442-357`
-- **完整 URL（未脱敏）**：
+- **完整 URL**：
 ```text
 https://register.appattest.apple.com/
 ```
-- **请求头（未脱敏）**：
+- **请求头**：
 ```http
 Host: register.appattest.apple.com
 Proxy-Connection: keep-alive
@@ -523,11 +523,11 @@ Connection: keep-alive
 #### #13 `id=635`  `POST https://mssdk.bytedance.com/sdi/get_token`
 
 - **时间**：`2026-12-25 21:04:32.564`（`T+4.91s`） | **状态**：`200` | **包体**：req=`1076 B`, res=`76 B` | **连接文件前缀**：`1798203872564244-367`
-- **完整 URL（未脱敏）**：
+- **完整 URL**：
 ```text
 https://mssdk.bytedance.com/sdi/get_token?lc_id=183875662&platform=iOS&device_platform=ios&sdk_ver=v04.10.05-ml-iOS&sdk_ver_code=67765505&app_ver=16.3.0&version_code=16030045&aid=482431&sdkid=&subaid=&iid=2319294798818352&did=2319294798814256&device_id=2319294798814256&bd_did=&client_type=inhouse&region_type=ml&mode=2&full_update_version_code=16030045
 ```
-- **请求头（未脱敏）**：
+- **请求头**：
 ```http
 host: mssdk.bytedance.com
 content-length: 1076
@@ -558,7 +558,7 @@ x-khronos: 1798203872
 x-ladon: AAAAAA==
 x-medusa: 5Wkua80iYaGpHCMo39yAR8IE4j3fTgECN/zPMTpVFBEoGxgFU44GPA3MiTbUS514oUYp4zQyVKJDnvdqUEKxQpuZCtT/1fUDcFaMKJcuyaV5iIXwGkGzaohjQooJ3h6HQwyq5fvKQA8Hm1umCS/IMYSMj21YIYSi19WO3JU7p371WjTk6hl0Ae6ZMV+l7JaE51IsrON+gQZ+YTFIb88z28eCtUMb/4ZmB0BAfiFmBbwpu0XYllAgosVDlm/OqBwr5BfdoZnAFmt58/EjkylW+QNNuQm+mF/4ovzT5wh0VxN6ag+fcn/ygYMdOmMRCDT0lzvkxqXR5+oKxo/9hYF2iKL2yKadGMqg3ZWQcl5yE7Anrs7A1dYZI3yo28gPKDSY0J6rvx+TnmgJ1rDQX+yG5IxrCs3oVF4Jwt0uwcNqiylubEFVmsOFZmsUQxXYlUWUupyngNYQg9sIS2JzCksbuVf5CekkXL2nsuT9Cr3TUNATgt6Eh27lNnVJ5WBOaqDfq/Q5oZNdCbT+iq0IktFd2nTKePzH8pQ77tlXPf9IvDebRKeF8akZib4e0jecdWnOVa5aXEPs7sgaFP7r08YnU9GWy7h9YMyWRKMqh0oRSWlJp9ledd0FGAyFI4bioMYp0kLMC1aaVnGZ2i0956hPm2BOCNI7VbTJ83XagoEz4Dh2XTVC2vmlfjRoBLOIvNWIZnu60KUDtpM1+26TJna+QAUlPeeHxrAi72uQlVxPMHJmrnbckWRGVlD7aSLNik0ffaU3cC8Zw3eNI/dvSOMetSnpNxZ/mVPpwZGawjZpziJ3L9/dplClwppRfnryiOlh7Pj6//iXWP/4l1jtTQ==
 ```
-- **响应头（未脱敏）**：
+- **响应头**：
 ```http
 server: Tengine
 content-type: text/plain; charset=utf-8
@@ -579,11 +579,11 @@ eagleid: 6f03584717982038734187001e
 #### #15 `id=646`  `POST https://mssdk.bytedance.com/sdi/get_token`
 
 - **时间**：`2026-12-25 21:04:33.098`（`T+5.45s`） | **状态**：`200` | **包体**：req=`1076 B`, res=`76 B` | **连接文件前缀**：`1798203872564244-367`
-- **完整 URL（未脱敏）**：
+- **完整 URL**：
 ```text
 https://mssdk.bytedance.com/sdi/get_token?lc_id=183875662&platform=iOS&device_platform=ios&sdk_ver=v04.10.05-ml-iOS&sdk_ver_code=67765505&app_ver=16.3.0&version_code=16030045&aid=482431&sdkid=&subaid=&iid=2319294798818352&did=2319294798814256&device_id=2319294798814256&bd_did=&client_type=inhouse&region_type=ml&mode=2&full_update_version_code=16030045
 ```
-- **请求头（未脱敏）**：
+- **请求头**：
 ```http
 host: mssdk.bytedance.com
 content-length: 1076
@@ -614,7 +614,7 @@ x-khronos: 1798203872
 x-ladon: AAAAAA==
 x-medusa: 5Wkua80iYaGpHCMo39yAR8IE4j1MJQECcBXPteyWNgEnGxhmElXZPAyRmGHhQooy58q9M14SJs7HybUZu4p9Frww7Nrk/6oUqi23dfwo9JO150+M7Hg3pGt+5f8yZXrr/opPcehZhQZLL1dFbx6UhGxuBwVckllQ7KsyV9MvxrPU/DcdWA9k19Pv6usWHSmogxCyjE/e/xvXlaBK1FlGZ3XPsnZXcMnqobclpCutooDl1kgGfX7bNZKNVAARQ6p+bx8KdXwBN1upp7EEQO0PXv6BNE0tbvFhF/tivltl9ClMlhrUpzhXEQiXIiFwgS5KmXi5vdgrcnJFEYBLr1DC4sqm8f0w/aE2zjNaWTLNltPARsGa14vrH7bKpChmfGYKP3BnF9N4N8Uj7EjTrTCn0e6Nwz7TRWlj9ErZTjZe/rlWJkkpZ2QrXmunkcOUoOcGHgZwNRkW7XjIVKpvZuFf3zfanuIL5Kd6afad8sDHN8Sbur0/guBiY9Yr8vITQ/cvfxt3KMKdgPChfpQd7V4ixQxsaUfkwDXn1o+0UgQVB3e/SXw1HDjE5yyqICHXnmZ46UbER7OfWkuYBuMkYEOT0aemgzTUOJ5u2hH2wEyZ3tCdYZD/ywH0n0TX5eHyqgarneiK1ZjW4YRPEe4w9+0DNB4eq91EN0BxvSuoOphTK47SmjEtIqk+qFxPWTh58KKM1ny4biDMUsgQoidw0SynbMhZxHxr9Ch/dX2KjqdYj0AKJGv8Xt9B31fVzaBiTxJ7bM+qXeze1T+HRTikF5+7qY8uLvyuLr7e+NueSw38F2rR4j4abzMDIVNi9iGP5qxBxNzG//+vo///r6MKVg==
 ```
-- **响应头（未脱敏）**：
+- **响应头**：
 ```http
 server: Tengine
 content-type: text/plain; charset=utf-8
@@ -635,11 +635,11 @@ eagleid: 6f03584717982038734357228e
 #### #16 `id=655`  `POST https://api-normal.doubao.com/service/2/app_alert_check/`
 
 - **时间**：`2026-12-25 21:04:33.327`（`T+5.67s`） | **状态**：`200` | **包体**：req=`0 B`, res=`21 B` | **连接文件前缀**：`1798203867789121-325`
-- **完整 URL（未脱敏）**：
+- **完整 URL**：
 ```text
 https://api-normal.doubao.com/service/2/app_alert_check/?iid=2319294798818352&ac=WIFI&app_name=nova_ai&channel=App%20Store&device_platform=iphone&idfa=00000000-0000-0000-0000-000000000000&vid=3B2E9ACB-56C6-4B65-A5FA-D827B44402AD&device_token=AAAVEFY6HRKVRKPXFEHUCKPJHL5YX7SP5AMAM43BV35IUYVPQO2XYFJBP7N6YHMOSZWU7TULUKJD5CM42OWW4VL7I6QVP7A535B3F4UXOOO7I733VOJOHPBOPEWYG&is_upgrade_user=0&version_code=16.3.0.45&device_id=2319294798814256&timezone=8&os_version=16.1.1&aid=482431&is_activated=0
 ```
-- **请求头（未脱敏）**：
+- **请求头**：
 ```http
 host: api-normal.doubao.com
 content-length: 0
@@ -674,7 +674,7 @@ x-khronos: 1798203870
 x-ladon: AAAAAA==
 x-medusa: 22kua/MiYaGXHCMo4dyAR/wE4j2ydQECpEjOwA9ADQEMEhiZfHr6SibhDSBrkX7qfTwISSvG6Ru5En6TtzTFo3vl4FD/+vkTtLF3JHFcdosx7rZF9G+2MVYiPaWqKA/n7KIHlXTrFaiYPYXhXJtFYjpWKl9BZ+bR0wZ9h4m+CddJGw669iKj9ZM09eRn/VBSn+P53QhXtmwycRkCKuQzm0j2d1riO70QfuoMUxVvq9pefoisyKgGA1iy0yRzBkrDnExz8QYfVd8NNG/krrhGrbotdWnmH5p8bswB/BcdvTfRQvSb3gdGMGBDH+DWjtkkATQhbGAbJYTSUWdEAPOQZBR2D9JohQcTg2fnoHkPI8klsllkzrHkKZtTt/Y/Al3jq5pVH02Ycs44IaN/Z8YNOG1ghvECFEWE0lEttDOC8Iam/hRy9fzxsd5ItuEyoGhHSum4zRbGa6eM1msgG9TNnhT0nOu1YjM1TXVg6Nd75z50tL/3UivkVgc5057uGUXaHCjaN9HVHBiqjJzai46wqQsrhLTMqTOuBVEHlEBb/yJydlwSsmL76EXMImbFOi1wKeL7U9uKBqsvJgwuI++UI6LPCP//x5L//8eSB2o=
 ```
-- **响应头（未脱敏）**：
+- **响应头**：
 ```http
 server: volc-dcdn
 content-type: application/json
@@ -696,11 +696,11 @@ x-dsa-origin-status: 200
 #### #17 `id=674`  `POST https://pitaya.bytedance.com/api/v4/pitaya/distribute`
 
 - **时间**：`2026-12-25 21:04:34.247`（`T+6.59s`） | **状态**：`200` | **包体**：req=`681 B`, res=`785 B` | **连接文件前缀**：`1798203874247064-369`
-- **完整 URL（未脱敏）**：
+- **完整 URL**：
 ```text
 https://pitaya.bytedance.com/api/v4/pitaya/distribute?aid=482431&device_id=2319294798814256
 ```
-- **请求头（未脱敏）**：
+- **请求头**：
 ```http
 host: pitaya.bytedance.com
 content-length: 681
@@ -729,7 +729,7 @@ x-khronos: 1798203874
 x-ladon: AAAAAA==
 x-medusa: 52kua88iYaGrHCMo3dyAR8AE4j3nWwECoe7OM4ETXAFZHxhV/ltDUSEHp8CZ6KdS7iti5q9sAb71NbbyOEd5L2CaYdc6sP9iTe4mJO/5P/ekWmH8IadXmyvu+oD+q2WT3CebJ1hHYsGVF0uGOXEtY7MIVtu4JQrLoBMssmG0mkCf+jHOnqwvVAkh1Q5QhFZxF2ydsMTuzndbQBsCXbIUtmnpT+yULnYCEtCSsyO89eLAXzDNsr79rrYbN59FBC7j52m2yrniPQGiuo53WKNu54e2NLJGNMm3NvJwuHHExXoKZofmqnapifkyeApKEM515IMqsOtPD2OAiB6Rg5KPUl2juDqges75kQSlVVswfQ8s6tvsB1KebOd9xgozNnYfGgnEtx2V0p7/7e1IfQtuLQI93e3Pndm4dbqUUmXadjZbu1nYdE5IDE5GKFvmW8XKqHTpGxpYU1IlefefYL6HcP9KKKGre2wBlmE52Hu48iyYlvJjvNgHa2qbGrtQ++Q6iMqOZ4yzyWLgAJRpGJHSm0ouHr23CnWqEQp0UuP1z5S8ReuG6XmPZq3tKB2LFZphxqkwITuFw6Kr9Zc5hQBle80CzDARrKwYtxmnGHM8rxyCWO5ohKrY8r6hUx36q3u1nsyk//6P3f/+j9UuDQ==
 ```
-- **响应头（未脱敏）**：
+- **响应头**：
 ```http
 server: volc-dcdn
 content-type: application/json; charset=utf-8
@@ -752,11 +752,11 @@ x-dsa-origin-status: 200
 #### #18 `id=687`  `POST https://mssdk.doubao.com/ri/report`
 
 - **时间**：`2026-12-25 21:04:35.015`（`T+7.36s`） | **状态**：`200` | **包体**：req=`5330 B`, res=`56 B` | **连接文件前缀**：`1798203875015292-380`
-- **完整 URL（未脱敏）**：
+- **完整 URL**：
 ```text
 https://mssdk.doubao.com/ri/report?lc_id=183875662&platform=iOS&device_platform=ios&sdk_ver=v04.10.05-ml-iOS&sdk_ver_code=67765505&app_ver=16.3.0&version_code=16030045&aid=482431&sdkid=&subaid=&iid=2319294798818352&did=2319294798814256&device_id=2319294798814256&bd_did=&client_type=inhouse&region_type=ml&mode=3&full_update_version_code=16030045
 ```
-- **请求头（未脱敏）**：
+- **请求头**：
 ```http
 host: mssdk.doubao.com
 content-length: 5330
@@ -793,7 +793,7 @@ x-khronos: 1798203875
 x-ladon: AAAAAA==
 x-medusa: 5mkua84iYaGqHCMo3NyAR8EE4j1HmAEC6JrPL5uqABGIFBhz0ojvfYcHgrhgWnkPQwvMug9BPrUuq2gRMtf+BzQ2h/B4Lwol1YDpPty6krEHNE5KLRDvZ76FIKCD61ByPVPT5q0GnwSj12GfCaKJF/D46v7DBlTbTQv1rEQXEDk6vzatSWJxQXewyUWrHeT+KKQV79TP2Jfx2a4ASndzhHrDGABBtZQ+4XJ4LiyJ5DkJ5yPRj8eywvh/kWh9ERKMjezvuwyC+4K7czY/L0bCefgHkU8p3ujfdxmItRbNUvr1oU8cIEWsWdcWiRUNKRp/3zZ7Kb0TYQP44fFhlusgH1S/07MYJvpkv4Dyz2izwz+QqZCzW1HEcN2jA6+UEZjNPaA9fGx1YnAA5H54cnsn9o/uZ+eQ1Ao/nktjlAi5RJsFrtH4dETrTpK2kdrzS7oPN1flQedRXfGPAJ/Z4P6bqk2hTU4CStzA8o0jE4SwV7eb8QHXjT7hcAk1dtTL3lV8yiqPxDxJSMva3SkokWRMmVY4n5yjxc0FXqUxYaIMxb6uofLdY8wbFruObCc8IE6lfLER9m6EamcSfcukOZnPFKwdzASFwMC0B+8PC8xnin7s3PjN8VGW0EqtAUC+A5/ec5/9uspDENo2YPwDoeNaso2hup74kBMR5dSNig9k4Fd0rlCUxXkAXizZ4vEMDkGhP3d+o7gxSqK5yx8lsFxkkLmq0zVeWVvoHjEil47N1ugsaEBOKMvHMzVj6zA9LLdKXazJzcyp0h73Og3XBWdLvY6sDa36A5PfOHwOAFSzb9jhKzdDTgWNV/QN+0wYYjp8ePgvK7ZVAA5K2yiLB61x5+ztTSIyYqOectranfUVSmn7bmP//yed//8nlRt5
 ```
-- **响应头（未脱敏）**：
+- **响应头**：
 ```http
 server: Tengine
 content-type: text/plain; charset=utf-8
@@ -816,11 +816,11 @@ eagleid: 7595f62717982038766487075e
 #### #19 `id=709`  `POST https://api0-normal-hl.doubao.com/location/info/`
 
 - **时间**：`2026-12-25 21:04:36.553`（`T+8.90s`） | **状态**：`200` | **包体**：req=`820 B`, res=`211 B` | **连接文件前缀**：`1798203874335383-370`
-- **完整 URL（未脱敏）**：
+- **完整 URL**：
 ```text
 https://api0-normal-hl.doubao.com/location/info/?app_id=482431&sdk_version=2.20.6&openudid=&dora_status=0&carrier=&screen_height=896.0&region=CN&doubao_device_brand=iPhone&device_type=iPhone12,1&channel=App%20Store&flow_app_variant=doubao&carrier_region=&flow_build_branch=release/261214&update_version_code=16030045&iid=2319294798818352&doubao_device_platform=iphone&pkg_type=release_version&system_language_detail=zh-CN&build_number=16030045&aid=482431&device_id=2319294798814256&doubao_device_type=iPhone12,1&sim_region=&uid=&language=zh&doubao_update_version_code=16030045&app_name=nova_ai&mcc_mnc=&version_name=16.3.0&app_language=zh&flow_git_commit_id=cbebe980312827637edb9246c93c7ac90f08136d&enterprise_mode=0&flow_process_name=Grace&user_is_login=0&ttnet_timeout_millis=15000&is_dora_user=0&device_platform=iphone&ttnet_heartbeat_interval=15&klink_egdi=AAJIctfuKz556wM4YXzpSBLXK38V-ZOvrZLpjs8M9Comi91nXXvcDVHa&app_version=16.3.0&flow_process_id=45427&device_brand=iPhone&doubao_os_version=16.1.1&flow_build_job_id=1026699840&use-olympus-account=1&version_code=16.3.0&os_version=16.1.1&screen_width=414.0&tz_name=Asia/Shanghai&ac=WIFI&cellularProvider=App%20Store
 ```
-- **请求头（未脱敏）**：
+- **请求头**：
 ```http
 host: api0-normal-hl.doubao.com
 content-length: 820
@@ -855,7 +855,7 @@ x-khronos: 1798203875
 x-ladon: AAAAAA==
 x-medusa: 5mkua84iYaGqHCMo3NyAR8EE4j2rZgECw9bPjm2dXwFNEhhLgTp4zf41lA/npQLOzIkxJs31oKTJLfCwkJ636enstW3xLEFRUT1JUZ5oydCs1yotLZhbJQayrdxmgQAbvFqnmh14yqsbMW7xBfs0K9wysHNnkbcgqsZaTomIcp7aB2aS0D0Skm5M2aQGN75GE0nL0XgZbDPn20teAe6+cUugnypSG8NzVmGgu5cAMOn7vEmAj7CafYDdSs8VAs/lIUQr5Ovv95jC5TXgYUv2KaW33jqI61QPb3u/eJ4mceoiqlGw6ZdFpK0eQj7pZVV1gw+NRDvW575QoYXcTARFnR5fVk9WzK68f3nGGIsqQ8QL7jHBXZVrn3iiRhDicWWdUUZ8vJhX07+guJ3ZebjHtWhUjmQZCi/UCAaxDBwjbci+eHCXNwKArvkdJlRNBwArrb8xUUKZr5B6dMSwsqpw1vJ5OuQtwtQ1gAvzfXoce+tOKUogOykXXEzsEneT6sPBUR7AVv7u3J0wIRgP00wLUYkKgNsLkBm7sMZBLwsm7f+TsDPjXLPxdEV75c1n87C2wZJHb8Wqe7Ztbbd1816OHR29O2RQ4j3UteOZhjwZRsiNN8gHX8tO3KMXigCvNdxNUIzH//uHZf/7h22PEQ==
 ```
-- **响应头（未脱敏）**：
+- **响应头**：
 ```http
 date: Fri, 25 Dec 2026 13:04:37 GMT
 content-type: application/json; charset=utf-8
@@ -877,11 +877,11 @@ content-encoding: gzip
 #### #22 `id=768`  `POST https://log.snssdk.com/service/3/device_sdk/stats_collect/`
 
 - **时间**：`2026-12-25 21:04:40.831`（`T+13.18s`） | **状态**：`200` | **包体**：req=`1958 B`, res=`693 B` | **连接文件前缀**：`1798203880831033-394`
-- **完整 URL（未脱敏）**：
+- **完整 URL**：
 ```text
 https://log.snssdk.com/service/3/device_sdk/stats_collect/?webcast_gps_access=2&flow_process_name=Grace&app_version=16.3.0&system_language_detail=zh-CN&channel=App%20Store&device_brand=iPhone&webcast_sdk_version=3731&need_personal_recommend=1&cellularProvider=App%20Store&pkg_type=release_version&device_id=2319294798814256&app_name=nova_ai&dora_status=0&app_language=zh&gamecp_sdk_version=3730&doubao_update_version_code=16030045&flow_build_job_id=1026699840&doubao_os_version=16.1.1&ttnet_timeout_millis=15000&flow_app_variant=doubao&tz_name=Asia/Shanghai&ecom_sdk_version=45900&build_number=16030045&is_dora_user=0&enterprise_mode=0&live_request_from_jsb=1&doubao_device_type=iPhone12,1&region=CN&flow_process_id=45427&device_type=iPhone12,1&user_is_login=0&openudid=&use-olympus-account=1&klink_egdi=AAJIctfuKz556wM4YXzpSBLXK38V-ZOvrZLpjs8M9Comi91nXXvcDVHa&flow_git_commit_id=cbebe980312827637edb9246c93c7ac90f08136d&uid=&doubao_device_brand=iPhone&screen_width=414.0&screen_height=896.0&aid=482431&flow_build_branch=release/261214&ttnet_heartbeat_interval=15&version_name=16.3.0&version_code=16.3.0&doubao_device_platform=iphone&device_platform=iphone&language=zh&os_version=16.1.1&sim_region=&iid=2319294798818352&ac=WIFI&carrier_region=&carrier=&webcast_app_id=482431&update_version_code=16030045&webcast_language=zh&webcast_appid=482431&mcc_mnc=&live_sdk_version=12010001
 ```
-- **请求头（未脱敏）**：
+- **请求头**：
 ```http
 host: log.snssdk.com
 content-length: 1958
@@ -912,7 +912,7 @@ x-khronos: 1798203880
 x-ladon: AAAAAA==
 x-medusa: 7Wkua8UiYaGhHCMo19yAR8oE4j0kJgECfnvOoj1pfAELERj6I1I+TX4ESYZ5sZPOWeR+Q1LW2Ij03SoVv70haLKN62jvTLBmuJN2zV4zLTwtxTLD9ZpODLTBPjMWQhTtJdRQwAUejDESG7y7JpDbJ/KNeE5j7/rQwae61Zj4BSJVdbu14Q4vrOYwEgggulx4rqK/+BFG7G9XBAMiVBFN9lhTzFZxaeiLiAdCGKKwRp26LUPcasYTSs9lTBVk2ct0c75tIekYVl+uUCFnskJQvhLEe4SGsr5+iZZIP8jtT1ndkR4RTXQ9taJnTeINqaICccRl+d4Ok9bKHcpydfezKNjB+v4nlxkCv8MWlvw/xtN+sKmOSRjBV22X70JiY4oHDt8q+SSYsJNAIOKconYsgnGmfOxfd//0PsO8Y1grhyPrpQz/xkDI0ioiEL9KWDGjZ9fWqGP+2G/nInIQLc0pWywbMsnhhanQ0Ihhtaz9rrtl5SByX7M8CWJgiC1W2g3VvrXTsF7G+0u/L+ZLWEtgQ0uxOb9rd4NdbAHssqoYiDl2vojkiRwzmTqyDxYvuJVaeTOupto7jZsb2luIvFX84Br1rpke3JMPPvpkGoUXYPuzlYfTSWCJ7LeMTju7LjNr70fv//hHYv/4R2r3bQ==
 ```
-- **响应头（未脱敏）**：
+- **响应头**：
 ```http
 server: Tengine
 content-type: application/json; charset=utf-8
@@ -934,11 +934,11 @@ eagleid: 75959ba317982038815761027e
 #### #23 `id=839`  `POST https://api0-normal-hl.doubao.com/passport/dtrait/sinr/`
 
 - **时间**：`2026-12-25 21:04:52.434`（`T+24.78s`） | **状态**：`200` | **包体**：req=`2032 B`, res=`69 B` | **连接文件前缀**：`1798203874335383-370`
-- **完整 URL（未脱敏）**：
+- **完整 URL**：
 ```text
 https://api0-normal-hl.doubao.com/passport/dtrait/sinr/?is_dora_user=0&aid=482431&flow_build_job_id=1026699840&flow_process_name=Grace&ac=WIFI&app_name=nova_ai&doubao_update_version_code=16030045&os_version=16.1.1&iid=2319294798818352&update_version_code=16030045&app_version=16.3.0&version_name=16.3.0&screen_width=414.0&user_is_login=0&use_new_token_expire_rule=1&klink_egdi=AAJIctfuKz556wM4YXzpSBLXK38V-ZOvrZLpjs8M9Comi91nXXvcDVHa&app_version_in_dbact_sdk=16.3.0.45&doubao_account_sdk_version=0.0.2&flow_build_branch=release/261214&device_id=2319294798814256&device_brand=iPhone&resolution=828*1792&os_type=5&app_language=zh&flow_app_variant=doubao&system_language_detail=zh-CN&passport_support_flow=flow_ban,verify&tz_name=Asia/Shanghai&region=CN&pkg_type=release_version&dora_status=0&passport-sdk-version=5.19.0&ssmix=a&carrier=&mcc_mnc=&channel=App%20Store&flow_git_commit_id=cbebe980312827637edb9246c93c7ac90f08136d&install_id=2319294798818352&openudid=&disable_dynamic_renewal=0&carrier_region=&is_from_ttaccountsdk=1&screen_height=896.0&doubao_device_type=iPhone12,1&version_code=16.3.0&doubao_device_brand=iPhone&uid=&cellularProvider=App%20Store&device_type=iPhone12,1&build_number=16030045&enterprise_mode=0&device_platform=iphone&use-olympus-account=1&terminal_type=4&language=zh&flow_process_id=45427&doubao_device_platform=iphone&sim_region=&multi_login=1&identity_token_client_request=1&doubao_os_version=16.1.1&klink_egdi=AAJIctfuKz556wM4YXzpSBLXK38V-ZOvrZLpjs8M9Comi91nXXvcDVHa&doubao_os_version=16.1.1&build_number=16030045&mcc_mnc=&is_dora_user=0&flow_build_job_id=1026699840&region=CN&app_language=zh&flow_process_id=45427&user_is_login=0&doubao_update_version_code=16030045&uid=&dora_status=0&ttnet_heartbeat_interval=15&openudid=&cellularProvider=App%20Store&carrier_region=&flow_build_branch=release/261214&carrier=&pkg_type=release_version&flow_app_variant=doubao&language=zh&version_name=16.3.0&app_version=16.3.0&app_name=nova_ai&screen_height=896.0&system_language_detail=zh-CN&device_id=2319294798814256&flow_git_commit_id=cbebe980312827637edb9246c93c7ac90f08136d&version_code=16.3.0&update_version_code=16030045&device_type=iPhone12,1&channel=App%20Store&screen_width=414.0&device_brand=iPhone&os_version=16.1.1&tz_name=Asia/Shanghai&aid=482431&doubao_device_brand=iPhone&ttnet_timeout_millis=15000&doubao_device_platform=iphone&iid=2319294798818352&ac=WIFI&sim_region=&enterprise_mode=0&doubao_device_type=iPhone12,1&use-olympus-account=1&flow_process_name=Grace&device_platform=iphone
 ```
-- **请求头（未脱敏）**：
+- **请求头**：
 ```http
 host: api0-normal-hl.doubao.com
 content-length: 2032
@@ -977,7 +977,7 @@ x-khronos: 1798203891
 x-ladon: AAAAAA==
 x-medusa: 9mkua94iYaG6HCMozNyAR9EE4j2x+QECEibOYv9dLAG2HRnkYYvxCDKbT5FT918c1Si6K+k0F9f8dTLj12FfqWlJ6Vp+CvXCqzzP65cXG8Irv8TGdzqaxxW+WOys1PtKIAoWD/0KL2zmYocsco/Osxt7JZh4rUXnIWea0qwvvVrXW5pHB3CuML4g6qOryzUUOK0aRawhmu47r2CE6DbfNFoM0vauo7C3NmxlD4/Hq/ij7KTVNjF0APoqt/qwHho1YgA2PKi8A6es5/YFrxjq5R8/pvGyjr7hZAVQGJ8gazcuFQQZKias+5KC6hGyl0t/e8iOqyUIbsshCF/xalaDg+VsOW59PC6HTftvxUmKAtWN8X/ae0zh9l/kwqDZIHtNE+heDy4BMvKWol3ofRUk5EXqSt6n2Qxu+K3pedQgl18nLN0bYizCENk/Gw1sbwW9p/9tfym/YI1u+8ph7fEFwNZkgws+yJJblIFvaemCQefotbibfjy8sJYrbgKgv4OTM10k2L1ePG+Keg7JdmNwAe3LukPWncrNWvTDVC4R+K4qxGzxIHhWFtfzxP2n5ywnSUqzt3OVeB6xa4AuG+9/UXblS0DS7M9pLDOdMZypQpmew1N9gVn/hHoxKi0XG6UcqzcY//7niP/+54AjVQ==
 ```
-- **响应头（未脱敏）**：
+- **响应头**：
 ```http
 date: Fri, 25 Dec 2026 13:04:52 GMT
 content-type: application/json; charset=utf-8
@@ -995,11 +995,11 @@ x-tt-timestamp: 1798203892.792
 #### #25 `id=864`  `POST https://security.snssdk.com/api/byte/config/v5/`
 
 - **时间**：`2026-12-25 21:05:10.201`（`T+42.55s`） | **状态**：`200` | **包体**：req=`9 B`, res=`38 B` | **连接文件前缀**：`1798203910201152-404`
-- **完整 URL（未脱敏）**：
+- **完整 URL**：
 ```text
 https://security.snssdk.com/api/byte/config/v5/?is_dora_user=0&aid=482431&flow_build_job_id=1026699840&flow_process_name=Grace&ac=WIFI&app_name=com.bot.doubao&doubao_update_version_code=16030045&os_version=16.1.1&iid=2319294798818352&update_version_code=16030045&app_version=16.3.0&device_model=iPhone12%2C1&version_name=16.3.0&et=0&screen_width=414.0&user_is_login=0&klink_egdi=AAJIctfuKz556wM4YXzpSBLXK38V-ZOvrZLpjs8M9Comi91nXXvcDVHa&flow_build_branch=release%2F261214&device_id=2319294798814256&device_brand=iPhone&app_language=zh&flow_app_variant=doubao&system_language_detail=zh-CN&uvc=16030045&locale_identifier=zh_CN&tz_name=Asia%2FShanghai&region=CN&dora_status=0&pkg_type=release_version&country=CN&carrier=&mcc_mnc=&channel=App%20Store&flow_git_commit_id=cbebe980312827637edb9246c93c7ac90f08136d&openudid=&carrier_region=&screen_height=896.0&doubao_device_type=iPhone12%2C1&version_code=16030045&doubao_device_brand=iPhone&uid=&cellularProvider=App%20Store&dht=iPhone12%2C1&device_type=iPhone12%2C1&build_number=16030045&enterprise_mode=0&device_platform=iphone&use-olympus-account=1&language=zh-Hans-CN&flow_process_id=45427&doubao_device_platform=iphone&sim_region=&aa=Axe_6&doubao_os_version=16.1.1&webcast_app_id=482431&live_sdk_version=12010001&gamecp_sdk_version=3730&webcast_appid=482431&live_request_from_jsb=1&aid=482431&webcast_gps_access=2&ecom_sdk_version=45900&need_personal_recommend=1&webcast_language=zh&webcast_sdk_version=3731
 ```
-- **请求头（未脱敏）**：
+- **请求头**：
 ```http
 host: security.snssdk.com
 content-length: 9
@@ -1029,7 +1029,7 @@ x-khronos: 1798203909
 x-ladon: AAAAAA==
 x-medusa: AGouayghYaFMHyMoOt+ARycH4j1WawECsPbPnDExNwGGFhh4cPyZ1BhSUYR6tyEaWmM+rI11xZDWFM62sHa38RSu2TkuZmU265oXgjjgsbC25fB8Iar24yi74EvOnJBszBbjrwRXp5WItC4uQXLJJcRZzR5n+VJ4ZC5akeG7sfMihUmFbDnRVWh0LbvNuOY0oVnFyNcQyK3TwxxFDR8ra0fytuVO91LkbTXidKIz8hvqOfjGKkptFqL+zBDlTgx9Epdr/Y91J4/xPDjvMZf+OrLe8zU5VLYFP8ioX9bq8auwHGw/Kdiq37I1D8E171T41qFqHPaaEjcbgeOzK8x2YXGhcB1HMJoND6Y+1QB3XLVGxiKra8bY01Wqw2qj6OGrmzGhcV3Kifp3FhSUBNtNBTw5NF25GwKYQJosH17PK0vRLYlrJVCZ/hdFO59+nF7ncvat3TTvF8LkruRXTPlwVNcHU9tEwZ15mh2zpSDpJQoTgiooIQkpzjFjk6Ds5+7zeqdtHBtMoMhAMZkowBh+nzDBt5bsL3u6uPpMdXN5XHz6yjCZWaoCW53eQ9Eoj8A1vFjY89OtbAzpt3HebZ9PuT/xFWBbdkl4B43aKoT7rjE49HEhRY3yrVDpZRwb78++vMNU//3P0f/9z9lGag==
 ```
-- **响应头（未脱敏）**：
+- **响应头**：
 ```http
 server: Tengine
 content-type: text/plain; charset=utf-8
@@ -1053,11 +1053,11 @@ eagleid: 75959b9e17982039114825789e
 #### #26 `id=869`  `POST https://api0-normal-hl.doubao.com/location/info/`
 
 - **时间**：`2026-12-25 21:05:10.247`（`T+42.59s`） | **状态**：`200` | **包体**：req=`810 B`, res=`211 B` | **连接文件前缀**：`1798203874335383-370`
-- **完整 URL（未脱敏）**：
+- **完整 URL**：
 ```text
 https://api0-normal-hl.doubao.com/location/info/?app_id=482431&sdk_version=2.20.6&device_type=iPhone12,1&use-olympus-account=1&doubao_update_version_code=16030045&iid=2319294798818352&sim_region=&build_number=16030045&doubao_device_type=iPhone12,1&app_name=nova_ai&language=zh&cellularProvider=App%20Store&doubao_os_version=16.1.1&screen_width=414.0&klink_egdi=AAJIctfuKz556wM4YXzpSBLXK38V-ZOvrZLpjs8M9Comi91nXXvcDVHa&version_name=16.3.0&flow_app_variant=doubao&doubao_device_platform=iphone&flow_git_commit_id=cbebe980312827637edb9246c93c7ac90f08136d&flow_build_job_id=1026699840&flow_process_name=Grace&openudid=&channel=App%20Store&carrier=&app_language=zh&os_version=16.1.1&ac=WIFI&screen_height=896.0&ttnet_timeout_millis=15000&user_is_login=0&doubao_device_brand=iPhone&flow_process_id=45427&system_language_detail=zh-CN&ttnet_heartbeat_interval=15&device_id=2319294798814256&uid=&app_version=16.3.0&region=CN&dora_status=0&carrier_region=&flow_build_branch=release/261214&version_code=16.3.0&is_dora_user=0&device_brand=iPhone&device_platform=iphone&aid=482431&pkg_type=release_version&mcc_mnc=&update_version_code=16030045&enterprise_mode=0&tz_name=Asia/Shanghai
 ```
-- **请求头（未脱敏）**：
+- **请求头**：
 ```http
 host: api0-normal-hl.doubao.com
 content-length: 810
@@ -1092,7 +1092,7 @@ x-khronos: 1798203909
 x-ladon: AAAAAA==
 x-medusa: AGouayghYaFMHyMoOt+ARycH4j02QQECSvTPPFYcBgGOFBgq74TuS8mt+UGMRoz6Ei26W5nUgxJVHQk5LpE8Av9zWgL0jCa/Nix1F4mXC4a6DHZ1/f3uor9bIjOZqC4OoisqfXHH6WoEa6xQFCJpyoLAx9q6ii/gUDu2EXAGOxmY6EnUWpWvhNZ77qB7FT5XERHqPQ6QRh3/3bc4nP+ojZGKJlqMAP9e6s7LKdJOfKIVVGj11LRzlKexO7VUs4+O64u/RrSC/DcJ+9Ufo6J05bODRdG8UleczKVXg02VD1qwJ6ck1qC5obEFiuE2ZtxIler7TSYPTw5AXmLkuprpS2DXEW9rKRTRHsH00phY3g/FtmzfGvXIjkq8c3Y9GFNqr9Lxi613UQy3lRQryhz3dwp5JOFO9jEdjT77J02a3/pklitS2Aq/L0Y8PN9tNczaXqgcxifMUfvE7xmtxLd1lhzmHSQeF0NpYFetPCEUpd6igte8EXxvIjRUByFQGGsA1/1pboColUUq4I4VDeLmZhvIOSUdr+xPy5NrqMLUzoZZeZGeMKpXIN5DsLeSckuB80LTd9/vnotWFoDS5/PFSvNme3ie9uD8kSVV3XB1ZsLNe61P1j2CDljD+0/oSlVE5qfq//zXsv/817plKw==
 ```
-- **响应头（未脱敏）**：
+- **响应头**：
 ```http
 date: Fri, 25 Dec 2026 13:05:10 GMT
 content-type: application/json; charset=utf-8
@@ -1114,11 +1114,11 @@ content-encoding: gzip
 #### #27 `id=872`  `POST https://keyhub.zijieapi.com/handshake`
 
 - **时间**：`2026-12-25 21:05:10.602`（`T+42.95s`） | **状态**：`200` | **包体**：req=`272 B`, res=`1042 B` | **连接文件前缀**：`1798203910602156-406`
-- **完整 URL（未脱敏）**：
+- **完整 URL**：
 ```text
 https://keyhub.zijieapi.com/handshake
 ```
-- **请求头（未脱敏）**：
+- **请求头**：
 ```http
 host: keyhub.zijieapi.com
 content-length: 272
@@ -1136,7 +1136,7 @@ cookie: ttreq=1$367efd3143c7a7497f1c28b319da6e96bdb7f6e4
 cookie: odin_tt=ed433f8947912c625f191da1a74a9adab788ccfd2eab4e315e8b442d1083354f245abf18f118e3b9b83df4fef084dc992a72225f2315b20abcfcc3d59594767bb87f4ce525ae235daa4f75d4c919ebe4
 x-neptune: -8|50:51:59:10:11:30:40:47:49:39:12:19:17
 ```
-- **响应头（未脱敏）**：
+- **响应头**：
 ```http
 server: Tengine
 content-type: application/json
@@ -1161,11 +1161,11 @@ eagleid: 6f01a82c17982039118584923e
 #### #28 `id=874`  `CONNECT https://register.appattest.apple.com/`
 
 - **时间**：`2026-12-25 21:05:11.231`（`T+43.58s`） | **状态**：`200` | **包体**：req=`0 B`, res=`0 B` | **连接文件前缀**：`1798203911231088-407`
-- **完整 URL（未脱敏）**：
+- **完整 URL**：
 ```text
 https://register.appattest.apple.com/
 ```
-- **请求头（未脱敏）**：
+- **请求头**：
 ```http
 Host: register.appattest.apple.com
 Proxy-Connection: keep-alive
@@ -1175,11 +1175,11 @@ Connection: keep-alive
 #### #31 `id=878`  `CONNECT https://register.appattest.apple.com/`
 
 - **时间**：`2026-12-25 21:05:13.693`（`T+46.04s`） | **状态**：`200` | **包体**：req=`0 B`, res=`0 B` | **连接文件前缀**：`1798203913693958-408`
-- **完整 URL（未脱敏）**：
+- **完整 URL**：
 ```text
 https://register.appattest.apple.com/
 ```
-- **请求头（未脱敏）**：
+- **请求头**：
 ```http
 Host: register.appattest.apple.com
 Proxy-Connection: keep-alive
@@ -1189,11 +1189,11 @@ Connection: keep-alive
 #### #33 `id=884`  `POST https://keyhub.zijieapi.com/handshake`
 
 - **时间**：`2026-12-25 21:05:28.111`（`T+60.46s`） | **状态**：`200` | **包体**：req=`272 B`, res=`1048 B` | **连接文件前缀**：`1798203910602156-406`
-- **完整 URL（未脱敏）**：
+- **完整 URL**：
 ```text
 https://keyhub.zijieapi.com/handshake
 ```
-- **请求头（未脱敏）**：
+- **请求头**：
 ```http
 host: keyhub.zijieapi.com
 content-length: 272
@@ -1211,7 +1211,7 @@ cookie: ttreq=1$367efd3143c7a7497f1c28b319da6e96bdb7f6e4
 cookie: odin_tt=ed433f8947912c625f191da1a74a9adab788ccfd2eab4e315e8b442d1083354f245abf18f118e3b9b83df4fef084dc992a72225f2315b20abcfcc3d59594767bb87f4ce525ae235daa4f75d4c919ebe4
 x-neptune: -8|50:51:59:10:11:30:40:47:49:39:12:19:17
 ```
-- **响应头（未脱敏）**：
+- **响应头**：
 ```http
 server: Tengine
 content-type: application/json
@@ -1236,11 +1236,11 @@ eagleid: 6f01a82c17982039283734542e
 #### #34 `id=902`  `POST https://api0-normal-hl.doubao.com/biz/onboarding/is_hit_risk_word`
 
 - **时间**：`2026-12-25 21:05:29.267`（`T+61.61s`） | **状态**：`200` | **包体**：req=`1908 B`, res=`711 B` | **连接文件前缀**：`1798203874335383-370`
-- **完整 URL（未脱敏）**：
+- **完整 URL**：
 ```text
 https://api0-normal-hl.doubao.com/biz/onboarding/is_hit_risk_word?device_type=iPhone12,1&language=zh&device_platform=iphone&screen_height=896.0&doubao_os_version=16.1.1&os_version=16.1.1&is_dora_user=0&region=CN&app_language=zh&flow_git_commit_id=cbebe980312827637edb9246c93c7ac90f08136d&carrier=&enterprise_mode=0&ttnet_heartbeat_interval=15&doubao_device_brand=iPhone&pkg_type=release_version&screen_width=414.0&device_brand=iPhone&klink_egdi=AAJIctfuKz556wM4YXzpSBLXK38V-ZOvrZLpjs8M9Comi91nXXvcDVHa&device_id=2319294798814256&build_number=16030045&app_version=16.3.0&doubao_device_platform=iphone&uid=&flow_build_branch=release/261214&dora_status=0&use-olympus-account=1&carrier_region=&app_name=nova_ai&flow_process_name=Grace&iid=2319294798818352&mcc_mnc=&openudid=&system_language_detail=zh-CN&flow_app_variant=doubao&aid=482431&doubao_device_type=iPhone12,1&cellularProvider=App%20Store&flow_process_id=45427&version_code=16.3.0&ac=WIFI&channel=App%20Store&sim_region=&flow_build_job_id=1026699840&update_version_code=16030045&doubao_update_version_code=16030045&version_name=16.3.0&ttnet_timeout_millis=15000&user_is_login=0&tz_name=Asia/Shanghai
 ```
-- **请求头（未脱敏）**：
+- **请求头**：
 ```http
 host: api0-normal-hl.doubao.com
 content-length: 1908
@@ -1281,7 +1281,7 @@ x-khronos: 1798203928
 x-ladon: AAAAAA==
 x-medusa: HWouazUhYaFRHyMoJ9+ARzoH4j3CBAECZIHOF5DZFRFcFBniGqq6M7H7K7OpiiOwe0yZuLvsIC4CCyMmvmH2sQzGyg0YfjjXtAEQKRDiD2+HGfJ20VH1DytMSySfP6MWV9iKNf0IkYNqGp2Ctfl4tA6XxRM+seiMIOk8hDyc5E8t//h/WF2ZDckMdHy4GVHJUn2DX/iDQGXDnhurEQm6vY9xGTH/wHQ9P5Mm57//hY6Bk+wtQ5xA5BwGFVrCKJ9EubYkdY9wL66aeUgmwz2jVvdShjljbOt1I/8ubwLj8w5FCRTkyjLeMKClfaicmuB+SxHDfHAkudpP2GVaEZ+PO5BypGki9Jq8vb9jvic9b7Hyv67bL/Uk4w/lumNwkm4vIbPhxpdUNO6xKvL/MJ+eiVeF5Uio+51c2renTvqKYzp84ev1T/ztLcwkl7dTn5Tj/kCl+OjkUN61Pvo2dvTmPLQyLXUY1kNOjcUrJ45U+cI1K1GX9XvQz/YQOQkE0hAe7/FWKi+C4LFmX0VpXq6O453WqqbLQAt6NkG8jO1fBivU1LeQdD7ZXmOudUsMTWtemlcDPPDjYEYuTAaWyZAw+seG1ynJmJGKw7/cyuR7LrjLcFnzEUNksM4cNya5OAHANHM4//hHa//4R2P3ZA==
 ```
-- **响应头（未脱敏）**：
+- **响应头**：
 ```http
 date: Fri, 25 Dec 2026 13:05:29 GMT
 content-type: application/json
@@ -1302,11 +1302,11 @@ content-encoding: gzip
 #### #35 `id=1000`  `POST https://security.snssdk.com/api/byte/config/v5/`
 
 - **时间**：`2026-12-25 21:06:04.604`（`T+96.95s`） | **状态**：`None` | **包体**：req=`9 B`, res=`0 B` | **连接文件前缀**：`1798203910201152-404`
-- **完整 URL（未脱敏）**：
+- **完整 URL**：
 ```text
 https://security.snssdk.com/api/byte/config/v5/?is_dora_user=0&aid=482431&flow_build_job_id=1026699840&flow_process_name=Grace&ac=WIFI&app_name=com.bot.doubao&doubao_update_version_code=16030045&os_version=16.1.1&iid=2319294798818352&update_version_code=16030045&app_version=16.3.0&device_model=iPhone12%2C1&version_name=16.3.0&et=0&screen_width=414.0&user_is_login=0&klink_egdi=AAJIctfuKz556wM4YXzpSBLXK38V-ZOvrZLpjs8M9Comi91nXXvcDVHa&flow_build_branch=release%2F261214&device_id=2319294798814256&device_brand=iPhone&app_language=zh&flow_app_variant=doubao&system_language_detail=zh-CN&uvc=16030045&locale_identifier=zh_CN&tz_name=Asia%2FShanghai&region=CN&pkg_type=release_version&dora_status=0&country=CN&carrier=&mcc_mnc=&channel=App%20Store&flow_git_commit_id=cbebe980312827637edb9246c93c7ac90f08136d&openudid=&carrier_region=&screen_height=896.0&doubao_device_type=iPhone12%2C1&version_code=16030045&doubao_device_brand=iPhone&uid=&cellularProvider=App%20Store&dht=iPhone12%2C1&device_type=iPhone12%2C1&build_number=16030045&enterprise_mode=0&device_platform=iphone&use-olympus-account=1&language=zh-Hans-CN&flow_process_id=45427&doubao_device_platform=iphone&sim_region=&aa=Axe_6&doubao_os_version=16.1.1&webcast_app_id=482431&webcast_appid=482431&aid=482431&live_request_from_jsb=1&webcast_sdk_version=3731&webcast_language=zh&webcast_gps_access=2&gamecp_sdk_version=3730&need_personal_recommend=1&live_sdk_version=12010001&ecom_sdk_version=45900
 ```
-- **请求头（未脱敏）**：
+- **请求头**：
 ```http
 host: security.snssdk.com
 content-length: 9
@@ -1340,11 +1340,11 @@ x-medusa: PmouaxYhYaFyHyMoBN+ARxkH4j24igECVAHP30hoXAF1HhgQ39OUZuS07a9BIr/y9tDKMr
 #### #37 `id=1004`  `POST https://api0-normal-hl.doubao.com/location/info/`
 
 - **时间**：`2026-12-25 21:06:04.673`（`T+97.02s`） | **状态**：`200` | **包体**：req=`810 B`, res=`211 B` | **连接文件前缀**：`1798203874335383-370`
-- **完整 URL（未脱敏）**：
+- **完整 URL**：
 ```text
 https://api0-normal-hl.doubao.com/location/info/?app_id=482431&sdk_version=2.20.6&ttnet_heartbeat_interval=15&doubao_device_brand=iPhone&use-olympus-account=1&tz_name=Asia/Shanghai&sim_region=&flow_process_name=Grace&build_number=16030045&device_id=2319294798814256&aid=482431&screen_width=414.0&version_code=16.3.0&channel=App%20Store&system_language_detail=zh-CN&flow_process_id=45427&flow_app_variant=doubao&user_is_login=0&app_name=nova_ai&doubao_device_type=iPhone12,1&is_dora_user=0&carrier_region=&app_language=zh&region=CN&cellularProvider=App%20Store&version_name=16.3.0&flow_git_commit_id=cbebe980312827637edb9246c93c7ac90f08136d&device_type=iPhone12,1&update_version_code=16030045&app_version=16.3.0&device_brand=iPhone&screen_height=896.0&device_platform=iphone&openudid=&os_version=16.1.1&doubao_os_version=16.1.1&uid=&doubao_update_version_code=16030045&enterprise_mode=0&dora_status=0&language=zh&flow_build_branch=release/261214&iid=2319294798818352&flow_build_job_id=1026699840&carrier=&klink_egdi=AAJIctfuKz556wM4YXzpSBLXK38V-ZOvrZLpjs8M9Comi91nXXvcDVHa&ttnet_timeout_millis=15000&ac=WIFI&pkg_type=release_version&mcc_mnc=&doubao_device_platform=iphone
 ```
-- **请求头（未脱敏）**：
+- **请求头**：
 ```http
 host: api0-normal-hl.doubao.com
 content-length: 810
@@ -1379,7 +1379,7 @@ x-khronos: 1798203963
 x-ladon: AAAAAA==
 x-medusa: PmouaxYhYaFyHyMoBN+ARxkH4j2LPwEC3rHO3tT/VRFyHhlTQqP8/8MAgxRSmuoxaj0eaJFDl/5heqN3VNbdW8BPClaZXOo1SqwQkoQDq6Tzd8p5BnyRC0Lq03LWfecC4WRZ7LHoNrXMiC+vDSKtp/KqNuZhCWMHfjv2ObK1LrvjWcq9queVKkLtTiFTHh79mIKEBpGLZdGoG0T6l1baaYVQHkjWxKgoZA2ThjKUDTf2ryd8NCeiHwaR3NvzfgkaPC089VknH9EwaKND/03jtUpBy2y/wH0dPpP2MnscOBY7t7s9+JHvt3apEQGEQRWeWNqmDKPQThmRY/FhRlIbePlZrAju/JqkZmxN1riuKBayb85OoIiUcQObqwRITDE6YrNtUQGdewHrnhODiPGawMV2JoyVJgbOIlHn8Z9Dc3hHPnhUlV3RTd5DOxXfnjNR/fM4xtnbX7ovjNjSDT+hiF9EmE2/FYTBooeVzl+NffV2vPCsnZP30euvT7ow39hX6NeoxgWRrrqx7nzEakzbRnTj6d5uFNDrZ7U4eeNzw3YEanpCNkDqFnSk+ibqBxc7SmKuKGTBMbAAgxKyuBvA/mzzMqTIzlZwv1bjoB9jFFnTBFrZUJM79BSOh8EJcfB5v4LO//6fu//+n7MsaQ==
 ```
-- **响应头（未脱敏）**：
+- **响应头**：
 ```http
 date: Fri, 25 Dec 2026 13:06:05 GMT
 content-type: application/json; charset=utf-8
@@ -1401,11 +1401,11 @@ content-encoding: gzip
 #### #38 `id=1012`  `CONNECT https://register.appattest.apple.com/`
 
 - **时间**：`2026-12-25 21:06:05.476`（`T+97.82s`） | **状态**：`200` | **包体**：req=`0 B`, res=`0 B` | **连接文件前缀**：`1798203965476682-421`
-- **完整 URL（未脱敏）**：
+- **完整 URL**：
 ```text
 https://register.appattest.apple.com/
 ```
-- **请求头（未脱敏）**：
+- **请求头**：
 ```http
 Host: register.appattest.apple.com
 Proxy-Connection: keep-alive
@@ -1415,11 +1415,11 @@ Connection: keep-alive
 #### #39 `id=1021`  `POST https://keyhub.zijieapi.com/handshake`
 
 - **时间**：`2026-12-25 21:06:08.394`（`T+100.74s`） | **状态**：`None` | **包体**：req=`272 B`, res=`0 B` | **连接文件前缀**：`1798203910602156-406`
-- **完整 URL（未脱敏）**：
+- **完整 URL**：
 ```text
 https://keyhub.zijieapi.com/handshake
 ```
-- **请求头（未脱敏）**：
+- **请求头**：
 ```http
 host: keyhub.zijieapi.com
 content-length: 272
@@ -1441,11 +1441,11 @@ x-neptune: -8|50:51:59:10:11:30:40:47:49:39:12:19:17
 #### #40 `id=1022` 【目标对话接口】 `POST https://api0-normal-hl.doubao.com/chat/completion`
 
 - **时间**：`2026-12-25 21:06:08.394`（`T+100.74s`） | **状态**：`200` | **包体**：req=`4730 B`, res=`9406 B` | **连接文件前缀**：`1798203874335383-370`
-- **完整 URL（未脱敏）**：
+- **完整 URL**：
 ```text
 https://api0-normal-hl.doubao.com/chat/completion?build_number=16030045&enterprise_mode=0&cellularProvider=App%20Store&carrier_region=&version_code=16.3.0&device_platform=iphone&uid=&flow_build_job_id=1026699840&pkg_type=release_version&device_brand=iPhone&flow_git_commit_id=cbebe980312827637edb9246c93c7ac90f08136d&flow_process_name=Grace&use-olympus-account=1&carrier=&sim_region=&user_is_login=0&flow_process_id=45427&doubao_device_type=iPhone12,1&tz_name=Asia/Shanghai&dora_status=0&version_name=16.3.0&flow_app_variant=doubao&region=CN&is_dora_user=0&channel=App%20Store&openudid=&mcc_mnc=&device_id=2319294798814256&klink_egdi=AAJIctfuKz556wM4YXzpSBLXK38V-ZOvrZLpjs8M9Comi91nXXvcDVHa&device_type=iPhone12,1&ac=WIFI&screen_width=414.0&system_language_detail=zh-CN&iid=2319294798818352&doubao_device_brand=iPhone&flow_build_branch=release/261214&app_name=nova_ai&doubao_device_platform=iphone&update_version_code=16030045&aid=482431&language=zh&os_version=16.1.1&doubao_os_version=16.1.1&app_language=zh&app_version=16.3.0&doubao_update_version_code=16030045&screen_height=896.0&is_retry=0&flow_im_arch=v2&flow_build_job_id=1026699840&app_version=16.3.0&use-olympus-account=1&ac=WIFI&flow_build_branch=release/261214&iid=2319294798818352&uid=&is_dora_user=0&doubao_update_version_code=16030045&flow_git_commit_id=cbebe980312827637edb9246c93c7ac90f08136d&ttnet_timeout_millis=15000&doubao_os_version=16.1.1&tz_name=Asia/Shanghai&carrier_region=&flow_process_id=45427&sim_region=&user_is_login=0&flow_process_name=Grace&screen_height=896.0&carrier=&device_platform=iphone&language=zh&cellularProvider=App%20Store&device_brand=iPhone&doubao_device_type=iPhone12,1&channel=App%20Store&flow_app_variant=doubao&os_version=16.1.1&version_code=16.3.0&doubao_device_brand=iPhone&version_name=16.3.0&klink_egdi=AAJIctfuKz556wM4YXzpSBLXK38V-ZOvrZLpjs8M9Comi91nXXvcDVHa&build_number=16030045&enterprise_mode=0&openudid=&device_type=iPhone12,1&screen_width=414.0&app_name=nova_ai&dora_status=0&mcc_mnc=&update_version_code=16030045&pkg_type=release_version&app_language=zh&region=CN&device_id=2319294798814256&system_language_detail=zh-CN&ttnet_heartbeat_interval=15&doubao_device_platform=iphone&aid=482431
 ```
-- **请求头（未脱敏）**：
+- **请求头**：
 ```http
 host: api0-normal-hl.doubao.com
 content-length: 4730
@@ -1492,7 +1492,7 @@ x-khronos: 1798203967
 x-ladon: AAAAAA==
 x-medusa: OmouaxIhYaF2HyMoAN+ARx0H4j07lQECl8/Pk11NbQFsHRmnO4cOJ5p7f1wWfHgPQOHcZJgdvSjsZfdQN29tSNKOTJ46SCOs1aVIJML5nQLYXbx/XkRJUgwdWwuiptlNln92drwQp4yiBY/kqvTCzKONrjI117ZYHx0xiX3/sSZrKMFU4Bn9xb3aJCOzbpVFGveni6ekXYVdj5IEuBCa9L8mVTHSGn5NJ8rKqjCJMYSiW3Ud1IlfJg5SJnb7fRIan2SzBvLkjb6RmyNIkbjYqzzsBm+RPRavbwvsYxRpBIjNQPOFx1/BCmaaDAq1YOoMEJ2ujh08dY3OsnMzsez4ia2A4z4lyShn6p2esZDODEneS52EqPQZ/eg58K2WWXkdQBK7whVgg/mnyDz+41S7SmD5UnF4eoLo7RFl/ZWbLy/oGHbRDRofpRp3NyjT+BCNcpqiDLWPU1sk7OWvYUGJX0RUPIFk2hGQ5byMlazQ9MfKlspOxbJEqdAqHDxuF8oRd9CyTyHQg/1u9G0iAEsAbcyRhd5NSfqV+4UGME+wyoaksG6/Ky7Auh9Hqhjg4x+Tk9rTPokETpJ6C4Ji5KYe8GaaHhM1kwIQHkfTReOAEkgdYveEh+gQO/dvvoCrVWjyGFwe//o/U//6P1u4EQ==
 ```
-- **响应头（未脱敏）**：
+- **响应头**：
 ```http
 date: Fri, 25 Dec 2026 13:06:08 GMT
 content-type: text/event-stream
@@ -1514,11 +1514,11 @@ x-tt-e-p: oGinHxLM5JVULk66
 #### #41 `id=1020`  `CONNECT https://register.appattest.apple.com/`
 
 - **时间**：`2026-12-25 21:06:08.420`（`T+100.77s`） | **状态**：`200` | **包体**：req=`0 B`, res=`0 B` | **连接文件前缀**：`1798203968420011-423`
-- **完整 URL（未脱敏）**：
+- **完整 URL**：
 ```text
 https://register.appattest.apple.com/
 ```
-- **请求头（未脱敏）**：
+- **请求头**：
 ```http
 Host: register.appattest.apple.com
 Proxy-Connection: keep-alive
@@ -1528,11 +1528,11 @@ Connection: keep-alive
 #### #42 `id=1025` 【对话后补发】 `POST https://keyhub.zijieapi.com/handshake`
 
 - **时间**：`2026-12-25 21:06:08.780`（`T+101.13s`） | **状态**：`200` | **包体**：req=`272 B`, res=`1042 B` | **连接文件前缀**：`1798203968780657-424`
-- **完整 URL（未脱敏）**：
+- **完整 URL**：
 ```text
 https://keyhub.zijieapi.com/handshake
 ```
-- **请求头（未脱敏）**：
+- **请求头**：
 ```http
 host: keyhub.zijieapi.com
 content-length: 272
@@ -1550,7 +1550,7 @@ cookie: ttreq=1$367efd3143c7a7497f1c28b319da6e96bdb7f6e4
 cookie: odin_tt=ed433f8947912c625f191da1a74a9adab788ccfd2eab4e315e8b442d1083354f245abf18f118e3b9b83df4fef084dc992a72225f2315b20abcfcc3d59594767bb87f4ce525ae235daa4f75d4c919ebe4
 x-neptune: -8|50:51:59:10:11:30:40:47:49:39:12:19:17
 ```
-- **响应头（未脱敏）**：
+- **响应头**：
 ```http
 server: Tengine
 content-type: application/json
@@ -1575,11 +1575,11 @@ eagleid: 27b9f63a17982039695282231e
 #### #43 `id=1053` 【对话后补发】 `POST https://security.snssdk.com/api/byte/config/v5/`
 
 - **时间**：`2026-12-25 21:06:14.605`（`T+106.95s`） | **状态**：`200` | **包体**：req=`9 B`, res=`38 B` | **连接文件前缀**：`1798203974605030-425`
-- **完整 URL（未脱敏）**：
+- **完整 URL**：
 ```text
 https://security.snssdk.com/api/byte/config/v5/?is_dora_user=0&aid=482431&flow_build_job_id=1026699840&flow_process_name=Grace&ac=WIFI&app_name=com.bot.doubao&doubao_update_version_code=16030045&os_version=16.1.1&iid=2319294798818352&update_version_code=16030045&app_version=16.3.0&device_model=iPhone12%2C1&version_name=16.3.0&et=0&screen_width=414.0&user_is_login=0&klink_egdi=AAJIctfuKz556wM4YXzpSBLXK38V-ZOvrZLpjs8M9Comi91nXXvcDVHa&flow_build_branch=release%2F261214&device_id=2319294798814256&device_brand=iPhone&app_language=zh&flow_app_variant=doubao&system_language_detail=zh-CN&uvc=16030045&locale_identifier=zh_CN&tz_name=Asia%2FShanghai&region=CN&pkg_type=release_version&dora_status=0&country=CN&carrier=&mcc_mnc=&channel=App%20Store&flow_git_commit_id=cbebe980312827637edb9246c93c7ac90f08136d&openudid=&carrier_region=&screen_height=896.0&doubao_device_type=iPhone12%2C1&version_code=16030045&doubao_device_brand=iPhone&uid=&cellularProvider=App%20Store&dht=iPhone12%2C1&device_type=iPhone12%2C1&build_number=16030045&enterprise_mode=0&device_platform=iphone&use-olympus-account=1&language=zh-Hans-CN&flow_process_id=45427&doubao_device_platform=iphone&sim_region=&aa=Axe_6&doubao_os_version=16.1.1&webcast_app_id=482431&webcast_appid=482431&aid=482431&live_request_from_jsb=1&webcast_sdk_version=3731&webcast_language=zh&webcast_gps_access=2&gamecp_sdk_version=3730&need_personal_recommend=1&live_sdk_version=12010001&ecom_sdk_version=45900
 ```
-- **请求头（未脱敏）**：
+- **请求头**：
 ```http
 host: security.snssdk.com
 content-length: 9
@@ -1609,7 +1609,7 @@ x-khronos: 1798203963
 x-ladon: AAAAAA==
 x-medusa: PmouaxYhYaFyHyMoBN+ARxkH4j24igECVAHP30hoXAF1HhgQ39OUZuS07a9BIr/y9tDKMr8G3s1iYcYjNelscXXHThfLAVPuv3d1SGstopNCKIzHIocKs/QDNLaUs/1RiCkpWCBHE3GyPI2onKV6OAMY2phd7Zk6O7HTkSumKXjwhLzsPoRkt778JH/dqHjiQvNkPBqUdm0dY0CvXuuB1ldU+FvOQZ0FuCFEZsachKDl1dpmiUOQbXOi3i8UpSSsDt9S/E2G7PgnMUEUoV7pZrcXjeb6V4F35qmqy7tDHoIZZTdVuja8y8U40bljnjlNgudmGweFuOyL1A3CI105btXmQv2FeMP9aP1R7X/xf1VOI+eIKiqKjGYw+ZCucOkJYny7UcSLPSSp/r4ENszOGxf4Vkt5W9bJBa8IpWQcJGpkPXRhd781QS15Sh1J5HF62vOwVoK0MZMsXvlfgQrMWF+nzgOqcXN1+6FZx0fyiqwIdg669nWGtDWEfdHL+YxN0X3YtVnTYkdGgar7gw3QjYaJl0iSWK0//EbZbgQveqnaBr6AXB56/ZOi/NicOJcs9QL3YPM6BkM+sokE0K3c/RZB96I+ByZVsrcae6Jbs0vuAeove/c1MrfN1HjuGQGv5jyR//rnO//65zOjYg==
 ```
-- **响应头（未脱敏）**：
+- **响应头**：
 ```http
 server: Tengine
 content-type: text/plain; charset=utf-8
@@ -1636,18 +1636,18 @@ eagleid: 27aeba2f17982039757158425e
 
 > 实测方式：在 `10.10.10.2:28191` 新建空白 Crane 容器，通过 Frida 17 spawn `com.bot.doubao` 连续观测 30s（测完已切回原容器并删除临时容器）。
 
-| 探测 API / 类 | 调用次数 | 具体探测内容与返回值（未脱敏） |
+| 探测 API / 类 | 调用次数 | 具体探测内容与返回值 |
 |---|---:|---|
-| `NSFileManager - fileExistsAtPath:` | `118`（越狱/安装标记 `2`） | `/private/var/containers/Bundle/Application/1C6BA848-252C-4122-BB56-D5612AEC4F9B/_TrollStore` → `ret=0`（2 次） |
-| `sysctl`（反调试 MIB `1.14.1.<pid>`） | `6` | `CTL_KERN.KERN_PROC.KERN_PROC_PID` 查询当前进程 `kinfo_proc`（`P_TRACED` 反调试检测） |
+| `NSFileManager - fileExistsAtPath:` | `118`（安装标记 `2`） | `/private/var/containers/Bundle/Application/1C6BA848-252C-4122-BB56-D5612AEC4F9B/_TrollStore` → `ret=0`（2 次） |
+| `sysctl`（MIB `1.14.1.<pid>`） | `6` | `CTL_KERN.KERN_PROC.KERN_PROC_PID` 查询当前进程 `kinfo_proc`（`P_TRACED` 状态读取） |
 | `sysctl`（硬件/内核 MIB） | `379` | `6.3` (`HW_NCPU`, 369)、`6.1` (`HW_MACHINE`, 2)、`6.25` (`HW_MEMSIZE`, 1)、`1.1`/`1.2`/`1.4`/`1.10`/`1.29`（内核类型/版本/主机名/osversion，共 7） |
 | `sysctlbyname` | `30` | `hw.machine`(11)、`kern.osversion`(4)、`kern.osproductversion`(3)、`hw.ncpu`(3)、`security.mac.sandbox.sentinel`(2)、`kern.secure_kernel`(1)、`hw.optional.arm.FEAT_SHA512`(1)、`hw.cpufamily`(1)、`hw.cputype`(1)、`hw.cpusubtype`(1)、`hw.memsize`(1)、`hw.logicalcpu_max`(1)、`hw.physicalcpu_max`(1)、`hw.product`(1) |
-| `SecItemCopyMatching` | `18` | 读取 Keychain 持久化设备标识与安全凭据 |
+| `SecItemCopyMatching` | `18` | 读取 Keychain 持久化设备标识与凭据 |
 | `UIApplication - canOpenURL:` | `6` | `x-feishu://`(2, `ret=0`)、`x-lark://`(2, `ret=0`)、`lark://`(2, `ret=0`) |
 | `fork` / `ptrace` / `CFNetworkCopySystemProxySettings` | `0` | 隐私弹窗同意前未触发 |
 | `MSManagerML` / `BDInstallDtraitBizUtil` / `BDInstallGFManager` / `DCAppAttestService` / `DCDevice` | `0` | 隐私弹窗同意前未初始化，点击同意后才触发第 1~3 节的全部网络与硬件检测 |
 
-### 4.1 进程内发现的主要安全风控类（共 90 个）
+### 4.1 进程内发现的相关 SDK 类（共 90 个）
 
 ```text
 BDTicketGuard, TTAccountTicketGuardTokenConfig, TTAccountTicketGuardSettings,
@@ -1755,8 +1755,8 @@ BDTuringDeviceHelper, BDTuringNoCaptchaService, BDTuringLiveDetect, BDTuringSlid
 
 1. **`x-gorgon` `0800` 与 `x-medusa` 尾部 `w1 ^ w2 == 0x08` 根因定案（`Grace 16.0.0` / `16.3.0` 同源反汇编）**：
    - 核对本地 `Grace 16.0.0` 与 `豆包-16.3.0.ipa` 内 `Grace`：两版内嵌的 MetaSec SDK 均为 `v04.10.05-ml-iOS`，逻辑指令完全一致（仅整体基址平移 `+0x1665000`，如 VMP 解释器 `0x1133f8e6c` → `0x114a5de6c`、`x-medusa` 常量表 `0x117c13680` → `0x118cbef40`）。
-   - `0x1133e7658` → `0x1133bdf74` 调用 `__dyld_get_image_header(0)`（stub `0x115ebba94`），遍历 `LC_ENCRYPTION_INFO_64`（`0x2c`）检查 `cryptid`（`+0x10`）；当 `cryptid == 0`（砸壳包）时在 `0x1133be058` 置位 `sec_flags` 的 **bit 3 (`0x08`)**，同步写入 `x-gorgon[4..5]`（小端 `0800`）与 `x-medusa[-10:-2]`（`w1 ^ w2 == 0x00000008`）。
-   - 多份抓包印证：App Store 原包 `16.0.0 HAR` 109/109 条恒为 `0000` / `0x00`；越狱机砸壳 `16.3.0`（`real_10_2_pass2.jsonl`）在 `/sdi/get_token` 完成后已有 53 条 `493B` 请求仍为 `0000`，直到后台线程执行完 `0x1133bdf74` 才在 `seq=114`（`/ri/report` 之前）永久翻为 `0800`。因此 `0800` 是砸壳检测位，并非「MetaSec 激活态」；本地 unidbg 产出 `0000` 反而与 App Store 原包一致。
+   - `0x1133e7658` → `0x1133bdf74` 调用 `__dyld_get_image_header(0)`（stub `0x115ebba94`），遍历 `LC_ENCRYPTION_INFO_64`（`0x2c`）检查 `cryptid`（`+0x10`）；当 `cryptid == 0` 时在 `0x1133be058` 置位 `sec_flags` 的 **bit 3 (`0x08`)**，同步写入 `x-gorgon[4..5]`（小端 `0800`）与 `x-medusa[-10:-2]`（`w1 ^ w2 == 0x00000008`）。
+   - 多份抓包印证：App Store 原包 `16.0.0 HAR` 109/109 条恒为 `0000` / `0x00`；`cryptid=0` 的 `16.3.0`（`real_10_2_pass2.jsonl`）在 `/sdi/get_token` 完成后已有 53 条 `493B` 请求仍为 `0000`，直到后台线程执行完 `0x1133bdf74` 才在 `seq=114`（`/ri/report` 之前）永久翻为 `0800`。因此 `0800` 是 `cryptid==0` 标记位，并非「MetaSec 激活态」；本地 unidbg 产出 `0000` 反而与 App Store 原包一致。
    - `x-medusa`（`493B`）外层帧对照：前 20B（5 组 `le32(khronos) ^ const`）、2B nonce、`01 02` 标志、中间 `459B`（由 MetaSec 第二套 VMP `0x1134fb4cc` 生成，实测 `UNIDBG_MS_DUMP_F4=1` 挂 `0x1133f5604` 跑 `GraceIpaEngineTest#testNativeMsManagerHeaders` 命中 0 次）、以及末 10B（`w1` 掩码 + `w2 = w1 ^ sec_flags` + 2B 校验字 `((~w1) << 5) >> 16`）在本地 unidbg 与真机间算法与长度完全一致。
 2. **首聊 `/chat/completion` 逐字段递归 diff（`16.0.0 HAR #15` / `16.3.0 id=1022 & seq=122` vs `scripts/doubao_chat_complete.py`）**：
    - **JSON Body**：在 `DOUBAO_CHAT_ONBOARDING_SCENE=1` 下，递归对比全部嵌套键与取值，除 5 个动态字段（`ext.create_time_ms`、`option.create_time_ms`、`block_id`、`local_message_id`、`unique_key`）外 **0 差异**；默认 `ONBOARDING=0` 仅 5 个场景值不同（`send_message_scene` / `source` / `recommend_from` / `is_douyin_installed` / `tts`），且 `ONBOARDING=1` 实测已排除。

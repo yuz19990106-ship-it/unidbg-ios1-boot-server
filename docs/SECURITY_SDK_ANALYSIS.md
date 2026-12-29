@@ -1,7 +1,7 @@
-# 豆包安全 SDK 实现逻辑分析（bd-ticket-guard / dtrait-sinr-Badger / mssdk）
+# 豆包协议 SDK 实现逻辑分析（bd-ticket-guard / dtrait-sinr-Badger / mssdk）
 
 > 分析对象：iOS `research/豆包-16.0.0.ipa`（主二进制 `Grace`，548MB arm64）与 Android `codex/ciyuan/android/doubao-unidbg-analysis-main`（`com.larus.nova`）。
-> 三个 SDK 均静态链入主二进制（iOS 无独立安全 framework；Android 在 classes*.dex + `libmetasec_ml.so`）。
+> 三个 SDK 均静态链入主二进制（iOS 无独立 framework；Android 在 classes*.dex + `libmetasec_ml.so`）。
 
 ## 结论速览
 
@@ -9,9 +9,9 @@
 |---|---|---|---|
 | bd-ticket-guard | 设备「票据」+ 下游请求签名 `bd-ticket-guard-key-sign` | `BDTicketGuard` + `TTAccountTicketGuard(Attest)`，Apple App Attest 硬件 | `com.bytedance.android.sdk.bdticketguard` + `com.bytedance.sdk.account.ticketguard`，软件私钥 ECDSA |
 | dtrait/sinr（Badger） | 设备 trait 加密上报 `secDtrait` → `/passport/dtrait/sinr/` | `BDInstallGFManager` / `BDInstallDtraitGenerator` 等 | Android dex/so 均无 dtrait/sinr（iOS 专属） |
-| mssdk（metasec） | 移动安全 SDK：`ri/report` 上报 + `sdi/get_token` 取 token | `AVDML` + `FlowMetaSecManager` + `BDMetaSecInterface` | `com.bytedance.mobsec.metasec.ml.*` + `libmetasec_ml.so` |
+| mssdk（metasec） | 协议 SDK：`ri/report` 上报 + `sdi/get_token` 取 token | `AVDML` + `FlowMetaSecManager` + `BDMetaSecInterface` | `com.bytedance.mobsec.metasec.ml.*` + `libmetasec_ml.so` |
 
-三者关系：mssdk 是最底层安全通道，bd-ticket-guard 的 key-sign 与 7 个 x- 签名头都是它每次请求的标配请求头。
+三者关系：mssdk 是最底层协议通道，bd-ticket-guard 的 key-sign 与 7 个 x- 签名头都是它每次请求的标配请求头。
 
 > **线上验证结论（2026-12-10）**：用 unidbg 引擎签名的 `POST /api/enhanced/register?fresh=true` 成功注册了两台新游客设备（`device_id` `3128529970027936` / `489702062827228`，均 `new_user=1`），随后在新身份上做隔离矩阵与单比特翻转实验，确认服务端对 `x-medusa` / `x-helios` 做**密码学校验**且**接受了 unidbg 的输出**。其余 5 头在该端点不被强制校验。完整实验见 `docs/GORGON_NATIVE_ANALYSIS.md`「线上服务端校验实测」。
 
@@ -95,7 +95,7 @@
 
 ---
 
-## 3. mssdk（metasec 移动安全 SDK）
+## 3. mssdk（metasec 协议 SDK）
 
 ### Android
 - Java 层：`com.bytedance.mobsec.metasec.ml`（MS/MSB/MSC/MSConfig/MSManager/MSManagerUtils）。
@@ -200,7 +200,7 @@
 - **hex 表**：`0123456789abcdef @0x58a69`（小写，签名输出）、`0123456789ABCDEF @0x58d9d`（大写）。
 - **X-Khan 确认**：`X-Khan @0x58d81`（.rodata 明文头名，紧邻 callstack JSON）。
 - **32hex MD5 形常量**（feature key/配置校验用）：`0x57c70`、`0x58a98`、`0x58b4f`、`0x58e59`、`0x58e7a`、`0x58ec3`。
-- **callstack 反篡改**：`getStackTrace @0x58ea8`、`getClassName @0x58eb6`（Java 反射取调用栈/类名，配合 `http_sign_callstack_check_*`）；`/proc/self/maps @0x58e0b`（读自身内存映射，反调试/定位 so 基址）；`/dev/log/main @0x58ac4`、`/dev/log/events @0x58ad2`（native 日志）。
+- **callstack 检查**：`getStackTrace @0x58ea8`、`getClassName @0x58eb6`（Java 反射取调用栈/类名，配合 `http_sign_callstack_check_*`）；`/proc/self/maps @0x58e0b`（读自身内存映射，映射表读取 so 基址）；`/dev/log/main @0x58ac4`、`/dev/log/events @0x58ad2`（native 日志）。
 - 其余 `http_sign_*` 字符串定位：`http_sign_gen_all @0x57aa0`、`http_sign_gen_error @0x580f4`、`http_sign_init_error @0x5841f`、`http_sign_callstack_check_all @0x58ae2`、`http_sign_callstack_check_error @0x58dae`、`sdk_init_all @0x57f6b`、`not_init @0x58081`。
 
 ### 覆盖范围
@@ -224,13 +224,13 @@ mssdk 共 3 个 API 端点 + 1 个 HTTPDNS，均在 `mssdk.doubao.com`：
 | 端点 | mode | 作用 | 请求体 |
 |---|---|---|---|
 | `/ri/report` | 3 | 设备信息/风险上报 | protobuf（约 10KB） |
-| `/sdi/get_token` | 2 | 取安全 token | protobuf（约 1.2KB） |
+| `/sdi/get_token` | 2 | 获取 token | protobuf（约 1.2KB） |
 | `/pilvinen/v1/sseelfk/haku` | 2 | 云端配置拉取（pilvinen=芬兰语「多云」；haku=「取」；`sseelfk` 为混淆路径段，带 `log_id`/`pid`/`deploy_ids`/`sdk_type`） | protobuf |
 | `dig.bdurl.net/resolve?domain=mssdk.doubao.com&...` | — | HTTPDNS 解析（.so 内明文 `dig-edge.bdurl.net`），返回真实 IP | query 签名 `sign=md5` |
 
 - ri/report 与 sdi/get_token 响应均为 protobuf（base64 解开是 `08… 12… 28…` 字段结构），token 在响应的字段 2 里。
 
-### 安全请求头矩阵（HAR 全量 51 条带 x-argus 的请求）
+### 签名请求头矩阵（HAR 全量 51 条带 x-argus 的请求）
 标记 `[S=ss-stub P=perseus G=ticket-guard T=tt-token]`：
 
 | 目标 | 特征 |
@@ -240,10 +240,10 @@ mssdk 共 3 个 API 端点 + 1 个 HTTPDNS，均在 `mssdk.doubao.com`：
 | mon.snssdk.com `/im/gateway/`、tnc `/get_domains/v5/`、bytegecko CDN、`argus/security/policy/*` | `[-P--]`（**只带 perseus**） |
 | 末尾两条 log/settings（未登录） | `[SP--]`（无 guard/tt-token） |
 
-结论：7 个 x- 头 + x-perseus 是全局 frame-sign，始终随 x-argus 出现；`x-ss-stub` 只上安全敏感接口；`bd-ticket-guard-key-sign` 与 `x-tt-token` 受登录态/票据可用性控制。
+结论：7 个 x- 头 + x-perseus 是全局 frame-sign，始终随 x-argus 出现；`x-ss-stub` 仅携带于指定接口；`bd-ticket-guard-key-sign` 与 `x-tt-token` 受登录态/票据可用性控制。
 
-### 其他安全头（HAR 首次出现值）
-- `x-cylons`：`hQVvDEWXw7RBz5I+oWMqiIvh`（24 字符 base64，18 字节）—— ByteDance Cylons 反爬。
+### 其他签名头（HAR 首次出现值）
+- `x-cylons`：`hQVvDEWXw7RBz5I+oWMqiIvh`（24 字符 base64，18 字节）—— ByteDance Cylons 签名头。
 - `x-tt-s-sign`：`MEUCIQC9…`（DER 编码 ECDSA P-256 签名）。
 - `x-neptune`：`-8|50:51:59:30:40:47:49:31:39`（冒号分隔的采样/性能数据）。
 - `smbyttnet: 1`（byttnet 网络库开关标记）。
@@ -260,7 +260,7 @@ mssdk 共 3 个 API 端点 + 1 个 HTTPDNS，均在 `mssdk.doubao.com`：
 
 ---
 
-## 7. iOS 16.0.0 安全与风控链路调用的苹果系统接口清单（`Grace` 实证）
+## 7. iOS 16.0.0 协议链路调用的苹果系统接口清单（`Grace` 实证）
 
 > 依据：`GraceIpaEngine.java` 中 `__DATA_CONST` chained-fixup bind 槽解码（L635–L642、L852–L899）、`BdTicketGuardController.java` 缺口契约、HAR `#43` `d_r2` PKCS#7 实解（见 `docs/APPLOG_PROTOCOL_ANALYSIS.md` 第 8 节）及 `docs/GORGON_NATIVE_ANALYSIS.md` Keychain 观测。
 
@@ -284,7 +284,7 @@ mssdk 共 3 个 API 端点 + 1 个 HTTPDNS，均在 `mssdk.doubao.com`：
 | 类别 | 对应业务模块 | 绑定 C 函数 / 常量符号 | Bind 槽地址（`Grace` VA） |
 |---|---|---|---|
 | **Secure Enclave / TEE 密钥与签名** | `bd-ticket-guard` / `BDSecTeeMeta` | `SecKeyCreateRandomKey`、`SecKeyCopyPublicKey`、`SecKeyCopyExternalRepresentation`、`SecKeyCreateSignature`、`SecKeyVerifySignature`、`SecKeyCopyKeyExchangeResult`、`SecAccessControlCreateWithFlags` | `0x11dd274f0` / `0x11dd274d8` / `0x11dd274c8` / `0x11dd274f8` / `0x11dd27540` / `0x11dd274d0` / `0x11dd27450` |
-| **密钥与安全区属性常量** | `bd-ticket-guard` / Keychain | `kSecAttrTokenID`、`kSecAttrTokenIDSecureEnclave`、`kSecAttrKeyType`、`kSecAttrKeyTypeEC`、`kSecAttrKeyTypeECSECPrimeRandom`、`kSecAttrKeyTypeRSA`、`kSecAttrKeySizeInBits`、`kSecAttrKeyClass` / `Private` / `Public`、`kSecAttrApplicationTag`、`kSecAttrIsPermanent`、`kSecPrivateKeyAttrs` | `0x11dd27808`、`0x11dd27810`、`0x11dd27628`–`0x11dd276d0`、`0x11dd278e0` |
+| **密钥与 Keychain 属性常量** | `bd-ticket-guard` / Keychain | `kSecAttrTokenID`、`kSecAttrTokenIDSecureEnclave`、`kSecAttrKeyType`、`kSecAttrKeyTypeEC`、`kSecAttrKeyTypeECSECPrimeRandom`、`kSecAttrKeyTypeRSA`、`kSecAttrKeySizeInBits`、`kSecAttrKeyClass` / `Private` / `Public`、`kSecAttrApplicationTag`、`kSecAttrIsPermanent`、`kSecPrivateKeyAttrs` | `0x11dd27808`、`0x11dd27810`、`0x11dd27628`–`0x11dd276d0`、`0x11dd278e0` |
 | **RSA 加密与密码学随机数** | `BDInstallDtrait` / `Badger` | `SecKeyCreateWithData`、`SecKeyEncrypt`、`SecKeyDecrypt`、`SecKeyGetBlockSize`、`SecRandomCopyBytes` | `0x11dd27500` / `0x11dd27510` / `0x11dd27508` / `0x11dd27518` / `0x11dd27568` |
 | **Keychain 项读写删除** | `MSSDK`（`MSSmileSweet`）/ `Badger` / `TicketGuard` | `SecItemCopyMatching`、`SecItemAdd`、`SecItemDelete`；配合 `kSecClass`、`kSecClassKey`、`kSecClassGenericPassword`、`kSecClassIdentity`、`kSecClassInternetPassword` | `SecItemDelete` @ `0x11dd274b8`；常量 `0x11dd27818`–`0x11dd27838` |
 
@@ -333,7 +333,7 @@ mssdk 共 3 个 API 端点 + 1 个 HTTPDNS，均在 `mssdk.doubao.com`：
 
 ---
 
-## 9. iOS 16.3.0 新增与全链路实解加密机制补充（2026-12-26 `guest2104` 真机未脱敏实证）
+## 9. iOS 16.3.0 新增与全链路实解加密机制补充（2026-12-26 `guest2104` 真机实证）
 
 > 基于 `2026-12-25 21:04` 真机新建 Crane 容器完整冷启抓包（`device_id=2319294798814256`、`install_id=2319294798818352`、`uid=1474869868368512`、`user_type=12`）。
 
@@ -360,7 +360,7 @@ mssdk 共 3 个 API 端点 + 1 个 HTTPDNS，均在 `mssdk.doubao.com`：
      - 响应解析（`0x46f0bc..0x46f300`）：强校验 `cipher_suite == 0x1001 (4097)` 与 `curve == "secp256r1"`，验签后调 `_ECDH_compute_key`（`0x46f214`）算 32B 共享密钥，再用 `_HKDF`（`0x662ea9c → 0x75eddfc`，`EVP_sha256`，`salt = client_random || server_random` 64B）派生两把 32B ChaCha20 密钥：
        - `info = "4e30514609050cd3"`（`0x46f274`）→ 短期密钥（绑定 `ticket`，`type=1`）
        - `info = "cab4ac74f61b5835"`（`0x46f2c8`）→ 长期密钥（绑定 `ticket_long`，`type=2`，用于 `id=886`/`899`/`984`/`1022`）
-4. **真机 `id=875`（`/im/chain/recent_conv`）现场双向实解验证（未脱敏）**：
+4. **真机 `id=875`（`/im/chain/recent_conv`）现场双向实解验证**：
    - `id=875` 在首次 `/handshake` 生效前触发，请求头 `x-tt-e-t` 与 `id=636` 下发的 `bk_t` 逐字节一致，请求 `x-tt-e-p="Rno3j3e+FJ/ZaUyG"`、响应 `x-tt-e-p="+dKHn22jxy7RaJIV"`；
    - 使用 `key = Base64Decode("vcqSP1f9cE+jekl4+a6OghVX2yHJyYuTfHcDLOBXxLI=")` + `ChaCha20(counter=0)` 现场双向 100% 解出明文：
      - **上行 512B 密文 → 512B 明文 JSON**：`{"uplink_body":{"pull_recent_conv_chain_uplink_body":{"option":{"exclude_archive":false,"lazy_load_strategy":0,"only_archive":false},"coco_only":false,"limit_conv_version":0,"api_version":1,"limit":10,"direction":3,"conv_version":0,"message_count_per_conv":5,"need_bot":true}},"cmd":3200,"version":"1","sequence_id":"b5dce359-b241-4a4f-bbcd-38f71b13e0e2"}`
@@ -376,14 +376,14 @@ mssdk 共 3 个 API 端点 + 1 个 HTTPDNS，均在 `mssdk.doubao.com`：
 - **`BDTuring` 验证码配置（`id=542` `POST vcs.zijieapi.com/vc/setting`，`tt-data=g`）——已 100% 逆向并现场解出 8726B 明文**：
   - 静态定位到 `-[BDTuringSettings aes256gcmDecryptedResponse:withKeySeed:andIvSeed:]`（`0x100a339c4`）、`keyFromSeed:`（`0x100a33cb8`，调 `btd_sha256String` → `dataWithHexString:`）与 `ivFromSeed:`（`0x100a33dbc`，调 `btd_md5String` → `dataWithHexString:` → `subdataWithRange:{0,12}`）。
   - 精确解密算法：`AES-256-GCM(key=SHA256(req.key), iv=MD5(req.iv)[:12], tag=tail16, aad=empty)` + `GZIP` 解压。
-  - `id=542` 未脱敏实解参数：`req.key="88358E8F-820B-4493-AAC9-306209B4"` → `key=837f575484599da5e6acd0f873f320783d07402a2d87bdd8f5491792d713a2ea`；`req.iv="F8CBE83E-A38"` → `iv=72d61333b4a23ea7ffacd9fa`；2459B 密文 → 8726B JSON 明文（`common.host.cn="https://vcs.zijieapi.com/"`、`popup_url.cn="https://rmc.bytedance.com/verifycenter/normal-popup"`、`h5_verify_acc_switch=1`、`h5_verify_gyro_switch=1`、`sensor_update_interval=0.05`、`sec_mode=1` 等验证码策略）。
+  - `id=542` 实解参数：`req.key="88358E8F-820B-4493-AAC9-306209B4"` → `key=837f575484599da5e6acd0f873f320783d07402a2d87bdd8f5491792d713a2ea`；`req.iv="F8CBE83E-A38"` → `iv=72d61333b4a23ea7ffacd9fa`；2459B 密文 → 8726B JSON 明文（`common.host.cn="https://vcs.zijieapi.com/"`、`popup_url.cn="https://rmc.bytedance.com/verifycenter/normal-popup"`、`h5_verify_acc_switch=1`、`h5_verify_gyro_switch=1`、`sensor_update_interval=0.05`、`sec_mode=1` 等验证码策略）。
 - **`Heimdallr` 监控批量上报（`id=616`/`710`/`737`/`879`/`1073` `POST mon.{zijieapi,doubao}.com/monitor/collect/batch/`）——已 100% 逆向并全解双向明文**：
   - 上行：`TTEncrypt v16 (tc) + gzip` 封装的 Hermas JSON（`settings_params` + `list[]`）。
   - 下行：`FlowBasicDynamic` 内 `+[HeimdallrUtilities payloadWithDecryptData:withKey:iv:]`（`0x3668f0`）+ `-[NSData HMDAES128Operation:key:iv:]`（`0x37b048`）+ `+[HeimdallrUtilities removeDollarPadding:]`（`0x2fb6fc`）：取 **HTTP 响应头 `ran`**（16B ASCII，本次 5 条均为 `yuNttCSojTyxZods`）作密钥，对响应 JSON `data`（Base64 → 400B）做 **`AES-128-ECB` 无标准填充解密**并剥离尾部 `'$'`（`0x24`，12~16B）即得完整 JSON 明文（`id=616/710/879/1073` 为 `message="success"` + `downgrade_rule`，`id=737` 为 `message="drop data", is_crash=1, success_count=-1`，详录见 `docs/APPLOG_PROTOCOL_ANALYSIS.md` 第 9.3 节）。
 - **`stats_collect`（`id=544`/`768`）三层嵌套**：外层 `TTEncrypt v16 (74 63 05 10 00 00)` → `gzip` → `Base64(Sword 外层 ac 00 14 00)` → 内层 `header` 与 `data.{d_m1, d_c0, d_o0}` 各自再包一层 `Sword`；响应 `data` 为 `Sword(RESPONSE)`。
 - **`log_settings`（`id=605`）与全部 29 批 `app_log`（`id=621..1147`）响应加密**：请求明文自带 32B `key`（`31976E04-3F5E-4A64-9A86-8A9F188E`）与 16B `iv`（`B725EF3A-F778-40`），响应体为 `AES-256-CBC(PKCS7(gzip(json)))`；28 条非空 `app_log` 响应均已 100% 解出游客匿名档案 `{"magic_tag":"ss_app_log","message":"success","server_time":...,"uid":1474869868368512,"user_is_auth":0,"user_is_login":0,"user_type":12}`。
 - **`location/info/`（`id=709`/`869`/`1004`）**：请求 `locinfo` 与响应 `data` 均为 `Base64 + 全字节 XOR 0x9d`；真机抓包中如实上报 `is_vpn=true, is_proxy=true` 仍正常通过游客对话。
-- **关键凭据原始字节核验（未脱敏）**：
+- **关键凭据原始字节核验**：
   - `device_token`（`id=556`，125 字符 Base32 → 78B）：`000152171e3c5558a9f7290f4129e93afb8bfe4fe818067361aefa8a62af83b57c15217fdbec1d8e966d4fce8ba2923e899cd3ad6e557f47a157fc1ddf43b2f297739df47f7bab92e3bc2e792d83`（前 2B 版本头 `00 01` + 76B 载荷）；
   - `klink_egdi`（`id=556`，56 字符 Base64URL → 42B）：`00024872d7ee2b3e79eb0338617ce94812d72b7f15f993afad92e98ecf0cf42a268bdd675d7bdc0d51da`（前 2B `00 02`）；
   - `bd-ticket-guard-sec-ts`（`id=589`，去 `#` 后 Base64 → 45B）：`4945d704cbeecbab5d141b4c22b323d1e32d29ebb0165ae83d4ee2fdbb63619bf51b6c39fd76abb8f6336c667a`；

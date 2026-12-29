@@ -17,8 +17,8 @@ import java.util.regex.Pattern;
  * User-Agent 与链路头。</p>
  *
  * <p>仅覆盖可从抓包确定性还原的部分（URL / UA / 标准头 / 链路头）；
- * {@code tc} 请求体帧与 {@code bd-ticket-guard-*} 每请求签名头需要额外逆向，
- * 此处不伪造占位值。</p>
+ * {@code tc} 请求体帧与 {@code bd-ticket-guard-*} 每请求签名头需单独处理，
+ * 此处不填充占位值。</p>
  */
 public final class DoubaoV16RequestSupport {
 
@@ -377,7 +377,7 @@ public final class DoubaoV16RequestSupport {
     }
 
     /**
-     * 解析逗号拼接的多条 {@code Set-Cookie} 响应头（安全跳过 {@code Expires=Tue, ...} 逗号，
+     * 解析逗号拼接的多条 {@code Set-Cookie} 响应头（跳过 {@code Expires=Tue, ...} 逗号，
      * 过滤 {@code Max-Age=0} 清除项，同名 Cookie 后值覆盖前值）。
      */
     public static Map<String, String> parseSetCookieHeader(String setCookieHeader) {

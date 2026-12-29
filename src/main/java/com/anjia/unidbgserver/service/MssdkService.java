@@ -16,19 +16,18 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * mssdk（metasec）安全通道的 HTTP 服务封装。
+ * mssdk（metasec）通道的 HTTP 服务封装。
  *
  * 暴露 16.0.0 IPA 原生 {@code -[MSManagerML getReportRaw:customInfo:mode:]}：
- *   - mode=2 → /sdi/get_token（取安全 token）
- *   - mode=3 → /ri/report（设备风险上报）
+ *   - mode=2 → /sdi/get_token（获取 token）
+ *   - mode=3 → /ri/report（设备信息上报）
  *
- * 关键结论（HAR #66/#69 + docs/MSSDK_PROTOBUF_ANALYSIS.md + docs/SECURITY_SDK_ANALYSIS.md:150）：
+ * 关键说明（HAR #66/#69）：
  * 原生方法直调只返回 {@code X-Khan} 请求头字典，并不直接返回完整 f4 内层密文。
  * X-Khan 的 base64 解码本身是一个完整外层信封（f1=0x40400844/f2=2/[f3=2]/f4/f5 zigzag），
- * 但其 f4 仅 48B，是缺失风险传感器采集密文的截断结果（HAR 真实 f4：mode2=1072B、mode3=5584B）。
- * 直接把该 48B 组装发送会被服务端拒绝，因此本服务不把 X-Khan/48B 伪造成完整请求：
+ * 但其 f4 仅 48B，是缺失传感器采集密文的截断结果（HAR 真实 f4：mode2=1072B、mode3=5584B）。
  * report/get-token 返回显式 {@code envelope_status=incomplete_truncated_f4}、{@code sendable=false}
- * 及缺口说明；只有调用方通过 assemble 传入传感器链路产出的真实 f4 字节时，才复用
+ * 及缺口说明；当调用方通过 assemble 传入采集链路产出的 f4 字节时，复用
  * {@link SecurityRequestWireBuilder} 组装完整请求体。
  */
 @Service

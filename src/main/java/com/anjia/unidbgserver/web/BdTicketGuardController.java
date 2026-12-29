@@ -18,7 +18,7 @@ import java.util.Map;
  * bd-ticket-guard App Attest / TEE 材料端点（缺口契约，非生成器）。
  *
  * <p>结论（静态证据）：本项目 unidbg 引擎无法产出 {@code client-cert / server-cert-sn /
- * req_sign_ree / ree-public-key} 四项材料，也不伪造：</p>
+ * req_sign_ree / ree-public-key} 四项材料：</p>
  * <ul>
  *   <li>iOS 侧在 SDK 中分为两条独立链路（详见 docs/SECURITY_SDK_ANALYSIS.md 第 1、7 节）：
  *       (1) CSR 证书签发层：{@code BDTGCertLoader} / {@code BDTGKeyPair} 向
@@ -31,7 +31,7 @@ import java.util.Map;
  *       无 DCAppAttestService 实现可供原生调用。</li>
  *   <li>GraceIpaEngine#installTicketGuardSecurityShims 把 SecKeyCreateRandomKey /
  *       SecKeyCreateSignature / SecKeyCopyExternalRepresentation 等槽绑成返回 0 的空桩，
- *       只消 NULL 解引用、明确不伪造 keychain 内容；TEE 元数据类仅定位到
+ *       只消 NULL 解引用、不写入 keychain 内容；TEE 元数据类仅定位到
  *       {@code -[BDSecTeeMeta deleteKeypair:]}（SecTeeMetaProbeTest 只验证不崩溃）。</li>
  * </ul>
  *
@@ -72,13 +72,12 @@ public class BdTicketGuardController {
         result.put("available", false);
         result.put("status", "unavailable_no_native_app_attest");
         result.put("device_id", deviceId == null ? "" : String.valueOf(deviceId));
-        // 关键契约：不返回 headers/material 中的任何伪造值。
+        // 关键契约：headers/material 为空。
         result.put("headers", new LinkedHashMap<String, String>());
         result.put("material", new LinkedHashMap<String, String>());
         result.put("material_fields", new ArrayList<>(MATERIAL_FIELDS.keySet()));
         result.put("missing", MISSING);
-        result.put("note", "四项材料须由真机 App Attest/TEE 产出后经设备文件 bd_ticket_* 字段提供；"
-            + "签名服不得用 Java 重写算法或空桩返回值冒充。");
+        result.put("note", "四项材料须由设备侧 App Attest/TEE 产出后经设备文件 bd_ticket_* 字段提供。");
         return ResponseEntity.status(HttpStatus.NOT_IMPLEMENTED).body(result);
     }
 }

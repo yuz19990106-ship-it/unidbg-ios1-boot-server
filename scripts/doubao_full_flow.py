@@ -6,7 +6,7 @@
 1. 设备注册 (/service/2/device_register/, tt_data=a + ttEncrypt + 原始字节签名；或加载已有有效设备文件)
 2. 日志配置与埋点上报 (/service/2/log_settings/, /service/2/app_alert_check/, /service/2/app_log/,
    /service/3/device_sdk/stats_collect/ @ log.snssdk.com)
-3. 配置与风控策略拉取 (settings-api.doubao.com, abtest-ch.snssdk.com, security.snssdk.com)
+3. 配置与策略拉取 (settings-api.doubao.com, abtest-ch.snssdk.com, security.snssdk.com)
 4. 16.0.0 核心启动模块 (/alice/user/launch/core, /alice/basic/launch, /alice/im/launch, /alice/audio/launch)
 5. 创意与用户配置预热 (/alice/user/config/pull, /creativity/new_user_landing)
 6. 完整会话闭环 (via DouBaoChat: bot_list -> conversation/main -> info -> chain/single -> in_out进房
@@ -1322,12 +1322,12 @@ class DouBaoFullFlow:
         """
         print("\n" + "=" * 80)
         mode_tag = " [LIVE-RELAY" + (" + FRESH-SEED" if fresh_seed else "") + "]" if live_relay else ""
-        print(f"[步骤 1.5] MetaSec 安全上报 (mssdk.bytedance.com /sdi/get_token & /ri/report){mode_tag}")
+        print(f"[步骤 1.5] MetaSec 上报 (mssdk.bytedance.com /sdi/get_token & /ri/report){mode_tag}")
         print("=" * 80)
 
         summary: Dict[str, Any] = {"ok": False, "get_token": None, "report": None}
         if not self.device.device_id:
-            print("  ⚠️ 缺少 device_id，跳过 MetaSec 安全上报")
+            print("  ⚠️ 缺少 device_id，跳过 MetaSec 上报")
             return summary
 
         def _send_mssdk_request(target_url: str, body_bytes: bytes, raw_hdrs: Optional[Dict[str, Any]] = None):
@@ -1630,9 +1630,9 @@ class DouBaoFullFlow:
         return app_log_ok
 
     def step2_settings_and_risk_config(self) -> bool:
-        """步骤 3/6: 拉取全局配置、AB 实验与风控策略。"""
+        """步骤 3/6: 拉取全局配置、AB 实验与策略配置。"""
         print("\n" + "=" * 80)
-        print("[步骤 2/5] 配置中心 / AB 实验 / 风控策略")
+        print("[步骤 2/5] 配置中心 / AB 实验 / 策略配置")
         print("=" * 80)
 
         endpoints = [
@@ -2079,7 +2079,7 @@ class DouBaoFullFlow:
 
         - /location/info/（XOR-0x9d + base64 + locinfo= 编码）
         - mon.doubao.com/monitor/collect/batch/（tc 帧加密 + settings_params + list 启动事件）
-        - /biz/onboarding/is_hit_risk_word（新用户引导词风控校验）
+        - /biz/onboarding/is_hit_risk_word（新用户引导词校验）
         """
         self._send_location_info(upload_source="bdlocation_cold_start")
         self._send_monitor_collect_batch(host="mon.doubao.com", phase="post_launch")
@@ -2324,11 +2324,11 @@ class DouBaoFullFlow:
                     self._sync_device_timing(force=True)
             except Exception as exc:
                 print(f"  ⚠️ on_mssdk_ready 回调异常（继续使用原签名服）: {exc}")
-        # 真机 T+6.59s：MetaSec 激活后立即拉取 Pitaya 端侧风控分发策略
+        # 真机 T+6.59s：MetaSec 激活后立即拉取 Pitaya 端侧分发策略
         self._step_pitaya_distribute()
         time.sleep(0.5)
 
-        # g. 配置中心 / AB 实验 / 风控策略 + Alice 启动模块
+        # g. 配置中心 / AB 实验 / 策略配置 + Alice 启动模块
         self.step2_settings_and_risk_config()
         self.step_results["settings_and_risk_config"] = True
         time.sleep(0.8)
@@ -2409,6 +2409,83 @@ class DouBaoFullFlow:
         self.step_results["chat"] = result.error is None
         return result.error is None
 
+    def run_cold_register_for_login(
+        self,
+        persist_file: Optional[str] = None,
+        mssdk_live_relay: bool = False,
+        mssdk_fresh_seed: bool = False,
+        include_launch_steps: bool = True,
+    ) -> Dict[str, Any]:
+        """纯本地冷注册新设备（为后续香港代理 + Redline 短信登录产出完整可用设备档案）。
+
+        步骤：stats_collect #1 → device_register(含 get_client_cert/get_sec_ts/account/info/v2)
+        → log_settings/app_alert_check → dtrait 绑定 → app_log #1 → mssdk → (可选) settings/risk + alice launch
+        → 持久化完整设备 JSON。
+        """
+        print("=" * 80)
+        print("豆包 16.0.0 新设备冷注册（登录前准备）")
+        print("=" * 80)
+        self.step_results = {}
+
+        ok = self.step_stats_collect_fetch_config()
+        self.step_results["stats_collect_fetch_config"] = bool(ok)
+        time.sleep(0.2)
+
+        ok = self.step1_device_register()
+        self.step_results["device_register"] = bool(ok)
+        if not ok or not self.device.device_id or self.device.device_id == "0":
+            return {
+                "ok": False,
+                "stage": "device_register_failed",
+                "device_id": self.device.device_id,
+                "steps": dict(self.step_results),
+            }
+        self._sync_device_timing()
+        if persist_file:
+            self.device.save_device_file(persist_file)
+        time.sleep(0.3)
+
+        self.step_log_settings_and_alert()
+        self.step_results["log_settings_and_alert"] = True
+        time.sleep(0.3)
+
+        encrypted_dtrait = self.step_dtrait_generate_and_bind()
+        self.step_results["dtrait"] = bool(encrypted_dtrait)
+        time.sleep(0.3)
+
+        ok = self.step_app_log_batch1()
+        self.step_results["app_log_batch1"] = bool(ok)
+        time.sleep(0.3)
+
+        mssdk_res = self.step_mssdk_report_and_token(
+            live_relay=mssdk_live_relay,
+            fresh_seed=mssdk_fresh_seed,
+        )
+        self.last_mssdk_result = mssdk_res
+        self.step_results["mssdk_report_and_token"] = bool(mssdk_res.get("ok"))
+
+        if include_launch_steps:
+            self.step2_settings_and_risk_config()
+            self.step_results["settings_and_risk_config"] = True
+            time.sleep(0.4)
+            alice_ok = self.step3_alice_launch_modules()
+            self.step_results["alice_launch"] = bool(alice_ok)
+
+        if persist_file:
+            self.device.save_device_file(persist_file)
+
+        return {
+            "ok": True,
+            "stage": "device_ready",
+            "device_id": self.device.device_id,
+            "install_id": self.device.install_id,
+            "device_file": persist_file or "",
+            "has_dtrait": bool(encrypted_dtrait),
+            "has_btg_cert": bool(self.device.device_info.get("bd_ticket_server_cert_sn")),
+            "has_sec_ts": bool(getattr(self.device, "badger_sec_ts", "")),
+            "steps": dict(self.step_results),
+        }
+
 
 def main():
     parser = argparse.ArgumentParser(description="豆包 16.0.0 首次打开到对话结束全链路脚本")
@@ -2425,7 +2502,63 @@ def main():
                         help="mssdk 步骤启用真实中继（POST mssdk.bytedance.com /sdi/get_token + /ri/report，触发 mode=2 补全）")
     parser.add_argument("--mssdk-fresh-seed", action="store_true", default=False,
                         help="mssdk 步骤启用 fresh-seed（导出该设备专属 .iphonems 种子）")
+    parser.add_argument("--auto-hk-login", action="store_true", default=False,
+                        help="一条龙模式：冷注册新设备后自动走香港短效代理 + Redline 接码完成短信登录并对话分享")
+    parser.add_argument("--output-device", default=None,
+                        help="配合 --auto-hk-login：持久化已登录设备 JSON 路径（默认 data/devices/device_hk_reg_<ts>.json）")
+    parser.add_argument("--register-new-user", action="store_true", default=False,
+                        help="配合 --auto-hk-login：1454 场景自动注册新号")
+    parser.add_argument("--no-chat", action="store_true", default=False,
+                        help="配合 --auto-hk-login：仅完成冷注册 + 短信登录，不跑对话分享")
     args = parser.parse_args()
+
+    if args.auto_hk_login:
+        from doubao_hk_providers import HKProxyPool, RedlineSMSClient
+        from doubao_sms_login import run_redline_auto_login
+
+        out_device = args.output_device or os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "data",
+            "devices",
+            f"device_hk_reg_{time.strftime('%Y%m%d%H%M%S')}.json",
+        )
+        hk_pool = HKProxyPool.from_env(preferred="auto")
+        initial_proxy = args.proxy
+        if not initial_proxy and hk_pool.configured_kinds():
+            initial_proxy = "hk"
+        flow = DouBaoFullFlow(
+            sign_service=args.sign_service,
+            device_file=args.device_file,
+            proxy=initial_proxy,
+            allow_static_stats_collect_frame=args.allow_static_stats_collect_frame,
+            stats_collect_delay_seconds=args.stats_collect_delay_seconds,
+        )
+        reg_res = flow.run_cold_register_for_login(
+            persist_file=out_device,
+            mssdk_live_relay=args.mssdk_live_relay,
+            mssdk_fresh_seed=args.mssdk_fresh_seed,
+        )
+        if not reg_res.get("ok"):
+            print(json.dumps({"ok": False, "cold_register": reg_res}, ensure_ascii=False, indent=2))
+            raise SystemExit(1)
+        redline = RedlineSMSClient.from_env()
+        login_res = run_redline_auto_login(
+            dev=flow.device,
+            redline=redline,
+            hk_proxy_pool=hk_pool if hk_pool.configured_kinds() else None,
+            register_new_user=args.register_new_user,
+            persist_file=out_device,
+            with_chat=not args.no_chat,
+            chat_message=args.message,
+        )
+        summary = {
+            "ok": bool(login_res.get("ok")),
+            "device_file": out_device,
+            "cold_register": reg_res,
+            "auto_login": login_res,
+        }
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+        raise SystemExit(0 if summary["ok"] else 1)
 
     flow = DouBaoFullFlow(
         sign_service=args.sign_service,

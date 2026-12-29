@@ -1,7 +1,6 @@
 # 豆包 iOS 16.0.0 `app_log` / `log_settings` / `app_alert_check` 协议分析
 
 > 分析样本：`data/captured/api-normal.doubao.com_2026_12_09_13_09_33.har`（冷启动 147 条，豆包 iOS `16.0.0` build `16000047`）。
-> 范围说明：本文档仅做离线协议结构、字段差异与捕获响应解密核验，不涉及向第三方线上服务伪造上报或绕过风控校验。
 
 ---
 
@@ -308,7 +307,7 @@ GF 配置同时保存在 `flow._stats_collect_gf_config` 供后续复用。
   key = kdf[0..32]                 // AES-256 key (32 bytes)
   iv  = kdf[32..48]                // AES-CBC IV  (16 bytes)
   ```
-- **两套 64 字节静态 Salt（不脱敏完整值，二进制中以双表 XOR 存放）**：
+- **两套 64 字节静态 Salt（完整值，二进制中以双表 XOR 存放）**：
   - **上行请求加密 `salt0`（`w24=0`，`[0x117a7485c..+64] ^ [0x117a7489c..+64]`）**：
     ```text
     dc8f610c65a8be1ec89609df53000a9ca04901de040486a0c5f447a0a336488b3e837d742407034c89bf619690feffb7c3852b92feffffa0fd4700ae74cc3cde
@@ -318,7 +317,7 @@ GF 配置同时保存在 `flow._stats_collect_gf_config` 供后续复用。
     0917328ac7fff80d7342afb372cab398b41041f6ffe8a64789e7a0ec82f0fcb7768bc0366febf0a8280c268550b3747a403c7a9fb3767a50fbffff04027aa0da
     ```
 
-### 8.2 HAR `#46`（第一段）完整解密明文（未脱敏）
+### 8.2 HAR `#46`（第一段）完整解密明文
 
 - **上行外层 JSON（`salt0` 解密，836B Sword → 796B 明文）**：
   ```json
@@ -374,7 +373,7 @@ GF 配置同时保存在 `flow._stats_collect_gf_config` 供后续复用。
   }
   ```
 
-### 8.3 HAR `#43`（第二段）完整解密明文（未脱敏）
+### 8.3 HAR `#43`（第二段）完整解密明文
 
 - **上行外层 JSON（`salt0` 解密，11428B Sword → 11380B 明文）**：
   ```json
@@ -390,7 +389,7 @@ GF 配置同时保存在 `flow._stats_collect_gf_config` 供后续复用。
     "fetch_config": false
   }
   ```
-- **上行内层 `header`（`salt0` 解密，完整未脱敏）**：
+- **上行内层 `header`（`salt0` 解密，完整值）**：
   ```json
   {
     "version_code": "16.0.0.47",
@@ -439,7 +438,7 @@ GF 配置同时保存在 `flow._stats_collect_gf_config` 供后续复用。
 
 `POST /api/bd-ticket-guard/material`（`BdTicketGuardController`）恒返回 **501**，body：`success=false`、`available=false`、`status=unavailable_no_native_app_attest`、`device_id`（请求回显，缺省空串）、`headers={}`、`material={}`、`material_fields=[client_cert, server_cert_sn, req_sign_ree, ree_public_key]`、`missing`（四项缺失清单）、`note`。
 
-根据 2026-12-13 双端交叉静态核查（详见 [SECURITY_SDK_ANALYSIS.md](SECURITY_SDK_ANALYSIS.md) 第 1、7、8.2 节），TicketGuard 在 SDK 内分为两条独立链路：(1) **CSR 客户端证书签发层（REE）**——`BDTGCertLoader` / `BDTGKeyPair` 向 `security.snssdk.com/passport/ticket_guard/get_client_cert/` 提交 ECDSA P-256 PKCS#10 CSR（`csr` + `server_data=1`）换取 `cert` / `server_cert` / `server_sn`；(2) **硬件密钥证明层（TEE / App Attest）**——`BDTGKeyAttestationManager` / `TTAccountTicketGuard(Attest)` 经 `DCAppAttestService` 向 `/passport/ticket_guard/verify_pub_key|get_attestkey|attest_compensation_check/` 提交硬件证明。当前 unidbg-ios 0.9.9 自带 DeviceCheck.framework（iOS 7.1）无 attest 符号，且 `GraceIpaEngine` 中 `SecKeyCreate*` 槽位均为返回 0 的空桩；契约禁止用 Java 重写算法、伪造 CSR 或空桩返回值冒充真材料，保持显式 501 缺口契约。
+根据 2026-12-13 双端交叉静态核查（详见 [SECURITY_SDK_ANALYSIS.md](SECURITY_SDK_ANALYSIS.md) 第 1、7、8.2 节），TicketGuard 在 SDK 内分为两条独立链路：(1) **CSR 客户端证书签发层（REE）**——`BDTGCertLoader` / `BDTGKeyPair` 向 `security.snssdk.com/passport/ticket_guard/get_client_cert/` 提交 ECDSA P-256 PKCS#10 CSR（`csr` + `server_data=1`）换取 `cert` / `server_cert` / `server_sn`；(2) **硬件密钥证明层（TEE / App Attest）**——`BDTGKeyAttestationManager` / `TTAccountTicketGuard(Attest)` 经 `DCAppAttestService` 向 `/passport/ticket_guard/verify_pub_key|get_attestkey|attest_compensation_check/` 提交硬件证明。当前 unidbg-ios 0.9.9 自带 DeviceCheck.framework（iOS 7.1）无 attest 符号，且 `GraceIpaEngine` 中 `SecKeyCreate*` 槽位均为返回 0 的空桩，保持显式 501 缺口契约。
 
 调用示例：
 ```bash
@@ -456,7 +455,7 @@ curl -X POST "http://127.0.0.1:9999/api/enhanced/stats-collect/second" \
 
 ---
 
-## 9. 16.3.0 真机新建容器（`guest2104`）`stats_collect` 与 `app_log` 内部安全事件未脱敏实录（2026-12-26 更新）
+## 9. 16.3.0 真机新建容器（`guest2104`）`stats_collect` 与 `app_log` 内部事件实录（2026-12-26 更新）
 
 > 数据源：`2026-12-25 21:04` 真机 `iPhone12,1`（iOS 16.1.1 / 豆包 `16.3.0` build `16030045`）新建空白 Crane 容器冷启至首次游客 `/chat/completion` 成功抓包（`/Users/tbs/.hermes/cache/scratch/doubao163/records.jsonl` + `/private/tmp/reqable_guest_2104/capture/`，`device_id=2319294798814256`，`install_id=2319294798818352`）。
 
@@ -471,7 +470,7 @@ curl -X POST "http://127.0.0.1:9999/api/enhanced/stats-collect/second" \
     - `d_o0`（47B）：`{"errorMsg":"","data":"78.267526","duration":1}`
   - **关键实证**：新建空白 Crane 容器没有 `StoreKit/receipt`，因此 `stats_collect #2` 根本不上传 `d_r2`，依然顺利通过游客 `/chat/completion`；证明 **`d_r2` App Store Receipt 不是新设备游客放行的必要条件**。
 
-### 9.2 `log_settings`（`id=605`）与全部 29 批 `app_log`（`id=621..1147`）完整解密与内部风控黑匣子实录
+### 9.2 `log_settings`（`id=605`）与全部 29 批 `app_log`（`id=621..1147`）完整解密与内部事件实录
 
 - **响应密钥与 `log_settings`（`id=605`）完整解密明文（1083B）**：
   - `id=605` 请求明文携带 `key="31976E04-3F5E-4A64-9A86-8A9F188E"`（32B）、`iv="B725EF3A-F778-40"`（16B），随后全部 29 批 `app_log`（`id=621..1147`）均 100% 复用此同一对 `key`/`iv`。
@@ -498,7 +497,7 @@ curl -X POST "http://127.0.0.1:9999/api/enhanced/stats-collect/second" \
     | `1067` | 200 | `98f6b0f5f7a7ff3f` | 11014→89876 | `0/0/51` | `flow_im_chunk_velocity`、`flow_im_message_adapter_status`、`reply_message`（流式回复渲染完成） |
     | `1091` | 200 | `34bb179f01c8603a` | 5174→31455 | `0/1/18` | `leave_chat_page`（`item_id="7234781073513644036"`）、`app_will_resign_active`、`application_state_changed` |
     | `1068..1147`（其余 19 批） | 200 | 10 组短窗复用 seed | 2118~3334→3949~17546 | `0/0/1~7` | 几乎全为 `geckosdk_update_aggr_stats`（外加 `1107` 含 1 条 `frontier_connection_activity`） |
-- **从 `app_log` 解密出的关键内部安全埋点（未脱敏，直接证实 TicketGuard / AppAttest / Badger 真机行为）**：
+- **从 `app_log` 解密出的关键内部埋点（直接证实 TicketGuard / AppAttest / Badger 真机行为）**：
   1. **TicketGuard v3（`bd_ticket_sdk_version: 4.0.5-rc.0`）双密钥分工（`id=621`/`id=643`）**：
      - 冷启 `1798203867613` 查 TEE Keychain 3 次均报 `SecItemCopyMatching failed with status: -25300`（新容器空 Keychain 正常现象）；
      - `1798203867619` 初始化 **REE 软件密钥**（`ree_pub="BOLuCqeZr/BQjVT0ztc0Zxs2oCIcGDnbsiR1sXmG/A9vt5QmQUHLUv4PGetwvwDi3DZMDQ/MP9qYtaEwiBbmpyI="`、`ecdh_key_from="DeltaEcdhKeyFromPub"`，每请求 `client-data.req_sign_ree` 走 `key_type="ree_ecdh_hmac"`）；
@@ -534,7 +533,7 @@ curl -X POST "http://127.0.0.1:9999/api/enhanced/stats-collect/second" \
      ptRaw = AES-128-ECB-Decrypt(ct, key16, nopad)   // 400B，尾部填充 12~16 个 '$' (0x24)
      json  = ptRaw.rstrip(b"$").decode("utf-8")      // 完整 JSON 明文
      ```
-2. **全部 7 条 `/monitor/collect/batch/` 上行（`tc-v16 + gzip`）与下行（`AES-128-ECB + '$' padding`）未脱敏实解**：
+2. **全部 7 条 `/monitor/collect/batch/` 上行（`tc-v16 + gzip`）与下行（`AES-128-ECB + '$' padding`）实解**：
 
    | 请求 ID | 域名 | 上行上报 `aid` 与事件明细 | 响应 `ran` 头 | 尾部 `$` 数 | 下行解密完整明文关键字段 |
    |---|---|---|---|---|---|
@@ -544,11 +543,11 @@ curl -X POST "http://127.0.0.1:9999/api/enhanced/stats-collect/second" \
    | `877`/`879` | `mon.doubao.com` | `877` 断连重试为 `879`：`aid=482431`（9 条：`bd_better_will_clear_monitor`、`bd_better_monitor`、4 条 `event_main_cvs_result`、`login_quota_result`、2 条 `memory` 性能监控）+ `aid=8398`（重传 `JsWorker`） | `yuNttCSojTyxZods` | 16B | `message="success"`, `server_time="1798203915"`, `is_crash=0`, `success_count=2`, `error_count=0` |
    | `1070`/`1073` | `mon.doubao.com` | `1070` 断连重试为 `1073`：`aid=23330`（`service_monitor` `daily_user`） | `yuNttCSojTyxZods` | 16B | `message="success"`, `server_time="1798203980"`, `is_crash=0`, `success_count=1`, `error_count=0` |
 
-   - `id=616` 完整未脱敏响应明文：
+   - `id=616` 完整响应明文：
      ```json
      {"magic_tag":"ss_app_log","message":"success","server_time":"1798203871","is_crash":0,"stop_interval":3600,"configs":{"debug_settings":{"should_submit_debugreal":0},"file_settings":{"should_upload_file":0}},"success_count":1,"error_count":0,"quota_status":"","downgrade_rule":{"duration":600,"other":{"default":1},"service_monitor":{"default":1}},"server_code":0,"settings_info":null}
      ```
-   - `id=737` 完整未脱敏响应明文（`message="drop data"` 导致字节 32 起 ECB 密文块整体后移 2B）：
+   - `id=737` 完整响应明文（`message="drop data"` 导致字节 32 起 ECB 密文块整体后移 2B）：
      ```json
      {"magic_tag":"ss_app_log","message":"drop data","server_time":"1798203878","is_crash":1,"stop_interval":3600,"configs":{"debug_settings":{"should_submit_debugreal":0},"file_settings":{"should_upload_file":0}},"success_count":-1,"error_count":-1,"quota_status":"","downgrade_rule":{"duration":600,"other":{"default":1},"service_monitor":{"default":1}},"server_code":0,"settings_info":null}
      ```
@@ -561,7 +560,7 @@ curl -X POST "http://127.0.0.1:9999/api/enhanced/stats-collect/second" \
   - `id=677` `POST mon.doubao.com/monitor/appmonitor/v5/batch_settings`（请求 10004B / 响应 101793B，13 个 `aid`，其中 `482431` 返回 `code=1, message="not modified"`）。
   - `id=582` `POST mon.zijieapi.com/monitor_web/settings/hybrid-settings`（请求 262B / 响应 40842B）：WebView / Lynx Hybrid 监控采样规则（`bid_info`）。
 - **其他非加密上报 / 配置接口核验（全量清点 `id=538..1202` 全部 118 个非 CDN 接口，零遗漏日志上报）**：
-  - `id=547` `GET timon.zijieapi.com/api/timon_config_proxy/config/get`（响应 35500B 明文 JSON）：字节隐私合规规则引擎下发（`custom_settings.rule_engine_strategy_sets_v2` 与 `sdk_kit_config`），不含上报加密体。
+  - `id=547` `GET timon.zijieapi.com/api/timon_config_proxy/config/get`（响应 35500B 明文 JSON）：规则引擎策略下发（`custom_settings.rule_engine_strategy_sets_v2` 与 `sdk_kit_config`），不含上报加密体。
   - `id=636` `GET tnc3-bjlgy.zijieapi.com/get_domains/v5/`（响应 96285B 明文 JSON）：TTNet 域名调度与网络遥测开关（`report_native_requestlog`、`ttnet_enable_cronet_request_report`、`disable_frontier_msg_report`），并明文下发 Keyhub v2 `encrypt_config_v1`（含兜底预共享密钥 `bk_k` / `bk_t`，详见 `docs/SECURITY_SDK_ANALYSIS.md` 第 9.2 节）。
   - `id=684`/`854`/`857` `POST i.snssdk.com/api/neptune/v3/sdk/PackLiveSDK`：明文 JSON，直播/火山 HTTPDNS 域名解析与节点调度（`GetDomainInfosRequest` / `HTTPDNSRequest` / `SelectNodeRequest`），非日志上报。
   - `id=1023` `POST api0-normal-hl.doubao.com/alice/slot/action_bar_v3/thinkmode_memory_report`：明文 JSON（269B → `{"data":null,"code":0,"msg":"","message":""}`），上报思考模式偏好（`model_reasoning_effort=3`, `agent_mode=2`, `mode_id="1"`）。

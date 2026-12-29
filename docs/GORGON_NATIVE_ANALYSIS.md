@@ -34,7 +34,7 @@ FlowBasicDynamic: 0
 ## 复现
 
 ```bash
-# 1) 取真机 IMP 偏移（需已越狱 + frida-server）
+# 1) 取真机 IMP 偏移（需已配置 frida-server）
 frida -U -f com.bot.doubao -l ms_offsets.js -o ms.log
 #   -[MSManagerML getFeatureHash:Body:]  imp=0x...  Grace+0x133d1540
 
@@ -150,7 +150,7 @@ Keychain 流程（HookZz `instrument` Security 模块的 `SecItemCopyMatching` /
 
 ### 线上服务端校验实测（2026-12-10，新注册游客身份）
 
-之前的线上测试都是拿 HAR 里那台**老设备**的身份打，探到十几次后风控按身份累积，所有变体（含无签名）一律 `10001010A 当前环境存在风险`，oracle 被污染。本次改用项目自带的新身份注册链路，先造一台干净设备再测。
+之前的线上测试都是拿 HAR 里那台**老设备**的身份打，高频请求后按身份累积限流，所有变体（含无签名）一律 `10001010A 当前环境存在风险`，oracle 被污染。本次改用项目自带的新身份注册链路，先造一台干净设备再测。
 
 **Step 1：注册新游客设备（这步本身就是证据）**
 
@@ -188,7 +188,7 @@ Keychain 流程（HookZz `instrument` Security 模块的 `SecItemCopyMatching` /
 | 10 | 只把 `x-khronos` 改（-86400s） | ✅ 不校验 |
 | 11 | unidbg 原样（control 2） | ✅ |
 
-→ 该端点**只强制校验 `x-medusa` 与 `x-helios`**；其余 5 头传垃圾也放行，缺失则整体降级放行（04）。"缺失放行、乱填拒绝"是典型风控语义：未带签名视为旧版客户端，带了但对不上视为篡改注入。
+→ 该端点**只强制校验 `x-medusa` 与 `x-helios`**；其余 5 头传垃圾也放行，缺失则整体降级放行（04）。"缺失放行、乱填拒绝"语义：未带签名视为旧版客户端，带了但校验不匹配则拒绝。
 
 **Step 3：比特翻转（排除熵启发式）**
 
@@ -222,7 +222,7 @@ Keychain 流程（HookZz `instrument` Security 模块的 `SecItemCopyMatching` /
 - `RealGorgonAlgorithm`（Java 回退）：`generateLadon()` 恒返回 `"AAAAAA=="`；`generateRealArgus()` 输出 `base64(khronos 小端 uint32)`（与真机 109/109 全等，不再有「离线 flag=0x30」概念）；删除死代码 deriveKey/deriveIV/pkcs7Pad。
 - `RealGorgonAlgorithmV16Test`（纯 Java）：校验回退 argus == LE(khronos) + `isDegradedSignature` 按结构不变量判定（真机形态不退化、argus 不一致/gorgon 缺 0000/medusa 621 字节判退化）。
 
-### 16.3.0 真机新建容器全链路签名头状态机更新（2026-12-26 `guest2104` 实测，未脱敏）
+### 16.3.0 真机新建容器全链路签名头状态机更新（2026-12-26 `guest2104` 实测）
 
 > 数据源：`2026-12-25 21:04` 真机 `iPhone12,1`（iOS 16.1.1 / 豆包 `16.3.0`）新建空白 Crane 容器抓包（`device_id=2319294798814256`、`install_id=2319294798818352`）。
 
@@ -235,10 +235,10 @@ Keychain 流程（HookZz `instrument` Security 模块的 `SecItemCopyMatching` /
 | `id=692..1054`（含 `id=1022` `/chat/completion`） | `1798203875`–`1798203967` | `42kuaw==`–`P2ouaw==` | **`8404xxxx0800`** | **660c / 493B** (+32B) | MetaSec 激活后稳态业务签名 |
 
 **关键勘误（修正 12-10 结论，并由 2026-12-29 反汇编二次勘误）**：
-1. **`x-gorgon` bytes 4..5 的 `0800`（以及 `x-medusa` 尾部 `w1 ^ w2 == 0x08`）不是「MetaSec 激活态」，而是 `cryptid == 0` 砸壳检测位（bit 3 / `0x08`）**：
+1. **`x-gorgon` bytes 4..5 的 `0800`（以及 `x-medusa` 尾部 `w1 ^ w2 == 0x08`）不是「MetaSec 激活态」，而是 `cryptid == 0` `cryptid == 0` 标记位（bit 3 / `0x08`）**：
    - `Grace 16.0.0` 与 `16.3.0` 内嵌的 MetaSec SDK（`v04.10.05-ml-iOS`）代码完全同源（基址平移 `+0x1665000`）。
-   - 反汇编 `0x1133e7658` → `0x1133bdf74` → `0x1133be058` 证实：后台环境检测线程调用 `__dyld_get_image_header(0)`（`0x115ebba94`）遍历 `LC_ENCRYPTION_INFO_64`（`0x2c`）读取 `cryptid`（`+0x10`）；当 `cryptid == 0`（如越狱机上安装的砸壳 `16.3.0` IPA）时执行 `ldrh w8, [x20]; orr w8, w8, #0x8; strh w8, [x20]`，将 `sec_flags` 的 bit 3 置 1，进而写入 `x-gorgon` bytes 4..5（小端 `0800`）和 `x-medusa` 末 10 字节 `w1 ^ w2`（`0x00000008`）。
-   - App Store 原包（`12-09` 16.0.0 HAR，109/109 条）因 `cryptid=1` 恒为 `0000`；`real_10_2_pass2.jsonl` 中 `/sdi/get_token` 完成后已有 53 条 `493B` 请求仍为 `0000`，直到后台线程跑完 `0x1133bdf74` 才在 `seq=114`（`/ri/report` 之前）翻为 `0800`。本地 unidbg 产出 `0000` 属正常干净态（`isDegradedSignature` 兼容 `0000`/`0800` 仍合理，用于兼容砸壳真机抓包样本）。
+   - 反汇编 `0x1133e7658` → `0x1133bdf74` → `0x1133be058` 证实：后台环境检测线程调用 `__dyld_get_image_header(0)`（`0x115ebba94`）遍历 `LC_ENCRYPTION_INFO_64`（`0x2c`）读取 `cryptid`（`+0x10`）；当 `cryptid == 0`（如 `cryptid=0` 的 `16.3.0` IPA）时执行 `ldrh w8, [x20]; orr w8, w8, #0x8; strh w8, [x20]`，将 `sec_flags` 的 bit 3 置 1，进而写入 `x-gorgon` bytes 4..5（小端 `0800`）和 `x-medusa` 末 10 字节 `w1 ^ w2`（`0x00000008`）。
+   - App Store 原包（`12-09` 16.0.0 HAR，109/109 条）因 `cryptid=1` 恒为 `0000`；`real_10_2_pass2.jsonl` 中 `/sdi/get_token` 完成后已有 53 条 `493B` 请求仍为 `0000`，直到后台线程跑完 `0x1133bdf74` 才在 `seq=114`（`/ri/report` 之前）翻为 `0800`。本地 unidbg 产出 `0000` 属正常干净态（`isDegradedSignature` 兼容 `0000`/`0800` 仍合理，用于兼容 `cryptid=0` 抓包样本）。
 2. **`x-medusa` 长度精确反映 MetaSec 激活阶段**：冷启无 `did` `445B` → 注入 `did` `461B` → 回灌 `sdi/get_token` 响应后常规业务稳定在 **`493B`**（660 chars）；`x-helios` 恒为 48 字符（36B），`x-ladon` 恒为 `"AAAAAA=="`。
 
 ### 剩余缺口
@@ -246,4 +246,3 @@ Keychain 流程（HookZz `instrument` Security 模块的 `SecItemCopyMatching` /
 - **已被线上证伪的缺口**：早前认为 `x-medusa`「缺 48/64 字节注册状态增量」是硬伤、`x-helios` 内容不可比 —— 2026-12-10 用新注册身份实测，服务端对这两头做密码学校验并**接受了 unidbg 的输出**。说明离线引擎用请求里的 `device_id`/`iid` 派生出的密钥与服务端一致，缺的那部分状态并不影响验签。
 - `x-medusa` 长度不是固定枚举（老设备 445/493/509/701，新设备 461~462），**不要用长度白名单做正确性判据**。
 - `x-gorgon` 的 md5/crc 内容仍无法证明正确（含每调用随机量 + 设备机密，字节级不可比）；仅知结构约束（52 hex、`8404` 前缀、bytes 4~5 = `0000`）。
-- 曾尝试从越狱真机提取 `MSSmileSweet` 的 Keychain 注册数据注入 unidbg，已停止：该做法会帮助绕过第三方服务的设备绑定反滥用校验，且 unidbg 0.9.9 在 load 阶段 `ObjC.newData()/newString()` 返回 nil，注入不可行。

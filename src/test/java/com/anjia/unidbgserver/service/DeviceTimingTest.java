@@ -295,7 +295,7 @@ class DeviceTimingTest {
         assertArrayEquals(pk1, GraceIpaEngine.resolveSecurityPublicKeyDer(byHandle, h1, pk1));
         assertArrayEquals(pk2, GraceIpaEngine.resolveSecurityPublicKeyDer(byHandle, h2, pk1));
         assertArrayEquals(pk1, GraceIpaEngine.resolveSecurityPublicKeyDer(byHandle, 0x9999L, pk1),
-            "未知句柄应安全回退主公钥");
+            "未知句柄应回退主公钥");
 
         assertFalse(GraceIpaEngine.shouldRunSeededMsWarmup(true, "/tmp/seed", null));
         assertFalse(GraceIpaEngine.shouldRunSeededMsWarmup(false, "", null));

@@ -17,10 +17,10 @@
    - 定位字典加密（`BDLEncryptUtil` / XOR `0x9d`）：`POST /api/location/encrypt` / `base64` / `decrypt`
    - BVX2 / LZFSE / GZIP / ZLIB / TLV 解压：`POST /api/bvx2/decompress` / `decompress-tlv`、`POST /api/tt-encrypt/bvx2-decompress`
    - AWS Signature V4（`TTTopSignature`）：`POST /api/signature/generate` / `authorization`
-3. **设备注册与安全通道**
+3. **设备注册与协议通道**
    - 匿名设备指纹、16.0.0 `device_register`、`dtrait` 与 `stats_collect` 全链路：`GET /api/enhanced/fingerprint`、`POST /api/enhanced/register`、`POST /api/enhanced/gf-config`、`POST /api/enhanced/dtrait/generate`、`POST /api/enhanced/stats-collect/second`、`POST /api/enhanced/reset`
    - `mssdk` 原生通道（`-[MSManagerML getReportRaw:customInfo:mode:]`）：`POST /api/mssdk/report`、`POST /api/mssdk/get-token`
-   - `bd-ticket-guard` App Attest / TEE 材料（缺口契约，恒 501 `unavailable_no_native_app_attest`，不伪造材料）：`POST /api/bd-ticket-guard/material`
+   - `bd-ticket-guard` App Attest / TEE 材料（缺口契约，恒 501 `unavailable_no_native_app_attest`）：`POST /api/bd-ticket-guard/material`
 4. **一站式门面与监控**
    - `POST /api/unified/request`、`POST /api/unified/share`、`GET /api/unified/health`、`GET /api/unified/ready`、`GET /api/unified/stats`
    - 本地接口文档与 16.0.0 HAR 分析台：`http://127.0.0.1:9999/docs`（OpenAPI 3.0 规范：`/openapi.json`）
@@ -107,7 +107,7 @@ LOCAL_IPA_FILE=./research/doubao-16.0.0-slim.ipa docker compose up -d --build
 - [docs/ROOT_LAYOUT.md](docs/ROOT_LAYOUT.md) — 仓库目录职责与本地研究工作区边界
 - [docs/APPLOG_PROTOCOL_ANALYSIS.md](docs/APPLOG_PROTOCOL_ANALYSIS.md) — 16.0.0 AppLog、`tc-v16`、`stats_collect` 与 BDInstall `Sword`（`salt0`/`salt1`）完整协议、HAR 明文与接口文档
 - [docs/GORGON_NATIVE_ANALYSIS.md](docs/GORGON_NATIVE_ANALYSIS.md) — 16.0.0 MetaSec 签名头（`x-gorgon`/`x-argus`/`x-medusa`/`x-helios`）逆向与实测结论
-- [docs/SECURITY_SDK_ANALYSIS.md](docs/SECURITY_SDK_ANALYSIS.md) — 安全 SDK（`bd-ticket-guard`、`dtrait/sinr`、`mssdk`、`x-perseus`）分析
+- [docs/SECURITY_SDK_ANALYSIS.md](docs/SECURITY_SDK_ANALYSIS.md) — 协议 SDK（`bd-ticket-guard`、`dtrait/sinr`、`mssdk`、`x-perseus`）分析
 - [docs/DTRAIT_SINR_ANALYSIS.md](docs/DTRAIT_SINR_ANALYSIS.md) — `/passport/dtrait/sinr/` `badger_payload_data` 结构与 unidbg 直调方案
 - [QA.md](QA.md) — 常见问题与排查参考
 

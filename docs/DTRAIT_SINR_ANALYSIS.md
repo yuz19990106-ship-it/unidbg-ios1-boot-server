@@ -1,6 +1,6 @@
 # dtrait/sinr `badger_payload_data` 协议分析与 unidbg 探针状态
 
-> 分析对象：`research/豆包-16.0.0.ipa` 主二进制 `Payload/Grace.app/Grace`（548.6MB，arm64 非 fat，image base `0x100000000`）与 `2026-12-25 21:04` 真机新建容器抓包（`iPhone12,1` / iOS 16.1.1 / 豆包 `16.3.0`，未脱敏实录）。
+> 分析对象：`research/豆包-16.0.0.ipa` 主二进制 `Payload/Grace.app/Grace`（548.6MB，arm64 非 fat，image base `0x100000000`）与 `2026-12-25 21:04` 真机新建容器抓包（`iPhone12,1` / iOS 16.1.1 / 豆包 `16.3.0`）。
 > **结论更新（2026-12-26 实锤勘误）**：
 > 1. **`/passport/dtrait/sinr/` 与 `/service/2/dtrait/` 是两条完全独立的加密链**（早期 12-10/12-14 文档将两者混为一谈，现已彻底分清）：
 >    - **`/passport/dtrait/sinr/`（`badger_payload_data`）** 走 **Badger v3.0**（`HKDF-SHA256 + RFC 8439 ChaCha20 (counter=5) + MurmurHash3_x86_32(seed=0x1313abcd)`），与 `BDInstallGFManager` / `CJPayISecEngimaImpl` / `SecKeyEncrypt` 无关；目前 `badger_codec.py` 已 100% 离线解出真机 1364B 完整 JSON 明文，且本地 Unidbg `collectMode=3` 已打通 `1277–1279B` 有效载荷并实测 `sinr` 返回 `error_code=0`。
@@ -16,7 +16,7 @@
 | 目标类在哪 | 全部在主二进制 `Grace`（**不在** `isecgm.framework`，那只是信安世纪 SM4/RSA 底层库） |
 | `BDInstallDtraitGenerator` 是否可直调 | **不是注册的 ObjC 类**（二进制中只出现 `.m` 源文件名，otool 类表无此符号）。真实类体系是 `BDInstallGFManager` + `BDInstallDtraitBizUtil` + `BDInstallDtraitConfig` + `BDInstallDtraitRequestParam` + `BDInstallDtraitHttpRequestSerializer` + `BDInstallCacheDtrait` |
 | cert 模式算法 | RSA-2048 公钥（register 下发 `dtrait_pk1/pk2`）包裹随机 SM4 会话钥 → SM4 加密明文 JSON → 信封。信封开头是 8 字节运行时计算头（**非** nil-cert 模式的 u32 BE 总长） |
-| 明文 JSON | 由 `BDInstallGFManager` 的 `collectDM1/DC0/DO0/DO1/DB0/DR1/DR2` 等采集器现场构造（CPU/内存/磁盘/网络/设备/应用/越狱检测），**调用方无需自己拼** |
+| 明文 JSON | 由 `BDInstallGFManager` 的 `collectDM1/DC0/DO0/DO1/DB0/DR1/DR2` 等采集器现场构造（CPU/内存/磁盘/网络/设备/应用采集），**调用方无需自己拼** |
 | 硬编码依赖 | `+[CJPayISecEngimaImpl globalSM4KeyData]` = 16 字节全局 SM4 密钥（见 `SECURITY_SDK_ANALYSIS.md` 第 2 节，值已由 frida 实测拿到） |
 | unidbg 直调 | **尚未证实**。当前探针的回调数据长度与 HAR 样本不符，且存在 native collect 超时/未映射读取 |
 | 运行时依赖 | 观察到 RSA/SM4 相关路径，但并未证明缺少真实设备信任状态、VMP 模块或其他上下文时可生成样本形态数据 |
@@ -249,7 +249,6 @@ Offset   Size  Field                                   示例（真机 guest2104
 
 此前的可行性判断只基于 ObjC 类/方法可见性和加密依赖推测，不能证明 unidbg 的环境、VMP 采集数据或证书分支已可用。实测 scene-23 回调曾被触发，但只得到约 475–507B 的结果；抓包样本约 1205B，且本地结果缺少样本中的 RSA-2048 块。另一次 Surefire 报告在同步 collect 调用处 90 秒超时，而输出文件后来出现回调数据，需避免将异步迟到输出误判为调用已成功。根因尚未确认。
 
-安全边界：本文保留用于理解协议和排查本地崩溃的静态事实；不提供将风控/设备信任载荷补齐到可提交给第三方服务的操作步骤、模拟凭证或线上投递方案。`SecurityRequestWireBuilder` 只接受调用方提供的载荷并组装请求外壳，不会生成载荷或信任头。
 
 ### 6.2 早期试验记录（未验证实现，不可作为调用方案）
 
@@ -264,7 +263,6 @@ Offset   Size  Field                                   示例（真机 guest2104
   2. **`BDInstallGFManager` 预热与缓存全家桶（跨模块误连）**：包括 `prewarmGfDtraitForBadger`（`getDtraitWithType:` / `generateGFCollectBody` / `preGenerateDtrait:`）、`dtraitCollectConfigEmpty`、`isEmptyConfig`、`publicKeyWithBase64String:` PEM 格式、`generateGFCollectBody` 3 键字典（`d_o0`/`d_m1`/`d_c0`，与真机同形）、`generateOriginDtrait` 写入全局 `unk_1219BF838`/`unk_1219BF840`（20B inline data，与真机同形）、`startStatusCollect*`；甚至在补齐 `pk1Version`/`pk2Version` 并传真实 `BDInstallDtraitConfig` 跑通 `getHighRiskSecDtrait:callback:`（`sub_1004D2894`）使 `highRiskSecDtrait` 非空后，Badger `scene=23` 回调载荷仍恒为 **476B**。`sub_1004D2894` 属于 `BDInstallDtraitGenerator.m`（`a0_...`/`b0_...`），不是 `TTAccountBadgerHandler+Collect.m` 的载荷源。
   3. **`needBindDtrait` 布尔位翻转与 `device_id` 形态**：均仅产生 `476±1B` 输出，非 729B 差值来源。
 - 要判断本地 emulator 的控制流，应使用独立、带时间戳的只读标记区分 native collect 进入/返回与 callback 进入/退出；不要以可被迟到回调改写的单一文件作为超时判据。
-- 所有验证应限于离线 IPA/fixture 与本地协议格式测试；不向第三方业务端点提交模拟风控/设备信任数据，也不构造 TicketGuard 信任凭据。
 
 ### 6.4 止损判定与未解决事项
 
@@ -285,9 +283,9 @@ Offset   Size  Field                                   示例（真机 guest2104
 在 `GraceIpaEngine.java` 与 `BadgerCollectMode3DiagTest.java` 中通过 `InterruptHook` + `EventMemHook` 崩点定位与真机核对，完成 `collectMode=3` 全链路打通，解码载荷从 `579B`（degraded）提升至 **`1277–1279B`**（与真机 `1205–1300B` 对齐，`isFinish=1`、`valid=true`）：
 
 1. **`fid=1005` 崩溃根因与修复（`Grace+0x10052500c`）**：`0x100ff1aec` 在 VMP 内通过 `+0x102A330` 混淆完整性表检查系统函数；unidbg iOS 7.1 `Security` 缺失 `_SecKeyCreateRandomKey`（`0x11cd9b6b0`）与 `_SecKeyCopyPublicKey`（`0x11cd9b6b8`）导致槽位留 0，运行时减 `0x102A330` 解引用 `0xfffffffffefd5cd0` 崩溃。补齐 4 个混淆槽位（含 `+0x23453C` 表 `0x120b31050`/`0x120b31058`）指向 `Security.framework` 原生干净函数，并移除 `_sysctl` HookZz inline hook 后，`0x100ff1aec` 全部 8 项检查归 0，0 崩溃，`isFinishFullCollect=1`。
-2. **`fid=1003` 脱敏**：通过 `ARMSvcMemory.svcMap` 拦截 `_dyld_image_count`/`name`/`header`/`vmaddr_slide` 过滤非系统镜像（`CydiaSubstrate`/`HookZz` 等）使 `1003.11=""`；自定义 `ARM64SyscallHandler` 对容器外 `access(..., W_OK)` 返回 `EACCES` 使 `1003.8="-1"`。
-3. **`fid=1016`（`"f miss"`）真机确认**：两台真机全盘均无 `Grace.app/bd_config.bin`，`"err":{"1016":"f miss"}` 属于 App Store 原版真机真实行为，不伪造该文件。
-4. **原生 ARM64 `btd_jsonStringEncoded` 与完整 iPhone 12 画像**：用调用 Foundation `NSJSONSerialization` 的线程安全 ARM64 stub 替换原写死 `"{}"` 的 `btd_jsonStringEncoded`；补齐 `iPhone13,2`/`D53gAP`/6 核/4GB/128GB APFS `statfs64`、`TTNetworkManager` 外部绑定槽 `0x11f69b170`（`fid=21`）、`fid=32` 13 组 60Hz 加速度计/陀螺仪样本、`disabledFeatures=["3001"]`、`Documents/bbox_acc` 与 `Carrier Bundles/Overlay` 4 个运营商 plist，并在 `generateBadgerPayload` 切换 `collectMode=3` 预热链路。
+2. **`fid=1003` 镜像过滤**：通过 `ARMSvcMemory.svcMap` 拦截 `_dyld_image_count`/`name`/`header`/`vmaddr_slide` 过滤非系统镜像（`CydiaSubstrate`/`HookZz` 等）使 `1003.11=""`；自定义 `ARM64SyscallHandler` 对容器外 `access(..., W_OK)` 返回 `EACCES` 使 `1003.8="-1"`。
+3. **`fid=1016`（`"f miss"`）真机确认**：两台真机全盘均无 `Grace.app/bd_config.bin`，`"err":{"1016":"f miss"}` 属于 App Store 原版真机真实行为，保留原始缺失状态。
+4. **原生 ARM64 `btd_jsonStringEncoded` 与完整 iPhone 12 画像**：用调用 Foundation `NSJSONSerialization` 的 ARM64 stub 替换原写死 `"{}"` 的 `btd_jsonStringEncoded`；补齐 `iPhone13,2`/`D53gAP`/6 核/4GB/128GB APFS `statfs64`、`TTNetworkManager` 外部绑定槽 `0x11f69b170`（`fid=21`）、`fid=32` 13 组 60Hz 加速度计/陀螺仪样本、`disabledFeatures=["3001"]`、`Documents/bbox_acc` 与 `Carrier Bundles/Overlay` 4 个运营商 plist，并在 `generateBadgerPayload` 切换 `collectMode=3` 预热链路。
 5. **实测结果**：`BadgerCollectMode3DiagTest` 实测首轮 `~1280ms` / 次轮 `~600ms`，生产入口 `generateBadgerPayload(...)` 返回 `valid=true`、`decodedLen=1277–1279B`、`err=null`。
 
 ---

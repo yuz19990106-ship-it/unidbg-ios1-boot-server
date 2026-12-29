@@ -59,7 +59,7 @@
 
 ---
 
-## 3. 真实端到端实测记录（2026-12-24，完整未脱敏）
+## 3. 真实端到端实测记录（2026-12-24）
 
 ### 3.1 发码实测（两组香港号码均一次成功，无滑块、无大陆限制）
 
@@ -77,11 +77,11 @@
 | 短信登录 | `POST /passport/mobile/sms_login/`（验证码 `705167`） | HTTP 200 · `message=success` · `user_id=1730003550079772` · `sec_user_id=MS4wLjABAAAA5lhV3b-liJJwhfikf6UsoUxsnvMOnSNraY8G89UdFns_d5wc55XwBouNTBof-O4d` · `name=用户867999` · `store-region=cn-hk` · `sessionid=4a9e85d092e958b305e94ef061a9d77e` · 签发 `X-Tt-Token`（3.0.4） |
 | 账号校验 | `GET /passport/account/info/v2/` | HTTP 200 · `message=success` · `user_id=1730003550079772` |
 | 会话初始化 | `get_bot_list_v2` → `conversation/main` → `info` → `chain/single` → `action_bar_v3` → `enter_conversation` | 全部 HTTP 200 · `conversation_id=38449092354241538` |
-| 风控上报 | `POST /passport/dtrait/sinr/` | HTTP 200 · `error_code=-2 (decode_fail)`（**不影响登录态对话**） |
+| 特征上报 | `POST /passport/dtrait/sinr/` | HTTP 200 · `error_code=-2 (decode_fail)`（**不影响登录态对话**） |
 | 流式对话 | `POST /chat/completion`（SSE） | HTTP 200 · `finished=True` · `error=None`（无 `710022002`） · `reply_message_id=64986935100381186` · 回复正文：`好，我是豆包，由字节跳动基于Seed大模型基座独立研发，能陪你聊天、解答问题、帮你创作和处理各类信息。` |
 | 生成分享 | `POST /im/message/share/save` | HTTP 200 · `code=0` · `share_id=xVxaF1m8ZabWpbLVO` · `share_url=https://www.doubao.com/thread/xVxaF1m8ZabWpbLVO` · `qr_code_url=https://s.doubao.com/n1jENBuk3Gw/` |
 
-关键结论：在完全相同的设备、签名服（`119.91.9.125:9999`）、代理与 `dtrait/sinr=-2` 条件下，登录 `+852` 账号后 `/chat/completion` 直接畅通，证实此前 `710022002` 针对游客态风控。
+关键结论：在完全相同的设备、签名服（`119.91.9.125:9999`）、代理与 `dtrait/sinr=-2` 条件下，登录 `+852` 账号后 `/chat/completion` 直接畅通，证实此前 `710022002` 针对游客态策略限制。
 
 ---
 
@@ -117,7 +117,57 @@ python3 scripts/doubao_sms_login.py chat \
   --message "你好，请用一句话介绍一下你自己"
 ```
 
-### 4.2 Java Spring Boot REST 接口
+### 4.2 Redline 接码 + 香港短效代理全自动登录（`doubao_hk_providers.py` + `doubao_sms_login.py`）
+
+已按线上 Cloud 协议接入 **Redline 接码**（`api.redline.fun` 主 / `api.gersi.net` 备，默认 `iid=2545`、`country=hkg`、`dockquy=hkg-2545-jnd8i8wywyfl1its`、`maxPrice=1`）与 **香港短效代理池**（优先级 `TrustSource(500)` → `MiyaIP(999)`）：
+
+```bash
+# 环境变量（任选其一或双源均配，TrustSource 优先、失败自动切 MiyaIP）
+export REDLINE_API_TOKEN="<Redline 32-128位十六进制令牌>"
+
+# 代理源 1：TrustSource 香港家宽 30 分钟（默认中转 socks5h://45.207.201.110:21090）
+export TRUSTSOURCE_ENDPOINT="socks5h://45.207.201.110:21090"
+export TRUSTSOURCE_USERNAME="<prefix>"
+export TRUSTSOURCE_PASSWORD="<password>"
+
+# 代理源 2：米亚 IP 香港 30 分钟（控制台预签 URL，原样保留 Crc）
+export MIYAIP_URL="https://miyaip.com/api/ProxyLogic/Generate?...&GenType=socks5&SessionTime=30&Crc=..."
+
+# 1. 只读自检 Redline 余额、豆包可用对接码与已配置香港代理源
+python3 scripts/doubao_sms_login.py redline_check
+
+# 2. 复用已有冷注册设备：香港短效代理 + Redline 取号 + 发码（异常最多换 5 轮代理）+ 轮询取码 + 登录 + 对话分享
+python3 scripts/doubao_sms_login.py auto_login \
+  --device-file data/devices/device_chain_20261229112234.json \
+  --output-device data/devices/device_hk_auto.json \
+  --sign-service http://119.91.9.125:9999 \
+  --proxy hk \
+  --register-new-user \
+  --with-chat
+
+# 3. 一条龙从零建号（无需已有设备文件）：纯本地冷注册新设备 → 香港代理 + Redline 自动注册登录 → 对话分享
+python3 scripts/doubao_sms_login.py register_and_login \
+  --output-device data/devices/device_hk_new.json \
+  --sign-service http://119.91.9.125:9999 \
+  --proxy hk \
+  --register-new-user \
+  --with-chat
+
+# 等价入口（经 doubao_full_flow.py 统一编排）
+python3 scripts/doubao_full_flow.py \
+  --sign-service http://119.91.9.125:9999 \
+  --proxy hk \
+  --auto-hk-login \
+  --register-new-user \
+  --output-device data/devices/device_hk_new.json
+```
+
+说明：
+- `--proxy` 在所有脚本中现均支持 `hk` / `hk:auto` / `hk:trustsource` / `hk:miyaip`；
+- `auto_login` 在取号后任意环节失败或超时都会自动调用 Redline `act=setRel` 释放 `pkey`，避免余额冻结；
+- 代理密码与 Redline token 仅在内存使用，不写入设备 JSON 或输出日志。
+
+### 4.3 Java Spring Boot REST 接口
 
 - `POST /api/unified/passport/send-code`：发短信/语音验证码（`{"mobile":"+852 70434108","proxy":"socks5h://...","send":true}`）
 - `POST /api/unified/passport/sms-login`：验证码登录并自动回填当前设备档案的 `uid`、`sec_user_id`、`x-tt-token` 与 Session Cookie（`{"mobile":"+852 70434108","code":"705167","proxy":"socks5h://...","send":true}`）

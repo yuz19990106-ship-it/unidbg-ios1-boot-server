@@ -1,6 +1,6 @@
-# MSSDK 请求与响应协议解析（iOS 16.0.0，未脱敏原样记录）
+# MSSDK 请求与响应协议解析（iOS 16.0.0）
 
-> 分析对象：本地冷启动抓包 `data/captured/api-normal.doubao.com_2026_12_09_13_09_33.har`（共 147 条）中发往 `https://mssdk.bytedance.com` 的两条安全上报请求与响应：
+> 分析对象：本地冷启动抓包 `data/captured/api-normal.doubao.com_2026_12_09_13_09_33.har`（共 147 条）中发往 `https://mssdk.bytedance.com` 的两条上报请求与响应：
 > - `POST /ri/report`（HAR 1-based `#70` / 0-based `#69`，`mode=3`）
 > - `POST /sdi/get_token`（HAR 1-based `#67` / 0-based `#66`，`mode=2`）
 >
@@ -144,7 +144,7 @@ message MssdkResponseEnvelope {
   uint32 magic_version = 1; // 0x40240624 (1076102692)
   uint32 envelope_ver  = 2; // 2
   uint32 mode          = 5; // 仅 /sdi/get_token 出现，值=2
-  bytes  token_blob    = 6; // 服务端返回密文/安全令牌块（ri=32B, sdi=64B）
+  bytes  token_blob    = 6; // 服务端返回密文/令牌块（ri=32B, sdi=64B）
   sint64 server_ts_ms  = 7; // 仅 /ri/report 出现，ZigZag 编码毫秒时间戳
   uint64 resp_ts_ms    = 8; // 仅 /ri/report 出现，原始 varint 毫秒时间戳
 }
@@ -243,7 +243,7 @@ message MssdkResponseEnvelope {
 | `f1` | `varint` (0) | `0x40240624`（`1076102692`） | 响应魔数 |
 | `f2` | `varint` (0) | `2` | 信封版本 |
 | `f5` | `varint` (0) | `2` | 回显请求模式 `mode=2` |
-| `f6` | `bytes` (2, 64B) | `169e2a0fe0207047bfb6ae74111249e76e6dcd6f67b8931e7d791c9c17110fc161748b3f6e8b547ece435c48ea02b4846e54ab55dc1c55816b46c068bbc927b2` | 服务端返回 64B 安全 token 密文块（16B 对齐） |
+| `f6` | `bytes` (2, 64B) | `169e2a0fe0207047bfb6ae74111249e76e6dcd6f67b8931e7d791c9c17110fc161748b3f6e8b547ece435c48ea02b4846e54ab55dc1c55816b46c068bbc927b2` | 服务端返回 64B token 密文块（16B 对齐） |
 
 ---
 
@@ -263,7 +263,7 @@ Protobuf `sint64` 对非负时间戳 `ts` 的编码为 `ts << 1`，解码公式�
 
 ---
 
-## 5. 16.3.0 最新真机新建容器抓包对照与 MetaSec 原生调用链（2026-12-26 实测更新，未脱敏）
+## 5. 16.3.0 最新真机新建容器抓包对照与 MetaSec 原生调用链（2026-12-26 实测更新）
 
 > 数据源：`2026-12-25 21:04` 真机 `iPhone12,1`（iOS 16.1.1 / 豆包 `16.3.0 (16030045)`）新建空白 Crane 容器冷启动至首次游客 `/chat/completion` 成功抓包（`/Users/tbs/.hermes/cache/scratch/doubao163/records.jsonl` + `/private/tmp/reqable_guest_2104/capture/`，`device_id=2319294798814256`，`install_id=2319294798818352`）。
 
@@ -280,7 +280,7 @@ Protobuf `sint64` 对非负时间戳 `ts` 的编码为 `ts << 1`，解码公式�
 | **是否带 `bd-ticket-guard` v3 头** | 否 | **是**（全带 `version: 3`、`ree-public-key`、`sec-ts`、`static-sign`、`client-data`） | Python 转发层已叠加 v3 头 |
 | **`User-Agent`** | `ByteDance-MSSDK` | `Grace 16.3.0 rv:16030045 (iPhone; iOS 16.1.1; zh_CN) Cronet` | `ByteDance-MSSDK` |
 
-### 5.2 `guest2104` 逐包未脱敏 Protobuf 摘要
+### 5.2 `guest2104` 逐包 Protobuf 摘要
 
 - **`id=635` `POST https://mssdk.bytedance.com/sdi/get_token`**（`x-ss-stub: 61126B1370D09BDE6D28849C0AE103C1`）：
   - 请求体 `1076B`：`f1=0x40400844`, `f2=2`, `f3=2`, `f4=1056B`（`head12=bce3031ce5a18fd7c9d4a27f`, `tail8=4d07d872f4b3dcf4`, 熵 `7.83`）, `f5=1798203872557`

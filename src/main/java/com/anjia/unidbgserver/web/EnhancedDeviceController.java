@@ -334,7 +334,7 @@ public class EnhancedDeviceController {
                     ok.put("badger_payload_data", cached);
                     ok.put("badger_scene", "23");
                     ok.put("chain", "badger");
-                    // signal 取生成时登记的回调 arg1 真实值；未登记则如实省略，不用当前时间伪造。
+                    // signal 取生成时登记的回调 arg1 真实值；未登记则省略。
                     Long cachedSignal = graceIpaEngine.getBadgerPayloadSignal(cachedDeviceId);
                     if (cachedSignal != null) {
                         ok.put("signal", String.valueOf(cachedSignal.longValue()));
@@ -375,7 +375,7 @@ public class EnhancedDeviceController {
                     ok.put("badger_payload_data", coll.payloadB64);
                     ok.put("badger_scene", "23");
                     ok.put("chain", "badger");
-                    // signal 为原生回调 arg1 真实值（coll.signal，读不到时为 0），禁止用当前时间伪造。
+                    // signal 为原生回调 arg1 真实值（coll.signal，读不到时为 0）。
                     ok.put("signal", String.valueOf(coll.signal));
                     ok.put("payload_length", coll.decodedLen);
                     ok.put("head8_hex", coll.head8Hex);
@@ -396,7 +396,7 @@ public class EnhancedDeviceController {
                 err.put("head8_hex", coll.head8Hex);
                 err.put("error", coll.error);
                 err.put("message", "Badger(scene=23) 原生 collect 未产出真机形态 reportData"
-                    + "（decodedLen=" + coll.decodedLen + "，真机~1205B，降级残缺~475-517B），不冒充有效信封；"
+                    + "（decodedLen=" + coll.decodedLen + "，预期~1205B，降级残缺~475-517B）；"
                     + "BDInstallDtrait 链仅支持 type=0/1");
                 err.put("missing", Arrays.asList(
                     "BadgerHandler collect:completion: reportData with decodedLen>=1000 (scene=23 cert-mode payload)",

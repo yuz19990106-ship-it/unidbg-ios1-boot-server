@@ -12,7 +12,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
-/** 纯单元测试，无需 IPA / 设备 / 真实 App Attest 运行时。锁定缺口契约：不伪造任何材料。 */
+/** 纯单元测试，无需 IPA / 设备 / 真实 App Attest 运行时，校验 501 缺口契约。 */
 class BdTicketGuardControllerTest {
 
     @Test
@@ -26,7 +26,7 @@ class BdTicketGuardControllerTest {
             .andExpect(jsonPath("$.available").value(false))
             .andExpect(jsonPath("$.status").value("unavailable_no_native_app_attest"))
             .andExpect(jsonPath("$.device_id").value("1001"))
-            // 关键：headers / material 恒为空，绝不返回伪造 cert/sn/签名
+            // 关键：headers / material 恒为空
             .andExpect(jsonPath("$.headers").isEmpty())
             .andExpect(jsonPath("$.material").isEmpty())
             .andExpect(jsonPath("$.material_fields").value(org.hamcrest.Matchers.contains(

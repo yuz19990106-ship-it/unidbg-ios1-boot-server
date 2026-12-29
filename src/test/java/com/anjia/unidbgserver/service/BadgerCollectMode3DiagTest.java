@@ -557,7 +557,7 @@ class BadgerCollectMode3DiagTest {
                                     if (oldlenp != 0L) {
                                         UnidbgPointer.pointer(e, oldlenp).setLong(0, 0L);
                                     }
-                                    System.out.println("[DIAG-SYSCTL] intercepted CTL_NET NET_RT_IFLIST -> clean 0B (bypassed bridge100 overflow)");
+                                    System.out.println("[DIAG-SYSCTL] intercepted CTL_NET NET_RT_IFLIST -> clean 0B (avoided bridge100 overflow)");
                                     return HookStatus.LR(e, 0L);
                                 }
                             }

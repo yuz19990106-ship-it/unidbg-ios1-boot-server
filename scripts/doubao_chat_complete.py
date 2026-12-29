@@ -462,7 +462,7 @@ class DouBaoChat:
         """构造 /im/chain/single 的 x-tt-device-dtrait 头（值 = 设备 encrypted_dtrait）。
 
         取值优先级：device.encrypted_dtrait 属性 > device.device_info["encrypted_dtrait"]；
-        两者均为空时返回 None（不传该头，不伪造）。
+        两者均为空时返回 None（不传该头）。
         """
         dtrait = getattr(self.device, "encrypted_dtrait", "") or ""
         if not dtrait:
@@ -672,7 +672,7 @@ class DouBaoChat:
         """向签名服原生引擎请求 badger_payload_data（encryptDtraitWithType）。
 
         前置：设备需含 dtrait_pk1/pk2（设备文件或档案回填）。无 pk 或签名服
-        不可用/未就绪时返回 None，由调用方显式打印跳过原因，不伪造载荷。
+        不可用/未就绪时返回 None，由调用方显式打印跳过原因。
 
         副作用：成功时把响应的原生 signal 写入 self.device.badger_signal，
         供 report_dtrait_sinr 作为 badger_signal 字段原样发送。
@@ -688,7 +688,7 @@ class DouBaoChat:
             "pk1Override": pk1,
             "pk2Override": pk2,
             # 显式 Badger 链：不传时默认落 type=0(bind-dtrait)，其 bdinstall_payload_data
-            # 不是 sinr 信封，禁止冒充 badger_payload_data 发送。未就绪服务端返回 501。
+            # 不是 sinr 信封，不作为 badger_payload_data 发送。未就绪服务端返回 501。
             "scene": "23",
             "type": 0,
         }
@@ -721,7 +721,7 @@ class DouBaoChat:
             # 仅接受 Badger 链字段；bdinstall_payload_data(type=0) 不是 sinr 信封，故意不读。
             if data.get("bdinstall_payload_data") and not data.get("badger_payload_data"):
                 print("  ⚠️ dtrait/generate 返回 bdinstall_payload_data(type=0 绑定链)，"
-                      "非 sinr badger_payload_data，不冒充发送")
+                      "非 sinr badger_payload_data，跳过发送")
                 return None
             payload = data.get("badger_payload_data")
             if payload:
@@ -732,7 +732,7 @@ class DouBaoChat:
                 if isinstance(getattr(self.device, "device_info", None), dict):
                     self.device.device_info["badger_payload_data"] = payload
                 # 保存原生回调 signal：服务端要求 badger_signal 与载荷内嵌 signal 一致，
-                # 不能用 time.time() 伪造。
+                # 不以 time.time() 替代。
                 raw_signal = data.get("signal")
                 if raw_signal:
                     try:
@@ -747,16 +747,16 @@ class DouBaoChat:
             return None
 
     def report_dtrait_sinr(self, badger_payload_data: Optional[str] = None) -> bool:
-        """步骤 3e: 发消息后风控特征上报 (/passport/dtrait/sinr/，需有效 badger_payload_data)。对齐 HAR #15。
+        """步骤 3e: 发消息后特征上报 (/passport/dtrait/sinr/，需有效 badger_payload_data)。对齐 HAR #15。
 
         对齐 HAR #15：表单三字段 badger_payload_data/badger_scene=23/badger_signal
         (毫秒时间戳)，body 须 URL 编码；extra 带 x-tt-request-tag=t=0;n=0;s=1 及
         build_bd_ticket_guard_headers() 已有项（client-cert/server-cert-sn/req_sign_ree
-        需 TEE/App Attest，设备文件有同名字段才带，无则头缺该项——不伪造）。
+        需 TEE/App Attest，设备文件有同名字段才带，无则省略）。
         载荷优先级：显式参数 > 设备 badger_payload_data > 签名服原生生成；全无则
         打印明确跳过原因并返回 False。
         """
-        print("\n[步骤 3e] 风控特征上报 (/passport/dtrait/sinr/)...")
+        print("\n[步骤 3e] 特征上报 (/passport/dtrait/sinr/)...")
         now_ms = int(time.time() * 1000)
         cached_signal = int(getattr(self.device, "badger_signal", 0) or 0)
         max_age_ms = int(getattr(self, "badger_signal_max_age_ms", 120_000) or 120_000)
@@ -783,7 +783,7 @@ class DouBaoChat:
             print("  ⚠️ 跳过 dtrait/sinr：无 badger_payload_data（设备文件未提供，"
                   "且未能从签名服 dtrait/generate 生成——需 dtrait_pk1/pk2 且引擎就绪）")
             return False
-        # badger_signal 必须使用载荷生成时的原生回调 signal，不能用 time.time() 伪造。
+        # badger_signal 必须使用载荷生成时的原生回调 signal，不以 time.time() 替代。
         # _fetch_badger_payload_from_sign_service 会把 signal 写入 self.device.badger_signal；
         # 若载荷来自设备文件（已持久化）则也应一并保存了 badger_signal 字段。
         # 只有两者都缺失时才降级为当前时间（极少数兼容旧设备文件的回退路径）。

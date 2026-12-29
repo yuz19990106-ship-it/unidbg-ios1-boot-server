@@ -273,7 +273,7 @@ class DouBaoV16FlowTest(unittest.TestCase):
 
     def test_chain_single_carries_x_tt_device_dtrait_only_when_present(self):
         # HAR #886/#899：/im/chain/single 请求头带 x-tt-device-dtrait（值 = 设备 encrypted_dtrait，
-        # 与 /service/2/dtrait/ 逐字节一致）；设备无 encrypted_dtrait 时不带该头（不伪造）。
+        # 与 /service/2/dtrait/ 逐字节一致）；设备无 encrypted_dtrait 时不带该头。
         def run_history(dev, dtrait_attr=None):
             if dtrait_attr is not None:
                 dev.encrypted_dtrait = dtrait_attr
@@ -501,7 +501,7 @@ class DouBaoV16FlowTest(unittest.TestCase):
         self.assertEqual(hdrs["bd-ticket-guard-ree-public-key"], "SREE")
         self.assertEqual(json.loads(base64.b64decode(hdrs["bd-ticket-guard-client-data"]))["req_sign_ree"], "SSIGN")
 
-        # 签名服 501 缺口（当前真实契约）时整组头不发、不伪造空签名、不抛异常
+        # 签名服 501 缺口（当前契约）时整组头不发、不填充空签名、不抛异常
         dev2 = DouBaoDevice(device_info={"device_id": "1001"}, bd_ticket_guard_from_sign_service=True)
         fake501 = FakeResponse(501, {"available": False, "missing": ["no DCAppAttestService"]})
         with patch("doubao_device_manager.requests.post", return_value=fake501):

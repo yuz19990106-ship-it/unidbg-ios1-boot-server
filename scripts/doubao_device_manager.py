@@ -37,6 +37,30 @@ JULIANG_PROXY_API_URL = (
     "&trade_no=2657264786002268&sign=f3d5194f928d65925f4af6905b1b721b"
 )
 _PROXY_SOCKS_RE = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}:\d{2,5}$")
+_HK_PROXY_ALIASES = {
+    "hk": "auto",
+    "hk:auto": "auto",
+    "hk:trustsource": "trustsource",
+    "trustsource": "trustsource",
+    "hk:miyaip": "miyaip",
+    "miyaip": "miyaip",
+}
+
+
+def _parse_hk_proxy_mode(proxy: Optional[str]) -> Optional[str]:
+    if not proxy:
+        return None
+    return _HK_PROXY_ALIASES.get(str(proxy).strip().lower())
+
+
+def _mask_proxy_display(proxy_url: Optional[str]) -> str:
+    if not proxy_url:
+        return ""
+    try:
+        from doubao_hk_providers import mask_proxy_url
+        return mask_proxy_url(proxy_url)
+    except Exception:
+        return str(proxy_url)
 
 
 def has_brotli_decoder() -> bool:
@@ -66,6 +90,7 @@ def resolve_proxy(proxy: Optional[str]) -> Optional[str]:
     """把 --proxy 参数归一化为 requests 可用的代理 URL。
 
     - None/空 → None（直连）
+    - ``hk`` / ``hk:auto`` / ``hk:trustsource`` / ``hk:miyaip`` → 从香港短效代理池（TrustSource -> MiyaIP）取出口
     - ``getips?...`` 巨量取 IP 链接（或 juliangip.com 域名）→ 现取一个新 IP
     - ``ip:port`` → 补 ``socks5h://`` 前缀
     - 已带 scheme 的完整代理 URL 原样返回
@@ -73,6 +98,10 @@ def resolve_proxy(proxy: Optional[str]) -> Optional[str]:
     if not proxy:
         return None
     p = proxy.strip()
+    hk_mode = _parse_hk_proxy_mode(p)
+    if hk_mode is not None:
+        from doubao_hk_providers import HKProxyPool
+        return HKProxyPool.from_env(preferred=hk_mode).acquire().to_url()
     if p in ("auto", "juliang", "巨量"):
         return fetch_socks5_proxy()
     if "getips" in p or "juliangip.com" in p:
@@ -113,7 +142,7 @@ def new_trace_id() -> str:
 
 
 def build_url_with_params(base_url: str, params: Dict[str, Any]) -> str:
-    """安全合并 URL 已有 query 与附加参数，使用 %20 编码空格，避免重复 ?。"""
+    """合并 URL 已有 query 与附加参数，使用 %20 编码空格，避免重复 ?。"""
     split = urllib.parse.urlsplit(base_url)
     merged = dict(urllib.parse.parse_qsl(split.query, keep_blank_values=True))
     for k, v in params.items():
@@ -253,13 +282,24 @@ class DouBaoDevice:
         self.session.trust_env = False
         raw_proxy = proxy or os.environ.get("DOUBAO_PROXY")
         self._proxy_auto_url: Optional[str] = None
+        self._hk_proxy_mode: Optional[str] = None
+        self._hk_proxy_pool: Any = None
         if raw_proxy:
             _rp = str(raw_proxy).strip()
-            if _rp in ("auto", "juliang", "巨量"):
-                self._proxy_auto_url = JULIANG_PROXY_API_URL
-            elif "getips" in _rp or "juliangip.com" in _rp:
-                self._proxy_auto_url = _rp if "://" in _rp else f"https://{_rp}"
-        self.proxy = resolve_proxy(raw_proxy)
+            _hk_mode = _parse_hk_proxy_mode(_rp)
+            if _hk_mode is not None:
+                from doubao_hk_providers import HKProxyPool
+                self._hk_proxy_mode = _hk_mode
+                self._hk_proxy_pool = HKProxyPool.from_env(preferred=_hk_mode)
+                self.proxy = self._hk_proxy_pool.acquire().to_url()
+            else:
+                if _rp in ("auto", "juliang", "巨量"):
+                    self._proxy_auto_url = JULIANG_PROXY_API_URL
+                elif "getips" in _rp or "juliangip.com" in _rp:
+                    self._proxy_auto_url = _rp if "://" in _rp else f"https://{_rp}"
+                self.proxy = resolve_proxy(raw_proxy)
+        else:
+            self.proxy = None
         if self.proxy:
             self.session.proxies = {"http": self.proxy, "https": self.proxy}
 
@@ -354,11 +394,29 @@ class DouBaoDevice:
             "boot_usec": self.boot_usec,
         }
 
+    def set_proxy(self, proxy_url: Optional[str]) -> None:
+        """动态切换当前设备的出口代理（供短效代理换 IP 重试使用）。"""
+        self.proxy = proxy_url or None
+        if self.proxy:
+            self.session.proxies = {"http": self.proxy, "https": self.proxy}
+        else:
+            self.session.proxies = {}
+
     def refresh_proxy(self) -> bool:
-        """刷新自动取 IP 的出口代理（仅当构造时传了 auto/巨量取IP链接且未 pin_proxy）；失败返回 False。"""
+        """刷新自动取 IP 的出口代理（支持香港短效池与巨量动态代理，未 pin_proxy 时生效）。"""
         if self.pin_proxy:
             print("  🔒 已锁定出口代理（pin_proxy=True），跳过中途换 IP")
             return False
+        if self._hk_proxy_pool is not None:
+            try:
+                ep = self._hk_proxy_pool.acquire()
+                new_proxy = ep.to_url()
+            except Exception as exc:  # noqa: BLE001
+                print(f"⚠️ 刷新香港短效代理失败: {exc}")
+                return False
+            self.set_proxy(new_proxy)
+            print(f"  ↻ 已刷新香港短效代理({ep.provider}): {ep.masked_url()}")
+            return True
         if not self._proxy_auto_url:
             return False
         try:
@@ -366,9 +424,8 @@ class DouBaoDevice:
         except Exception as exc:  # noqa: BLE001
             print(f"⚠️ 刷新出口代理失败: {exc}")
             return False
-        self.proxy = new_proxy
-        self.session.proxies = {"http": new_proxy, "https": new_proxy}
-        print(f"  ↻ 已刷新出口代理: {new_proxy}")
+        self.set_proxy(new_proxy)
+        print(f"  ↻ 已刷新出口代理: {_mask_proxy_display(new_proxy)}")
         return True
 
     def sync_timing_to_sign_service(self, force: bool = False) -> bool:
@@ -610,6 +667,18 @@ class DouBaoDevice:
             "odin_tt",
             "odin_tt_v2",
             "ttreq",
+            "dtrait_pk1",
+            "dtrait_pk2",
+            "dtrait_pk1_version",
+            "dtrait_pk2_version",
+            "encrypted_dtrait",
+            "x_ms_token",
+            "badger_sec_ts",
+            "badger_sec_ts_v2",
+            "badger_signal",
+            "badger_payload_data",
+            "device_type",
+            "os_version",
             "uid",
             "sec_user_id",
             "mobile",
@@ -619,6 +688,7 @@ class DouBaoDevice:
             val = getattr(self, field, "")
             if val:
                 info[field] = val
+        info["xss_early_stage"] = bool(getattr(self, "xss_early_stage", False))
         rebuilt = self.build_cookie_header()
         if rebuilt:
             self.cookie = rebuilt
@@ -987,7 +1057,7 @@ class DouBaoDevice:
         签名服当前恒回 501 available=false（见 BdTicketGuardController），此时返回空 dict
         并打印缺口；未来签名服接入真机 App Attest 原生路径后返回 material 时才取材。
         本方法是模块级 requests.post —— 绝不使用 self.session（其代理指向外网出口，
-        无法连 127.0.0.1 签名服），也绝不伪造任何 cert/sn/签名值。
+        无法连 127.0.0.1 签名服），也不填充任何 cert/sn/签名值。
         """
         if self._bd_ticket_guard_unavailable:
             return {}
@@ -998,7 +1068,7 @@ class DouBaoDevice:
                 timeout=10,
             )
         except requests.RequestException as exc:
-            print(f"⚠ bd-ticket-guard 签名服取材失败（保持无材料头，不伪造）: {exc}")
+            print(f"⚠ bd-ticket-guard 签名服取材失败（保持无材料头）: {exc}")
             return {}
         if resp.status_code != 200:
             if resp.status_code == 501:
@@ -1354,7 +1424,7 @@ class DouBaoDevice:
             material = self._fetch_bd_ticket_guard_material_from_sign_service()
 
         def _pick(device_field: str) -> str:
-            # 设备文件显式字段优先；否则用签名服材料（可为空 -> 该头缺项不伪造）
+            # 设备文件显式字段优先；否则用签名服材料（可为空 -> 该头省略）
             return str(self.device_info.get(device_field) or material.get(device_field) or "")
 
         req_sign = _pick("bd_ticket_req_sign_ree")
@@ -1363,7 +1433,7 @@ class DouBaoDevice:
                 return self._build_local_ree_v2_headers(
                     path=path, include_cert=include_cert, ticket=ticket
                 )
-            # 无真实 req_sign_ree 材料：整组头不发，绝不用空串伪造 client-data
+            # 无真实 req_sign_ree 材料：整组头不发，不填充空串 client-data
             return {}
         payload = json.dumps(
             {

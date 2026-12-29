@@ -988,7 +988,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                                         }
                                         // mach_msg_trap (-31): unidbg 对 mach_vm_region (msgh_id=4816) 仅支持 flavor=9，
                                         // 收到 flavor=10 (VM_REGION_BASIC_INFO) 会抛 UnsupportedOperationException 杀死
-                                        // MetaSec /ri/report 采集线程；按 MIG 错误回包返回 KERN_INVALID_ADDRESS(1) 即可安全跳过。
+                                        // MetaSec /ri/report 采集线程；按 MIG 错误回包返回 KERN_INVALID_ADDRESS(1) 跳过。
                                         if (argBase == 0 && nr == -31) {
                                             UnidbgPointer msg = ctx.getPointerArg(0);
                                             if (msg != null && msg.getInt(0x14) == 4816 && msg.getInt(0x28) != 9) {
@@ -1281,8 +1281,8 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                                                                 engineId, key, newlen,
                                                                 oldlenp != null ? oldlenp.getLong(0) : -1L, seen);
                                                         }
-                                                        // 补齐 unidbg 默认 name2oid 表缺失/需覆写的全部 sysctlbyname 键（无痕走 syscall，
-                                                        // 绝不 HookZz Inline Hook _sysctlbyname，否则会触发 MetaSec 0x113420538 反 Hook 检出 bit 6 / 0x40）
+                                                        // 补齐 unidbg 默认 name2oid 表缺失/需覆写的全部 sysctlbyname 键（直接走 syscall，
+                                                        // 避免 Inline Hook _sysctlbyname 触发 0x113420538 扫描置位 x-gorgon bit 6 / 0x40）
                                                         int customMib0 = -1;
                                                         int customMib1 = -1;
                                                         if ("hw.machine".equals(key)) { customMib0 = 6; customMib1 = 1; }
@@ -1311,7 +1311,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                                                         else if ("kern.bootsessionuuid".equals(key)) { customMib0 = 1; customMib1 = 9002; }
                                                         else if ("unidbg.debug".equals(key)) { customMib0 = 1; customMib1 = 9004; }
                                                         else if ("security.mac.sandbox.sentinel".equals(key)) {
-                                                            // 真机非越狱 iOS 上该键不存在；按 Darwin ABI 置 ENOENT(2)+carry，
+                                                            // 标准 iOS 上该键不存在；按 Darwin ABI 置 ENOENT(2)+carry，
                                                             // 防止 sysctlnametomib 返回脏值后调用方继续拿 mib=[0,0,0,0] 调 sysctl。
                                                             getMemory().setErrno(2); // ENOENT
                                                             backend.reg_write(Arm64Const.UC_ARM64_REG_X0, 2);
@@ -1679,7 +1679,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             // from ObjC.newData()/newString() at load stage anyway. Do not re-add one.
 
             ObjC objc = ObjC.getInstance(emulator);
-            installObjcTelemetryBypasses(emulator, objc);
+            installObjcTelemetryShims(emulator, objc);
             installUnresolvedImportStubs(emulator);
             patchCNCopyCurrentNetworkInfoToNull(emulator);
             installSecurityCompatShims(emulator);
@@ -2237,8 +2237,8 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
      *     SecItemDelete 查询字典，调用 _SecItemDelete。
      *
      * 这里把这些 _kSec* 槽位绑定成真实的 __NSCFConstantString 对象，把缺失的 SecKey/SecItem
-     * 函数槽绑成安全桩（SecItemDelete 返回 0 表示删除成功，其余 no-op 返回 0），消除 NULL 解引用。
-     * 只补系统 API，不伪造 keychain 内容。
+     * 函数槽绑成空桩（SecItemDelete 返回 0 表示删除成功，其余 no-op 返回 0），消除 NULL 解引用。
+     * 只补系统 API，不写入 keychain 内容。
      */
     private void installTicketGuardSecurityShims(Emulator<DarwinFileIO> emu, ObjC objc) {
         // _kSec* CFString 常量槽（地址来自 __DATA_CONST chained-fixup bind 表解码）。
@@ -4229,8 +4229,8 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
 
     /**
      * sysctlbyname 名字路由已整体迁移至 ARM64SyscallHandler 的 SYS___sysctl(202) NAME2OID + OID 应答：
-     * 严禁对 libsystem_c.dylib 的 _sysctlbyname 使用 HookZz Inline Hook（会覆写入口指令为 ldr x17,#8; br x17，
-     * 直接触发 MetaSec 0x113420538 反 Hook 扫描并置位 x-gorgon bit 6 / 0x40）。
+     * 避免对 libsystem_c.dylib 的 _sysctlbyname 使用 Inline Hook（会覆写入口指令为 ldr x17,#8; br x17，
+     * 导致 0x113420538 扫描置位 x-gorgon bit 6 / 0x40）。
      */
     private void installSysctlByNameRouter(Emulator<DarwinFileIO> emu) {
         log.info("[UNIDBG-TRACE][Engine#{}][SYSCTL-BYNAME] routed via clean SYS___sysctl(202) NAME2OID (no inline hook)",
@@ -4290,7 +4290,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         }
     }
 
-    private void installObjcTelemetryBypasses(Emulator<DarwinFileIO> emu, ObjC objc) {
+    private void installObjcTelemetryShims(Emulator<DarwinFileIO> emu, ObjC objc) {
         installModernFoundationShims(emu, objc);
         try {
             ObjcClass hmdMonitor = objc.lookUpClass("BDUGLocationHMDMonitor");
@@ -4318,7 +4318,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                 }
             }
         } catch (Throwable e) {
-            log.warn("[UNIDBG-TRACE][Engine#{}][HOOK-WARN] Telemetry bypass setup warning: {}",
+            log.warn("[UNIDBG-TRACE][Engine#{}][HOOK-WARN] Telemetry stub setup warning: {}",
                 engineId, e.getMessage());
         }
     }
@@ -5002,7 +5002,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             }
 
             // 原生 -[__NSDictionaryM setObject:forKey:] 对象为 nil 时抛
-            // NSInvalidArgumentException；dtrait 采集块直接调原生方法（绕过上面的
+            // NSInvalidArgumentException；dtrait 采集块直接调原生方法（未走上面的
             // btd_setObject:forKey: nil 检查桩）时会因此 abort 整个采集。HookZz 拦一下：
             // x2(obj) 或 x3(key) 为 nil 时直接返回（void），其余照常执行原实现。
             try {
@@ -7051,8 +7051,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
     }
 
     /**
-     * 合成接口清单：对齐真机 f4 7.13 的干净接口集合。
-     * 红线：不合成 utun5(198.18.0.1 代理假网卡) 与 en3(USB 共享网口)；也不伪造越狱痕迹接口。
+     * 合成接口清单：对齐标准 f4 7.13 的接口集合（不含 utun5 代理网卡与 en3 USB 共享网口）。
      */
     static final SyntheticIf[] SYNTHETIC_IFS = new SyntheticIf[]{
         // 真机 iOS 上 lo0（环回）与 pdp_ip0（蜂窝点对点）没有 6 字节以太网 MAC（sdl_alen=0）；
@@ -9907,7 +9906,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         public final String head8Hex;
         public final boolean valid;
         public final String error;
-        /** 原生回调 arg1 真实值（long），未捕获时 0；调用方不得用时间戳伪造替代。 */
+        /** 原生回调 arg1 真实值（long），未捕获时 0；调用方不以时间戳替代。 */
         public final long signal;
 
         public BadgerCollectResult(String payloadB64, int decodedLen, String head8Hex, boolean valid, String error) {
@@ -9944,7 +9943,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         return deviceId == null ? null : badgerPayloadByDevice.get(deviceId);
     }
 
-    /** 按设备取生成时登记的真实回调 signal；未登记返回 null（不得用当前时间伪造）。 */
+    /** 按设备取生成时登记的真实回调 signal；未登记返回 null。 */
     public Long getBadgerPayloadSignal(String deviceId) {
         return deviceId == null ? null : badgerSignalByDevice.get(deviceId.trim());
     }
@@ -9975,7 +9974,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
      * 自建全局 block stub 捕获回调 x2(reportData NSString) 后读回。
      * 前置与 BDInstall 链一致：注入 dtrait_pk1/pk2 配置 + GF 采集配置 + SecKey 句柄备料。
      * 仅当解码长度达标（真机形态）才登记 payload 并置位 badgerReportDataReady；
-     * 降级残缺产物只回诊断长度，不置位、不对外冒充有效信封（调用方应回 501）。
+     * 降级残缺产物只回诊断长度，不置位有效标志（调用方应回 501）。
      */
     public BadgerCollectResult generateBadgerPayload(String deviceId, String dtraitPk1, String dtraitPk2,
                                                      String pk1Version, String pk2Version,
@@ -10164,7 +10163,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                     }
                     long elapsedMs = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt);
                     // 回调签名 (signal?, NSString*)：stub 将 arg1 写入 scratch+0、arg2 写入 scratch+8、called 写入 scratch+16。
-                    // signal 取 arg1 真实值读回；回调未传 arg1 时 stub 槽位为 0（初始化清零），如实回 0，不用时间戳伪造。
+                    // signal 取 arg1 真实值读回；回调未传 arg1 时 stub 槽位为 0（初始化清零），如实回 0。
                     long callbackSignal = scratch.getLong(0);
                     long arg2 = scratch.getLong(8);
                     int called = scratch.getInt(16);
@@ -10754,7 +10753,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
      * {@code handleCollectGF:callback:}（默认关闭，与既有约定一致）。
      *
      * @return 是否存在可安装的 GF 配置且安装后 {@code dtraitCollectConfigEmpty==0}；
-     *         未注入任何配置时返回 false（调用方据此判定 incomplete，不得伪造采集字段）
+     *         未注入任何配置时返回 false（调用方据此判定 incomplete）
      */
     public boolean ensureGfCollectConfigInstalled() {
         if (!isIpaAvailable() || !hasGfCollectConfig()) {

@@ -3,6 +3,7 @@
 豆包 16.0.0 短信登录与登录态 Cookie / x-tt-token 单元测试（纯离线，无网络/真机依赖）。
 """
 
+import base64
 import json
 import os
 import sys
@@ -25,6 +26,7 @@ from doubao_sms_login import (  # noqa: E402
     SEND_VOICE_CODE_PATH,
     SMS_LOGIN_PATH,
     DouBaoSmsAuth,
+    build_passport_headers,
     normalize_mobile,
     xor_decode,
     xor_hex,
@@ -90,11 +92,21 @@ class DouBaoSmsLoginTest(unittest.TestCase):
         self.assertIn(SEND_CODE_PATH, captured["post_url"])
         self.assertIn("passport-sdk-version=5.19.0", captured["post_url"])
         self.assertIn("app_version_in_dbact_sdk=16.0.0.47", captured["post_url"])
+        self.assertEqual(captured["post_headers"]["x-ss-dp"], "482431")
         self.assertEqual(captured["post_headers"]["passport-sdk-sign"], "x-tt-token")
         self.assertEqual(
             captured["post_headers"]["passport-sdk-settings"],
             "device_transfer_s_0,device_transfer_ab_0,x-tt-token",
         )
+        self.assertEqual(captured["post_headers"]["bd-ticket-guard-version"], "3")
+        self.assertEqual(captured["post_headers"]["bd-ticket-guard-iteration-version"], "3")
+        self.assertTrue(captured["post_headers"].get("bd-ticket-guard-ree-public-key"))
+        self.assertTrue(captured["post_headers"].get("bd-ticket-guard-client-cert"))
+        client_data = json.loads(
+            base64.b64decode(captured["post_headers"]["bd-ticket-guard-client-data"]).decode("utf-8")
+        )
+        self.assertEqual(client_data["req_content"], "ticket,path,timestamp")
+        self.assertTrue(client_data["req_sign_ree"])
         form = urllib.parse.parse_qs(captured["post_data"].decode("utf-8"))
         self.assertEqual(form["mobile"], [xor_hex("+85270434108")])
         self.assertEqual(form["type"], [xor_hex("24")])
@@ -255,8 +267,37 @@ class DouBaoSmsLoginTest(unittest.TestCase):
         res = DouBaoSmsAuth(dev).account_info()
         self.assertTrue(res["ok"])
         self.assertIn(ACCOUNT_INFO_PATH, seen["url"])
+        self.assertEqual(seen["headers"]["x-ss-dp"], "482431")
         self.assertEqual(seen["headers"]["x-tt-token"], "TOK_1")
+        self.assertEqual(seen["headers"]["bd-ticket-guard-version"], "3")
+        self.assertEqual(seen["headers"]["bd-ticket-guard-iteration-version"], "3")
         self.assertNotIn("x-ss-stub", {k.lower() for k in seen["headers"]})
+
+    def test_passport_headers_include_btg_v3_static_sign_when_sec_ts_present(self):
+        dev = DouBaoDevice(device_info={
+            "device_id": "1001",
+            "install_id": "2002",
+            "bd_ticket_server_cert_sn": "533240336124694022040808462028007165443034493949",
+            "badger_sec_ts": "#testSecTsValue123456",
+        })
+        hdrs = build_passport_headers(dev, path=SMS_LOGIN_PATH)
+        self.assertEqual(hdrs["x-ss-dp"], "482431")
+        self.assertEqual(hdrs["bd-ticket-guard-version"], "3")
+        self.assertEqual(hdrs["bd-ticket-guard-iteration-version"], "3")
+        self.assertEqual(
+            hdrs["bd-ticket-guard-server-cert-sn"],
+            "533240336124694022040808462028007165443034493949",
+        )
+        self.assertEqual(hdrs["bd-ticket-guard-sec-ts"], "#testSecTsValue123456")
+        self.assertTrue(hdrs.get("bd-ticket-guard-static-sign"))
+        self.assertTrue(hdrs.get("bd-ticket-guard-client-cert"))
+        self.assertTrue(hdrs.get("bd-ticket-guard-ree-public-key"))
+
+        # 向后兼容：不传 path 时不抛错，仍保留 x-ss-dp 与 passport 头
+        compat_hdrs = build_passport_headers(dev)
+        self.assertEqual(compat_hdrs["x-ss-dp"], "482431")
+        self.assertEqual(compat_hdrs["passport-sdk-sign"], "x-tt-token")
+        self.assertNotIn("bd-ticket-guard-client-data", compat_hdrs)
 
     def test_parse_sse_stream_preserves_first_token_thinking_and_downgrade_meta(self):
         # 复现真机 16.0.0 SSE 顺序：STREAM_MSG_NOTIFY 含首字 "#" 与 content.ext，

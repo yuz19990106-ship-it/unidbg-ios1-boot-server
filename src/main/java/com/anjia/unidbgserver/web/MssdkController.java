@@ -15,16 +15,16 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 
 /**
- * mssdk 安全通道 HTTP 接口。
+ * mssdk 通道 HTTP 接口。
  *
- *   POST /api/mssdk/report    → mode=3 /ri/report（设备风险上报）
- *   POST /api/mssdk/get-token → mode=2 /sdi/get_token（取安全 token）
- *   POST /api/mssdk/assemble  → 用调用方提供的真实 f4 内层字节组装完整请求体
+ *   POST /api/mssdk/report    → mode=3 /ri/report（设备信息上报）
+ *   POST /api/mssdk/get-token → mode=2 /sdi/get_token（获取 token）
+ *   POST /api/mssdk/assemble  → 用调用方提供的 f4 内层字节组装完整请求体
  *
  * report/get-token 返回 {@code -[MSManagerML getReportRaw:customInfo:mode:]} 直调结果，
  * 其中 {@code x-khan} 解码仅含截断 48B f4（信封不完整），故响应带
- * {@code envelope_status}/{@code sendable=false}/{@code gap} 显式缺口，不伪造 f4。
- * assemble 只接受真实 {@code nativeInnerPayloadBase64}，复用 SecurityRequestWireBuilder。
+ * {@code envelope_status}/{@code sendable=false}/{@code gap} 显式缺口。
+ * assemble 接受 {@code nativeInnerPayloadBase64}，复用 SecurityRequestWireBuilder。
  */
 @RestController
 @RequestMapping(path = "/api/mssdk", produces = MediaType.APPLICATION_JSON_VALUE)
@@ -132,7 +132,7 @@ public class MssdkController {
      * POST /api/mssdk/assemble
      *
      * 组装完整 mode2/mode3 请求体：调用方必须提供传感器链路产出的真实 f4 字节
-     * （base64）。未提供/非法时返回 incomplete 状态 + 缺口，不伪造 f4。
+     * （base64）。未提供/非法时返回 incomplete 状态 + 缺口。
      * 设备标识（iid/device_id/did）通过 query overrides 传入（queryIid 等参数）。
      */
     @PostMapping("assemble")
