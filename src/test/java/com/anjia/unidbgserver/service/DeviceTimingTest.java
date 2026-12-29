@@ -209,6 +209,25 @@ class DeviceTimingTest {
         String s101 = "{\"2003\":{\"oc\":[\"\",\"/usr/lib/libobjc.A.dylib\",\"\"]}}";
         String fixed101 = GraceIpaEngine.patchSec10Field1Json(s101);
         assertFalse(fixed101.contains("/usr/lib/libobjc.A.dylib"), "不应暴露 unidbg override libobjc 路径: " + fixed101);
+
+        String s101Full = "{\"psrusg\":\"\",\"opps\":\"\",\"cpps\":\"\",\"fc\":[\"\",\"\",\"\",\"\",\"\",\"\"]}";
+        String fixed101Full = GraceIpaEngine.patchSec10Field1Json(s101Full, "dev-test-123");
+        assertFalse(fixed101Full.contains("\"psrusg\":\"\""), fixed101Full);
+        assertFalse(fixed101Full.contains("\"opps\":\"\""), fixed101Full);
+        assertFalse(fixed101Full.contains("\"cpps\":\"\""), fixed101Full);
+        assertTrue(fixed101Full.contains("502a80d2011000d4030100547f2303d5"), fixed101Full);
+
+        String s1010Full = "{\"d18\":449331550,\"d20\":false,\"d21\":false,\"d23\":\"!noperm!\",\"d24\":\"!noperm!\",\"d25\":\"\"}";
+        String fixed1010Full = GraceIpaEngine.patchSec10Field10Json(s1010Full, null, "dev-test-123");
+        assertTrue(fixed1010Full.contains("\"d20\":true"), fixed1010Full);
+        assertTrue(fixed1010Full.contains("\"d21\":true"), fixed1010Full);
+        assertFalse(fixed1010Full.contains("!noperm!"), fixed1010Full);
+        assertFalse(fixed1010Full.contains("\"d25\":\"\""), fixed1010Full);
+
+        String s1011Full = "{\"s109\":\"\",\"s110\":\"\"}";
+        String fixed1011Full = GraceIpaEngine.patchSec10Field11Json(s1011Full, histInstallSec, "dev-test-123");
+        assertFalse(fixed1011Full.contains("\"s109\":\"\""), fixed1011Full);
+        assertFalse(fixed1011Full.contains("\"s110\":\"\""), fixed1011Full);
     }
 
     @Test

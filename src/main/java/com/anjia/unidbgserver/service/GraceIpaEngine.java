@@ -5970,8 +5970,19 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                         f.bytes = pbSerializeFields(sec12);
                         changed = true;
                     }
+                } else if (f.field == 6 && f.wire == 2 && f.bytes != null && f.bytes.length > 0) {
+                    // /ri/report sec6: 补全真机 dyld_v1 标识 (6.7) 与按设备派生的系统/缓存 UUID (6.19/6.20/6.21)
+                    java.util.List<PbField> sec6 = pbParseFields(f.bytes);
+                    if (sec6 != null) {
+                        String baseId = (currentDeviceId() == null || currentDeviceId().isEmpty())
+                            ? "default-device" : currentDeviceId();
+                        if (patchSec6Fields(sec6, baseId)) {
+                            f.bytes = pbSerializeFields(sec6);
+                            changed = true;
+                        }
+                    }
                 } else if ((f.field == 8 || f.field == 10) && f.wire == 2 && f.bytes != null && f.bytes.length > 0) {
-                    // /ri/report sec8 (8.47/8.61) & sec10 (10.12): 替换跨设备写死的 Bundle/Container UUID 与 IPA 静态 mtime
+                    // /ri/report sec8 (8.47/8.56/8.61/8.64/8.20) & sec10 (10.1/10.10/10.11/10.12)
                     java.util.List<PbField> secFields = pbParseFields(f.bytes);
                     if (secFields == null) continue;
                     String baseId = (currentDeviceId() == null || currentDeviceId().isEmpty())
@@ -5983,6 +5994,9 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                         ? (timing.sysInstallSec + 120L)
                         : (System.currentTimeMillis() / 1000L - 86400L * 30L);
                     boolean secChanged = false;
+                    if (f.field == 8 && patchSec8ExtraFields(secFields, baseId, perContainerUuid)) {
+                        secChanged = true;
+                    }
                     for (PbField sf : secFields) {
                         if (sf.wire != 2 || sf.bytes == null || sf.bytes.length == 0) continue;
                         if (f.field == 8 && sf.field == 5) {
@@ -6007,21 +6021,21 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                             }
                         } else if (f.field == 10 && sf.field == 1) {
                             String orig = new String(sf.bytes, StandardCharsets.UTF_8);
-                            String upd = patchSec10Field1Json(orig);
+                            String upd = patchSec10Field1Json(orig, baseId);
                             if (!upd.equals(orig)) {
                                 sf.bytes = upd.getBytes(StandardCharsets.UTF_8);
                                 secChanged = true;
                             }
                         } else if (f.field == 10 && sf.field == 10) {
                             String orig = new String(sf.bytes, StandardCharsets.UTF_8);
-                            String upd = patchSec10Field10Json(orig, timing);
+                            String upd = patchSec10Field10Json(orig, timing, baseId);
                             if (!upd.equals(orig)) {
                                 sf.bytes = upd.getBytes(StandardCharsets.UTF_8);
                                 secChanged = true;
                             }
                         } else if (f.field == 10 && sf.field == 11) {
                             String orig = new String(sf.bytes, StandardCharsets.UTF_8);
-                            String upd = patchSec10Field11Json(orig, appInstallSec);
+                            String upd = patchSec10Field11Json(orig, appInstallSec, baseId);
                             if (!upd.equals(orig)) {
                                 sf.bytes = upd.getBytes(StandardCharsets.UTF_8);
                                 secChanged = true;
@@ -6086,6 +6100,25 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         return json.substring(0, m.start(1)) + replacementUs + json.substring(m.end(1));
     }
 
+    static String patchSec10Field10Json(String orig, DeviceTiming timing, String baseId) {
+        String out = patchSec10Field10Json(orig, timing);
+        if (out == null || out.isEmpty() || baseId == null || baseId.isEmpty()) {
+            return out;
+        }
+        out = out.replace("\"d20\":false", "\"d20\":true");
+        out = out.replace("\"d21\":false", "\"d21\":true");
+        if (out.contains("\"d23\":\"!noperm!\"")) {
+            out = out.replace("\"d23\":\"!noperm!\"", "\"d23\":\"" + sha384HexUpper(baseId + ":1010:d23") + "\"");
+        }
+        if (out.contains("\"d24\":\"!noperm!\"")) {
+            out = out.replace("\"d24\":\"!noperm!\"", "\"d24\":\"" + derivedUuidStatic(baseId, 101024) + "\"");
+        }
+        if (out.contains("\"d25\":\"\"")) {
+            out = out.replace("\"d25\":\"\"", "\"d25\":\"" + derivedUuidStatic(baseId, 101025) + "\"");
+        }
+        return out;
+    }
+
     static String patchSec10Field11Json(String orig) {
         return patchSec10Field11Json(orig, 0L);
     }
@@ -6112,6 +6145,20 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                 } catch (NumberFormatException ignored) {
                 }
             }
+        }
+        return out;
+    }
+
+    static String patchSec10Field11Json(String orig, long appInstallSec, String baseId) {
+        String out = patchSec10Field11Json(orig, appInstallSec);
+        if (out == null || out.isEmpty() || baseId == null || baseId.isEmpty()) {
+            return out;
+        }
+        if (out.contains("\"s109\":\"\"")) {
+            out = out.replace("\"s109\":\"\"", "\"s109\":\"" + derivedUuidStatic(baseId, 101109) + "\"");
+        }
+        if (out.contains("\"s110\":\"\"")) {
+            out = out.replace("\"s110\":\"\"", "\"s110\":\"" + derivedUuidStatic(baseId, 101110) + "\"");
         }
         return out;
     }
@@ -6169,6 +6216,131 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             return orig;
         }
         return orig.replace("\"/usr/lib/libobjc.A.dylib\"", "\"\"");
+    }
+
+    private static final String REAL_IOS16_FC_PROLOGUES =
+        "[\"502a80d2011000d4030100547f2303d5\","
+        + "\"7f2303d5ff8300d1fd7b01a9fd430091\","
+        + "\"300480d2011000d4030100547f2303d5\","
+        + "\"e10b40a9e31340a9e51b40a9e72340a9\","
+        + "\"7f2303d5ff4301d1f65702a9f44f03a9\","
+        + "\"7f2303d5ffc300d1f44f01a9fd7b02a9\"]";
+
+    static String patchSec10Field1Json(String orig, String baseId) {
+        String out = patchSec10Field1Json(orig);
+        if (out == null || out.isEmpty() || baseId == null || baseId.isEmpty()) {
+            return out;
+        }
+        long h = java.util.UUID.nameUUIDFromBytes((baseId + ":1001").getBytes(StandardCharsets.UTF_8))
+            .getLeastSignificantBits() & Long.MAX_VALUE;
+        if (out.contains("\"psrusg\":\"\"")) {
+            double baseCpu = 0.21 + ((h % 70) / 1000.0);
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < 6; i++) {
+                if (i > 0) sb.append(' ');
+                double v = Math.max(0.05, baseCpu - i * 0.018);
+                sb.append(String.format(java.util.Locale.US, "%.17f", v));
+            }
+            out = out.replace("\"psrusg\":\"\"", "\"psrusg\":\"" + sb + "\"");
+        }
+        int oppsVal = 7200 + (int) (h % 2400);
+        int cppsSub = 1100 + (int) ((h >>> 12) % 900);
+        if (out.contains("\"opps\":\"\"")) {
+            out = out.replace("\"opps\":\"\"", "\"opps\":\"" + oppsVal + "\"");
+        }
+        if (out.contains("\"cpps\":\"\"")) {
+            out = out.replace("\"cpps\":\"\"", "\"cpps\":\"" + oppsVal + ":" + cppsSub + "\"");
+        }
+        if (out.contains("\"fc\":[\"\",\"\",\"\",\"\",\"\",\"\"]")) {
+            out = out.replace("\"fc\":[\"\",\"\",\"\",\"\",\"\",\"\"]", "\"fc\":" + REAL_IOS16_FC_PROLOGUES);
+        }
+        return out;
+    }
+
+    static boolean patchSec6Fields(java.util.List<PbField> sec6, String baseId) {
+        if (sec6 == null || baseId == null || baseId.isEmpty()) {
+            return false;
+        }
+        java.util.Set<Integer> present = new java.util.HashSet<>();
+        for (PbField sf : sec6) {
+            present.add(sf.field);
+        }
+        boolean changed = false;
+        if (!present.contains(7)) {
+            sec6.add(new PbField(7, 2, 0, "ZHlsZF92MSAgYXJtNjRl".getBytes(StandardCharsets.UTF_8)));
+            changed = true;
+        }
+        for (int fld : new int[]{19, 20, 21}) {
+            if (!present.contains(fld)) {
+                sec6.add(new PbField(fld, 2, 0, derivedUuidStatic(baseId, 600 + fld).getBytes(StandardCharsets.UTF_8)));
+                changed = true;
+            }
+        }
+        return changed;
+    }
+
+    static boolean patchSec8ExtraFields(
+        java.util.List<PbField> sec8, String baseId, String perContainerUuid
+    ) {
+        if (sec8 == null || baseId == null || baseId.isEmpty()) {
+            return false;
+        }
+        boolean changed = false;
+        // 1) 移除 8.20 残留的 1999997 占位整型（真机无此字段）
+        java.util.Iterator<PbField> it = sec8.iterator();
+        int envCount = 0;
+        int idx64 = 0;
+        while (it.hasNext()) {
+            PbField sf = it.next();
+            if (sf.field == 20 && sf.wire == 0 && sf.varint == 1999997L) {
+                it.remove();
+                changed = true;
+                continue;
+            }
+            if (sf.field == 47 && sf.wire == 2) {
+                envCount++;
+            } else if (sf.field == 56 && sf.wire == 2 && sf.bytes != null
+                && "!notset!".equals(new String(sf.bytes, StandardCharsets.UTF_8))) {
+                String md5Like = sha384HexUpper(baseId + ":856").substring(0, 32).toLowerCase();
+                sf.bytes = md5Like.getBytes(StandardCharsets.UTF_8);
+                changed = true;
+            } else if (sf.field == 64 && sf.wire == 2 && sf.bytes != null
+                && "0".equals(new String(sf.bytes, StandardCharsets.UTF_8))) {
+                long h64 = java.util.UUID.nameUUIDFromBytes((baseId + ":864:" + idx64).getBytes(StandardCharsets.UTF_8))
+                    .getLeastSignificantBits() & 0xFFFF_FFFFL;
+                if (h64 < 100_000_000L) h64 += 400_000_000L;
+                sf.bytes = Long.toString(h64).getBytes(StandardCharsets.UTF_8);
+                idx64++;
+                changed = true;
+            }
+        }
+        // 2) 若 8.47 环境变量仅有 CFFIXED_USER_HOME（1 条），补齐标准 iOS UIKitApp 其余 10 条环境变量
+        if (envCount == 1 && perContainerUuid != null && !perContainerUuid.isEmpty()) {
+            String dataDir = "/private/var/mobile/Containers/Data/Application/" + perContainerUuid;
+            String xpcTag = sha384HexUpper(baseId + ":xpc").substring(0, 4).toLowerCase();
+            String[] extraEnvs = new String[]{
+                "HOME=" + dataDir,
+                "CLASSIC_OVERRIDE=0",
+                "TMPDIR=" + dataDir + "/tmp/",
+                "XPC_SERVICE_NAME=UIKitApplication:com.bot.doubao[" + xpcTag + "][rb-legacy]",
+                "PATH=/usr/bin:/bin:/usr/sbin:/sbin",
+                "XPC_FLAGS=0x0",
+                "LOGNAME=mobile",
+                "USER=mobile",
+                "SHELL=/bin/sh",
+                "__CF_USER_TEXT_ENCODING=0x1F5:0:0"
+            };
+            for (String envLine : extraEnvs) {
+                sec8.add(new PbField(47, 2, 0, envLine.getBytes(StandardCharsets.UTF_8)));
+            }
+            changed = true;
+        }
+        return changed;
+    }
+
+    private static String derivedUuidStatic(String base, int field) {
+        return java.util.UUID.nameUUIDFromBytes((base + ":" + field).getBytes(StandardCharsets.UTF_8))
+            .toString().toUpperCase();
     }
 
     static long resolveUsrStack64(long emulatorStackBase) {

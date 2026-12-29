@@ -422,6 +422,8 @@ class DouBaoFullFlow:
         for meta_key in ("new_user", "bind_dtrait", "dtrait_version", "dtrait_pk1_version", "dtrait_pk2_version"):
             if meta_key in data:
                 self.device.device_info[meta_key] = data[meta_key]
+        if not force_refresh and "new_user" in data:
+            self.device.device_info["initial_new_user"] = data["new_user"]
 
         print(
             f"  device_id={new_did}, install_id={new_iid}, has_token={bool(new_token)}, "
@@ -462,6 +464,10 @@ class DouBaoFullFlow:
             print(f"  {'✓' if r_acc.status_code == 200 else '⚠️'} GET /passport/account/info/v2/ -> HTTP {r_acc.status_code}")
         except Exception as exc:
             print(f"  ⚠️ account/info/v2 异常（继续流程）: {exc}")
+        # 真机 16.3.0 时序：T+1.67s GET timon 配置 + T+3.13s 首次 POST security.snssdk.com/api/byte/config/v5/
+        if not force_refresh:
+            self._step_timon_config()
+            self._step_security_config_sync(stage="cold_start")
         return True
 
     def app_log_vendor_id(self) -> str:
@@ -1342,10 +1348,10 @@ class DouBaoFullFlow:
                 "x-ss-dp": "482431",
             }
             btg_path = urllib.parse.urlsplit(target_url).path or "/"
-            # 对齐真机 16.0.0 HAR_1213 (#48/#95/#101) 与 HAR_1221 (#79/#83/#101)：
-            # /sdi/get_token 与 /ri/report 均走 mssdk.doubao.com，且均携带 .doubao.com Cookie、
-            # x-ss-dp=482431 与 bd-ticket-guard-* v3 头。
-            if "mssdk.bytedance.com" in target_url:
+            # 对齐真机 16.3.0 guest2104 域名切分：/sdi/get_token 保持 mssdk.bytedance.com，
+            # /ri/report 走 mssdk.doubao.com（设 DOUBAO_MSSDK_UNIFY_HOST=1 可切回全走 mssdk.doubao.com）。
+            unify_host = os.environ.get("DOUBAO_MSSDK_UNIFY_HOST", "0") == "1"
+            if "mssdk.bytedance.com" in target_url and (unify_host or "/ri/report" in btg_path):
                 target_url = target_url.replace("mssdk.bytedance.com", "mssdk.doubao.com")
             extra_headers.update(
                 self.device.build_bd_ticket_guard_headers(
@@ -1774,18 +1780,106 @@ class DouBaoFullFlow:
                 core_ok = False
         return core_ok
 
-    def _step_pre_chat_reporting(self) -> None:
-        """前置上报：真机 16.3.0 在 alice launch 后、stats_collect #2 前会发的三条接口。
+    def _step_timon_config(self) -> bool:
+        """真机 16.3.0 T+1.67s: GET timon.zijieapi.com/api/timon_config_proxy/config/get。"""
+        try:
+            params = {
+                "app_id": V16_BUILD_META["aid"],
+                "channel": V16_BUILD_META["channel"],
+                "client_version": V16_BUILD_META["update_version_code"],
+                "did": str(self.device.device_id or "0"),
+                "platform": "iphone",
+                "uid": "0",
+                "os_version": str(self.device.os_version or "16.1.1"),
+                "device_type": str(self.device.device_type or "iPhone12,1"),
+                "device_brand": "iPhone",
+            }
+            resp = self.device.call_api(
+                method="GET",
+                url="https://timon.zijieapi.com/api/timon_config_proxy/config/get",
+                params=params,
+                override_params=True,
+                log_service=True,
+            )
+            ok = resp.status_code == 200
+            print(f"  {'✓' if ok else '⚠️'} GET timon.zijieapi.com/api/timon_config_proxy/config/get -> HTTP {resp.status_code}")
+            return ok
+        except Exception as exc:
+            print(f"  ⚠️ timon_config_proxy 异常（可跳过）: {exc}")
+            return False
 
-        - /location/info/：form body `locinfo=<base64(xor(0x9d, json))>`（urlencoded），
-          上报权限开关 / VPN / 代理 / 区域语言（真机 id=869 明文已核对）。
-        - /monitor/collect/batch/：heimdallr 崩溃监控批量上报（JSON body，带 settings_params）。
-        - /biz/onboarding/is_hit_risk_word：新用户引导词风控校验（JSON body）。
-        """
+    def _step_security_config_sync(self, stage: str = "refresh") -> bool:
+        """POST security.snssdk.com/api/byte/config/v5/（真机冷启 + 前台/对话前多次同步）。"""
+        try:
+            resp = self.device.call_api(
+                method="POST",
+                url="https://security.snssdk.com/api/byte/config/v5/",
+                body={"p1": []},
+                content_type="application/json",
+            )
+            ok = resp.status_code == 200
+            print(f"  {'✓' if ok else '⚠️'} POST security.snssdk.com/api/byte/config/v5/ [{stage}] -> HTTP {resp.status_code}")
+            return ok
+        except Exception as exc:
+            print(f"  ⚠️ security.snssdk.com [{stage}] 异常（可跳过）: {exc}")
+            return False
+
+    def _step_pitaya_distribute(self) -> bool:
+        """真机 16.3.0 T+6.59s: POST pitaya.bytedance.com/api/v4/pitaya/distribute。"""
+        try:
+            app_ver = str(V16_BUILD_META["app_version"])
+            body = {
+                "fast": {"bridge": "3.16.0", "version": "2.16.0"},
+                "sdk_version": "2.16.0",
+                "model_selector": {"coreml": "1"},
+                "app_version": f"{app_ver}.45",
+                "update": "all",
+                "native": {"operation": "1.0.0"},
+                "local_lib_info": {},
+                "channel": V16_BUILD_META["channel"],
+                "use_mid_platform_dep": True,
+                "device_id": str(self.device.device_id or ""),
+                "aid": str(V16_BUILD_META["aid"]),
+                "cep": {
+                    "cep_exp_configs": [{"cep_exp_type": 1, "cep_exp_version": "1.7.0"}],
+                    "cep_version": "1.7.0",
+                },
+                "protocol_version": "4.1.0",
+                "platform": "ios",
+                "uid": "",
+                "os_version": str(self.device.os_version or "16.1.1"),
+                "engine": {
+                    "foundation": "3.1.0",
+                    "libs": {"num": "3.0.0", "cv2": "2.0.0"},
+                    "bridge": "3.16.0",
+                    "version": "3.0.0",
+                },
+                "feature_engineering_version": "1.0.0",
+                "package": {},
+                "ml": {"ByteDT": "2.1.6", "ByteNN": "3.12.90"},
+                "device": str(self.device.device_type or "iPhone12,1"),
+            }
+            resp = self.device.call_api(
+                method="POST",
+                url="https://pitaya.bytedance.com/api/v4/pitaya/distribute",
+                params={"aid": str(V16_BUILD_META["aid"]), "device_id": str(self.device.device_id or "")},
+                override_params=True,
+                body=body,
+                content_type="application/json; encoding=utf-8",
+            )
+            ok = resp.status_code == 200
+            print(f"  {'✓' if ok else '⚠️'} POST pitaya.bytedance.com/api/v4/pitaya/distribute -> HTTP {resp.status_code}")
+            return ok
+        except Exception as exc:
+            print(f"  ⚠️ pitaya/distribute 异常（可跳过）: {exc}")
+            return False
+
+    def _send_location_info(self, upload_source: str = "bdlocation_background_switch") -> bool:
+        """POST /location/info/（XOR-0x9d + base64 + locinfo= 编码）。"""
         import base64 as _b64
+        import json as _json
         import time as _time
 
-        # 1) /location/info/
         try:
             payload = {
                 "status": {
@@ -1800,63 +1894,197 @@ class DouBaoFullFlow:
                 "is_vpn": False,
                 "is_proxy": False,
                 "timestamp": int(_time.time()),
-                "upload_source": "bdlocation_background_switch",
+                "upload_source": upload_source,
                 "region_info": {
                     "locale": "zh-CN",
                     "system_language": "zh",
                     "system_region": "CN",
                 },
             }
-            import json as _json
             raw = _json.dumps(payload, ensure_ascii=False).encode("utf-8")
             xored = bytes(c ^ 0x9D for c in raw)
             enc = _b64.b64encode(xored).decode("ascii")
             body = "locinfo=" + urllib.parse.quote(enc, safe="")
             resp = self.device.call_api(
-                method="POST", url="/location/info/", body=body,
+                method="POST",
+                url="/location/info/",
+                body=body,
                 content_type="application/x-www-form-urlencoded",
                 params={"app_id": "482431", "sdk_version": "2.20.6", "use-olympus-account": "1"},
             )
-            print(f"  {'✓' if resp.status_code == 200 else '⚠️'} /location/info/ -> HTTP {resp.status_code}")
+            ok = resp.status_code == 200
+            print(f"  {'✓' if ok else '⚠️'} /location/info/ [{upload_source}] -> HTTP {resp.status_code}")
+            return ok
         except Exception as exc:
-            print(f"  ⚠️ /location/info/ 失败: {exc}")
+            print(f"  ⚠️ /location/info/ [{upload_source}] 失败: {exc}")
+            return False
 
-        # 2) /monitor/collect/batch/
+    def _send_monitor_collect_batch(self, host: str = "mon.doubao.com", phase: str = "launch") -> bool:
+        """POST https://{host}/monitor/collect/batch/（对齐真机 tc 帧 + settings_params + list 事件）。"""
+        import time as _time
+
         try:
-            monitor_body = {
-                "settings_params": {
-                    "482431": {
-                        "is_dora_user": "0",
-                        "flow_build_job_id": "1026699840",
-                        "aid": "482431",
-                        "flow_process_name": "Grace",
-                        "ac": "WIFI",
-                        "app_name": "nova_ai",
-                        "timezone": "8",
-                        "os_version": "16.1.1",
-                        "crash_version": "1.0",
-                        "is_env_abnormal": "0",
-                        "update_version_code": "16000047",
-                        "app_version": "16.0.0",
-                        "device_model": self.device.device_type or "iPhone12,1",
-                        "appName": "nova_ai",
+            now_ms = int(_time.time() * 1000)
+            now_sec = str(now_ms // 1000)
+            app_ver = str(V16_BUILD_META["app_version"])
+            upd_ver = str(V16_BUILD_META["update_version_code"])
+            dev_model = str(self.device.device_type or "iPhone12,1")
+            os_ver = str(self.device.os_version or "16.1.1")
+            session_id = str(uuid.uuid4()).upper()
+            settings_params_482431 = {
+                "is_dora_user": "0",
+                "heimdallr_version": "34338756_0.8.107.0-alpha.2.Doubao",
+                "sdk_version": "34338756_0.8.107.0-alpha.2.Doubao",
+                "aid": "482431",
+                "flow_process_name": "Grace",
+                "ac": "WIFI",
+                "app_name": "nova_ai",
+                "doubao_update_version_code": upd_ver,
+                "timezone": "8",
+                "os_version": os_ver,
+                "crash_version": "1.0",
+                "is_env_abnormal": "0",
+                "update_version_code": upd_ver,
+                "app_version": app_ver,
+                "device_model": dev_model,
+                "appName": "nova_ai",
+                "version_name": app_ver,
+                "user_is_login": "0",
+                "klink_egdi": str(self.device.klink_egdi or ""),
+                "access": "WIFI",
+                "os": "iOS",
+                "device_id": str(self.device.device_id or "0"),
+                "device_brand": "iPhone",
+                "resolution": "1170*2532",
+                "app_language": "zh",
+                "package_name": "com.bot.doubao",
+                "flow_app_variant": "doubao",
+                "system_language_detail": "zh-CN",
+                "tz_name": "Asia/Shanghai",
+                "region": "CN",
+                "pkg_type": "release_version",
+                "dora_status": "0",
+                "carrier": "",
+                "device_performance_level": "3",
+                "channel": V16_BUILD_META["channel"],
+                "is_mac_arm": "0",
+                "display_name": "豆包",
+                "install_id": str(self.device.install_id or "0"),
+                "mcc_mnc": "",
+                "openudid": "",
+                "is_upgrade_user": "0",
+                "carrier_region": "",
+                "last_calculate_timestamp": now_sec,
+                "doubao_device_type": dev_model,
+                "version_code": app_ver,
+                "doubao_device_brand": "iPhone",
+                "uid": "",
+                "minor_version": "1",
+                "device_type": dev_model,
+                "build_number": upd_ver,
+                "enterprise_mode": "0",
+                "device_platform": "iphone",
+                "heimdallr_version_code": "8107",
+                "use-olympus-account": "1",
+                "language": "zh",
+                "doubao_device_platform": "iphone",
+                "sim_region": "",
+                "doubao_os_version": os_ver,
+            }
+            if phase == "cold_zijie":
+                event_data = [
+                    {
+                        "update_version_code": upd_ver,
+                        "category": {
+                            "current_page": "login_home",
+                            "page_style": "full_screen",
+                            "previous_page": "landing",
+                            "is_tourist_mode": "0",
+                            "enter_method": "landing",
+                            "page": "login_home",
+                        },
+                        "seq_no_type": 1,
+                        "single_point_only": 0,
+                        "network_quality": 5,
+                        "timestamp": now_ms,
+                        "log_type": "service_monitor",
+                        "service": "page_enter_monitor",
+                        "app_version": app_ver,
+                        "network_type": 4,
+                        "session_id": session_id,
                     }
-                },
-                "events": [],
+                ]
+            elif phase == "post_launch":
+                event_data = [
+                    {
+                        "update_version_code": upd_ver,
+                        "category": {"phase": "default_check", "info": "default_miss_root"},
+                        "seq_no_type": 1,
+                        "single_point_only": 0,
+                        "network_quality": 4,
+                        "timestamp": now_ms,
+                        "log_type": "service_monitor",
+                        "service": "launch_check_monitor",
+                        "sdk_version": "34338756_0.8.107.0-alpha.2.Doubao",
+                        "app_version": app_ver,
+                        "network_type": 4,
+                        "session_id": session_id,
+                    }
+                ]
+            else:
+                event_data = [
+                    {
+                        "update_version_code": upd_ver,
+                        "category": {"status": 1},
+                        "extra": {"log": "jsworker init successfully", "timestamp": now_ms},
+                        "seq_no_type": 1,
+                        "single_point_only": 0,
+                        "network_quality": 4,
+                        "timestamp": now_ms,
+                        "log_type": "service_monitor",
+                        "service": "jsworker_init_monitor",
+                        "app_version": app_ver,
+                        "network_type": 4,
+                        "session_id": session_id,
+                    }
+                ]
+            monitor_body = {
+                "settings_params": {"482431": settings_params_482431},
+                "list": [{"data": event_data}],
             }
             resp = self.device.call_api(
                 method="POST",
-                url="https://mon.doubao.com/monitor/collect/batch/",
+                url=f"https://{host}/monitor/collect/batch/",
                 body=monitor_body,
+                need_tc_encrypt=True,
                 log_service=True,
-                params={"language": "zh", "host_aid": "482431", "device_performance_level": "3",
-                        "is_upgrade_user": "0", "region": "CN", "mcc_mnc": ""},
+                params={
+                    "language": "zh",
+                    "host_aid": "482431",
+                    "device_performance_level": "3",
+                    "is_upgrade_user": "0",
+                    "region": "CN",
+                    "mcc_mnc": "",
+                },
             )
-            print(f"  {'✓' if resp.status_code == 200 else '⚠️'} /monitor/collect/batch/ -> HTTP {resp.status_code}")
+            ok = resp.status_code == 200
+            print(f"  {'✓' if ok else '⚠️'} POST https://{host}/monitor/collect/batch/ [{phase}, tc] -> HTTP {resp.status_code}")
+            return ok
         except Exception as exc:
-            print(f"  ⚠️ /monitor/collect/batch/ 失败: {exc}")
+            print(f"  ⚠️ https://{host}/monitor/collect/batch/ [{phase}] 失败: {exc}")
+            return False
 
-        # 3) /biz/onboarding/is_hit_risk_word
+    def _step_pre_chat_reporting(self) -> None:
+        """前置上报：真机 16.3.0 在 alice launch 后、stats_collect #2 前发出的接口。
+
+        - /location/info/（XOR-0x9d + base64 + locinfo= 编码）
+        - mon.doubao.com/monitor/collect/batch/（tc 帧加密 + settings_params + list 启动事件）
+        - /biz/onboarding/is_hit_risk_word（新用户引导词风控校验）
+        """
+        self._send_location_info(upload_source="bdlocation_cold_start")
+        self._send_monitor_collect_batch(host="mon.doubao.com", phase="post_launch")
+
+        # /biz/onboarding/is_hit_risk_word
         try:
             risk_body = {
                 "text": [
@@ -1927,6 +2155,7 @@ class DouBaoFullFlow:
         close_after: bool = True,
         sinr_wait_seconds: float = 0.0,
         retry_chat_delay: float = 0.0,
+        skip_dtrait_sinr: bool = False,
     ) -> SSEResult:
         """步骤 5/5: 执行完整会话闭环（进房 -> SSE 流式对话 -> 离场已读）。"""
         print("\n" + "=" * 80)
@@ -1942,6 +2171,8 @@ class DouBaoFullFlow:
             params = inspect.signature(chat.chat).parameters
             if "sinr_wait_seconds" in params:
                 chat_kwargs["sinr_wait_seconds"] = sinr_wait_seconds
+            if "skip_dtrait_sinr" in params and skip_dtrait_sinr:
+                chat_kwargs["skip_dtrait_sinr"] = True
             for name in params:
                 if name.startswith("retry_on_") and name.endswith("_delay"):
                     chat_kwargs[name] = retry_chat_delay
@@ -2057,6 +2288,8 @@ class DouBaoFullFlow:
         # d. dtrait 生成并绑定（bind_dtrait=true 时 POST /service/2/dtrait/）
         encrypted_dtrait = self.step_dtrait_generate_and_bind()
         self.step_results["dtrait"] = bool(encrypted_dtrait)
+        # 真机 T+3.72s：dtrait 之后、app_log #1 之前发出 mon.zijieapi.com/monitor/collect/batch/
+        self._send_monitor_collect_batch(host="mon.zijieapi.com", phase="cold_zijie")
         time.sleep(0.5)
 
         # e. app_log #1（launch + launch_trace，固定 s=-1）
@@ -2091,6 +2324,8 @@ class DouBaoFullFlow:
                     self._sync_device_timing(force=True)
             except Exception as exc:
                 print(f"  ⚠️ on_mssdk_ready 回调异常（继续使用原签名服）: {exc}")
+        # 真机 T+6.59s：MetaSec 激活后立即拉取 Pitaya 端侧风控分发策略
+        self._step_pitaya_distribute()
         time.sleep(0.5)
 
         # g. 配置中心 / AB 实验 / 风控策略 + Alice 启动模块
@@ -2109,10 +2344,7 @@ class DouBaoFullFlow:
         self.step_results["app_log_batch2"] = bool(ok)
         time.sleep(0.8)
 
-        # h2. 前置上报（真机 16.3.0 在 alice launch 之后、stats_collect #2 之前发出）：
-        #  - /location/info/（XOR-0x9d + base64 + locinfo= 编码，上报权限/VPN/区域）
-        #  - /monitor/collect/batch/（heimdallr 崩溃监控批量上报，JSON body）
-        #  - /biz/onboarding/is_hit_risk_word（新用户引导词风控校验，JSON body）
+        # h2. 前置上报（真机 16.3.0 在 alice launch 之后、stats_collect #2 之前发出）
         self._step_pre_chat_reporting()
         time.sleep(0.3)
 
@@ -2129,6 +2361,23 @@ class DouBaoFullFlow:
         self.step_results["stats_collect_second"] = bool(ok)
         time.sleep(0.8)
 
+        # i2. 前移 /passport/dtrait/sinr/（真机 T+24.78s，紧接 stats_collect #2 后、早于对话）
+        early_sinr_ok = False
+        try:
+            early_sinr_ok = bool(DouBaoChat(self.device).report_dtrait_sinr())
+        except Exception as exc:
+            print(f"  ⚠️ 前置 dtrait/sinr 异常（将在对话前重试）: {exc}")
+        self.step_results["dtrait_sinr"] = early_sinr_ok
+        if early_sinr_ok and sinr_wait_seconds > 0:
+            print(f"  ⏳ 前置 sinr 成功，等待 {sinr_wait_seconds:.1f}s 异步放行窗口...")
+            time.sleep(sinr_wait_seconds)
+
+        # i3. 对话前二次环境/监控/策略刷新（对齐真机 T+42s 前台活跃窗口）
+        self._step_security_config_sync(stage="pre_chat")
+        self._send_location_info(upload_source="bdlocation_background_switch")
+        self._send_monitor_collect_batch(host="mon.doubao.com", phase="pre_chat")
+        time.sleep(0.3)
+
         # j. 用户配置预热 + 会话闭环
         self.step4_preload_user_and_creativity()
         self.step_results["preload_user_and_creativity"] = True
@@ -2136,8 +2385,9 @@ class DouBaoFullFlow:
         result = self.step5_chat_lifecycle(
             message=message,
             close_after=close_after,
-            sinr_wait_seconds=sinr_wait_seconds,
+            sinr_wait_seconds=0.0 if early_sinr_ok else sinr_wait_seconds,
             retry_chat_delay=retry_chat_delay,
+            skip_dtrait_sinr=early_sinr_ok,
         )
         if cold2_cycle and result.error and "710022002" in str(result.error):
             ok_c2 = self.step_cold2_restart_cycle(

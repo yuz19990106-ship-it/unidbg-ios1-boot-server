@@ -290,6 +290,7 @@ def main() -> int:
                 "device_id": flow.device.device_id,
                 "install_id": flow.device.install_id,
                 "has_device_token": bool(flow.device.device_token),
+                "initial_new_user": flow.device.device_info.get("initial_new_user"),
                 "new_user": flow.device.device_info.get("new_user"),
                 "has_encrypted_dtrait": bool(
                     getattr(flow.device, "encrypted_dtrait", "")
