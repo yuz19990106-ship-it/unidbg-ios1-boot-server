@@ -417,7 +417,12 @@ class DouBaoChat:
             conv_info = conv_body.get("conversation_info") or {}
             if conv_info.get("conversation_id"):
                 self.conversation_id = str(conv_info["conversation_id"])
-                print(f"  ✓ 获取到 conversation_id: {self.conversation_id}")
+                if conv_info.get("last_section_id"):
+                    self.last_section_id = str(conv_info["last_section_id"])
+                print(
+                    f"  ✓ 获取到 conversation_id: {self.conversation_id}"
+                    + (f", last_section_id: {self.last_section_id}" if self.last_section_id else "")
+                )
                 return True
 
         print(f"  ✗ 失败: HTTP {response.status_code}")
@@ -507,7 +512,19 @@ class DouBaoChat:
             messages = chain_body.get("messages") or []
             indices = [int(m["index_in_conv"]) for m in messages if m.get("index_in_conv") is not None]
             self.last_message_index = max(indices) if indices else 0
-            print(f"  ✓ 历史消息数: {len(messages)}, last_message_index: {self.last_message_index}")
+            # 从最新消息（按 index_in_conv 最大值优先）回填 section_id，对齐真机 HAR #14 client_meta.last_section_id
+            sec_candidates = [
+                (int(m["index_in_conv"]) if m.get("index_in_conv") is not None else -1, str(m["section_id"]))
+                for m in messages
+                if m.get("section_id")
+            ]
+            if sec_candidates:
+                sec_candidates.sort(key=lambda item: item[0])
+                self.last_section_id = sec_candidates[-1][1]
+            print(
+                f"  ✓ 历史消息数: {len(messages)}, last_message_index: {self.last_message_index}"
+                + (f", last_section_id: {self.last_section_id}" if self.last_section_id else "")
+            )
             return True
 
         print(f"  ✗ 失败: HTTP {response.status_code}")

@@ -1656,3 +1656,71 @@ MSManagerML, BDInstallDtraitBizUtil, BDInstallGFManager, CJPayISecEngimaImpl, CJ
 BDTuring, BDTuringService, BDTuringServiceCenter, BDTuringSensorManager, BDTuringSandBoxHelper,
 BDTuringDeviceHelper, BDTuringNoCaptchaService, BDTuringLiveDetect, BDTuringSlidePictureVerifyModel, ...
 ```
+
+---
+
+## 5. 新游客设备 `/chat/completion` (`710022002`) 多维度隔离实验与根因边界（2026-12-29 实测）
+
+为精确隔离本地全新游客设备在 `/chat/completion` 命中 `STREAM_ERROR 710022002`（“当前服务访问频繁，请稍后重试”）的根因，在真机 `10.10.10.2`（iPhone 11 / iOS 16.1.1 / 豆包 `16.3.0`）与本地签名服之间完成了四组严格控制变量实验（所有临时 Crane 容器测完均已删除并恢复至原容器 `3B2E9ACB-56C6-4B65-A5FA-D827B44402AD`）。
+
+### 5.1 同 `device_id` `.iphonems` A/B/C 隔离实验（基线 `2495217916988715`）
+
+在 `10.10.10.2` 新建空白容器完成冷启、游客首页进入及 1 条真机对话后，提取 `plist` + `Cookies.binarycookies` + `Library/.iphonems`（`device_id=2495217916988715`、`install_id=2495217916992811`），固定同一 `device_id` 与本地实时签发 BTG 证书，仅替换签名服加载的 `.iphonems`：
+
+| 实验组 | 凭据来源 | 签名服加载 `.iphonems` | `/chat/completion` 结果 | 报告文件 |
+|---|---|---|---|---|
+| **EXP-A** | 真机全新游客 | 真机原始（`ml/` 12 文件） | **PASS**（HTTP 200，完整 SSE + 分享链接） | `reports/new-device-chain-20261229-102913.json` |
+| **EXP-B** | 同上真机游客 | **本地对同 `device_id` 全新生成**（`fresh_seed=True`，`/ri/report` 4,546 B，`ml/` 9 文件，无 3 个 `.msfs_*`） | **PASS**（HTTP 200，完整 SSE + 分享链接） | `reports/new-device-chain-20261229-103007.json` |
+| **EXP-C** | 同上真机游客 | 回滚真机原始（`ml/` 12 文件） | **PASS**（HTTP 200，完整 SSE + 分享链接） | `reports/new-device-chain-20261229-103032.json` |
+
+同 `device_id` 下的 `Library/.iphonems/mssdk/ml/` 文件大小对照：
+
+| 文件名 | 真机原始 (B) | 本地同 `device_id` 生成 (B) |
+|---|---:|---:|
+| `.msf3_6f4fb7ed16c15845cf81aa808617b0857120b46b` | 8 | 8 |
+| `.msf3_90799c9de989025217dc6711cc3b638f8787394c` | 32 | 32 |
+| `.msf3_d270e330f74551dd945fdcc89324fa5922bccfb8` | **12** | **24** |
+| `.msf3_dbbb89b204134a1cfdf05fa9b4a681c06052ae21` | 16 | 16 |
+| `.msf3_f6a46f2eb2f109889ecf8b844ffbec8300bc452e` | 40 | 40 |
+| `.msfs_75610f50c9b2a9b44faebe93db38164294346517` | **96** | 缺失 |
+| `.msfs_9893091c6eb67fa4460195bc94948f551762e3ff` | **96** | 缺失 |
+| `.msfs_eaf803ae5ba6661956cfaa13d1bb4e39c3d66415` | **80** | 缺失 |
+| `.msp_092fde7a53a0274594af0984c7830fc0c13dc8bd` | **156** | **165** |
+| `.msp_589c22335a381f122d129225f5c0ba3056ed5811` | 63 | 63 |
+| `.mss_2fc7f1452374b6e341d67717f032abbe0da0f4a6` | 65 | 65 |
+| `.mss_64750e04a9a148327d6c1be46d348587266888df` | 168 | 168 |
+
+**结论**：EXP-B 证明本地生成的 9 文件 `.iphonems`、本地签名服实时签名与本地 BTG 证书在对话期均可稳定通过，缺失 3 个 `.msfs_*` 文件并非对话期直接卡点。
+
+### 5.2 同 `device_id`「仅冷启动不发消息 vs 真机首聊后」两阶段实验（基线 `2671139781899528`）
+
+在 `10.10.10.2` 新建空白容器 `3DBEC218-C479-495E-B013-0ECE2956E5D7`，点击同意并跳过登录进入游客首页，静置 44 秒，按时间线实测：
+
+| 阶段 | 时间 | 真机状态 | 客户端本地状态 diff | 本地 `--chat-only` 结果 | 报告文件 |
+|---|---|---|---|---|---|
+| **Stage 1** | `10:43:00` | 真机仅冷启进游客首页，**未在真机发送任何消息** | `device_id=2671139781899528`，6 Cookie 齐全，`ml/` 9 文件，`conversation_id=38462507201402626` | **FAIL**（`710022002`） | `reports/new-device-chain-20261229-104300.json` |
+| **真机首聊** | `10:43:01` | 1 秒后真机点击推荐问「黄金现在多少钱一克?」 | 真机立刻流式回复成功 | 真机 **PASS** | — |
+| **Stage 2** | `10:43:41` | 同一容器重拉状态复测完全相同的 `--chat-only` | **6 个 Cookie 值 0 变化；10 个 `.iphonems` 文件 SHA-256 逐字节完全一致** | **PASS**（HTTP 200，完整 SSE + 分享链接） | `reports/new-device-chain-20261229-104341.json` |
+
+**结论**：即使 100% 由真机完成冷启动、真机原生注册并静置 44 秒，在真机发出第 1 条消息之前本地 `/chat/completion` 依然会命中 `710022002`；真机完成首聊后，客户端凭据与 `.iphonems` 无任何字节变化，同一 `device_id` + 同一 `conversation_id` 立即永久翻转为 **PASS**。
+
+### 5.3 本地失败新设备多变量排查矩阵（`296194658837240`）
+
+| 用例 | 变量覆盖 | `/chat/completion` 结果 |
+|---|---|---|
+| `odin_tt_v2` 长度核对 | 核查真机 `device_guest2104` / Seg 3（均为 224 位）与 `real_oracle_20261229`（192 位） | 排除（正常 AES 块长浮动） |
+| **Case 2A** | 基线明文 `/chat/completion`（`3,170 B`） | `710022002` |
+| **Case 2B** | 先调 `/alice/basic/launch` + `/alice/im/launch` + `/biz/onboarding/is_hit_risk_word` + `DOUBAO_CHAT_ONBOARDING_SCENE=1` | `710022002` |
+| **Case 2C** | 切换域名 `api0-normal-hl.doubao.com` | `710022002` |
+| **Case 2D** | `GET tnc3-bjlgy.zijieapi.com/get_domains/v5/` | HTTP 200（`64,859 B`），下发完整 `encrypt_config_v1`（17 字段） |
+| **Case 2E** | `api0-normal-hl` + 全量 6 Cookie 头 + `imsdk_is_auto=0` + `x-tt-request-tag=t=1;n=1;s=1` + `x-tt-cmcdv2=pi=3` | `710022002` |
+| **Case 2F** | 从 `/im/conversation/main` 与 `/im/chain/single` 提取并回填 `client_meta.last_section_id=38462507020015874`（同时已修复写入 `scripts/doubao_chat_complete.py`） | `710022002` |
+| **Case 3** | **HTTP/2（macOS `curl --http2` / SecureTransport TLS）** + `16.3.0 / 16030045` + `api0-normal-hl` + 全量 6 Cookie + `last_section_id` + `onboarding_first_met` | HTTP/2 200（响应头带 `x-tt-e-b: 1`），仍返 `710022002` |
+
+### 5.4 首聊窗口与请求体逐字段对照总结
+
+1. **HAR #14 vs 本地 `/chat/completion` JSON 请求体**：顶层 6 键与全部嵌套键 100% 一致（HAR #14 格式化后 `4,755 B`，紧凑 JSON `3,402 B`，与本地 `3,170 B` 同量级），仅缺失 `client_meta.last_section_id` 回填（已修复）。
+2. **Reqable Seg 3 首聊 10 秒增量窗口（`id=1005..1065`）**：点击首条消息瞬间（`+3.68s`）无额外隐藏业务前置接口，直接并发触发 `id=1020 CONNECT register.appattest.apple.com`、`id=1021 POST keyhub.zijieapi.com/handshake`、`id=1022 POST /chat/completion (x-tt-e-b: 1)`、`id=1023 thinkmode_memory_report`。
+3. **最终剩余边界（仅在“新游客首条 `/chat/completion`”触发）**：
+   - **Keyhub v2 应用层端到端加密**（`keyhub.zijieapi.com/handshake` + `x-tt-e-b: 1` / `x-tt-e-t` / `x-tt-e-p`，Case 3 服务端响应头亦明确返回 `x-tt-e-b: 1`）；
+   - **真机首聊同秒触发的设备侧硬件/运行态信号**（如 `register.appattest.apple.com` 与 iOS 真机运行态上下文）。

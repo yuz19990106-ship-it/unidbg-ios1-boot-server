@@ -381,6 +381,67 @@ class DouBaoSmsLoginTest(unittest.TestCase):
         self.assertEqual(req_body["option"]["aggregate_params"]["model_item_key"], "3")
         self.assertEqual(req_body["option"]["aggregate_params"]["reasoning_effort"], "5")
 
+    def test_conversation_last_section_id_populated_and_sent(self):
+        dev = DouBaoDevice(device_info={"device_id": "1001", "install_id": "2002"})
+        captured = {}
+
+        class _JsonResp:
+            def __init__(self, payload):
+                self.status_code = 200
+                self._payload = payload
+
+            def json(self):
+                return self._payload
+
+        class _StreamResp:
+            status_code = 200
+            text = ""
+
+            def iter_lines(self, decode_unicode=False):
+                yield b"event: SSE_REPLY_END"
+                yield b'data: {"end_type":1,"msg_finish_attr":{"msgid":"m1","brief":"ok"}}'
+
+        def fake_call_api(method, url, **kwargs):
+            if url == "/im/conversation/main":
+                return _JsonResp({
+                    "downlink_body": {
+                        "get_conv_main_downlink_body": {
+                            "conversation_info": {
+                                "conversation_id": "38462507020015618",
+                                "last_section_id": "38462507020015874",
+                            }
+                        }
+                    }
+                })
+            if url == "/im/chain/single":
+                return _JsonResp({
+                    "downlink_body": {
+                        "pull_singe_chain_downlink_body": {
+                            "messages": [
+                                {"index_in_conv": 1, "section_id": "38462507020015874"},
+                                {"index_in_conv": 2, "section_id": "38462507020015999"},
+                            ]
+                        }
+                    }
+                })
+            if url == "/chat/completion":
+                captured["body"] = kwargs.get("body")
+                return _StreamResp()
+            return _JsonResp({})
+
+        dev.call_api = fake_call_api
+        chat = DouBaoChat(dev)
+        self.assertTrue(chat.get_conversation_main())
+        self.assertEqual(chat.conversation_id, "38462507020015618")
+        self.assertEqual(chat.last_section_id, "38462507020015874")
+
+        self.assertTrue(chat.get_conversation_history())
+        self.assertEqual(chat.last_message_index, 2)
+        self.assertEqual(chat.last_section_id, "38462507020015999")
+
+        chat.send_message("hello")
+        self.assertEqual(captured["body"]["client_meta"]["last_section_id"], "38462507020015999")
+
 
 if __name__ == "__main__":
     unittest.main()
