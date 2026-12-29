@@ -1729,3 +1729,24 @@ BDTuringDeviceHelper, BDTuringNoCaptchaService, BDTuringLiveDetect, BDTuringSlid
    - 以上 10+ 组控制变量实验（含真机冷启 + 同出口 + 全 6 Cookie + 真机 `.iphonems` + `last_section_id` + Keyhub v2 `x-tt-e-b: 1` 双向加解密 + HTTP/2）已排除全部纯协议/冷启/IP/签名/Body 加密因素；
    - **唯一剩余差异**聚焦于真机首聊瞬间客户端底层传输与运行态上下文（Cronet BoringSSL HTTP/2 栈 / ECDH 握手 `ticket_long` / iOS 真机运行态与首聊硬件上下文）；
    - **工程可行闭环（已由 EXP-B 与 Stage 2 100% 实证）**：只要设备在真机完成 1 次首聊解开服务端状态，后续即可脱离真机 `.iphonems` 依赖，直接由本地签名服（含本地生成 9 文件 `.iphonems` 与本地 BTG 证书）通过普通明文 `/chat/completion` 稳定高并发复跑且 100% PASS。
+
+### 5.5 扩大样本 10 轮连续稳定性复测矩阵（4 台独立设备，2026-12-29 13:18–13:21 实测）
+
+为排除单设备偶然性，对 **4 台独立设备样本**（2 台真机首聊预热设备换用本地全新生成 `.iphonems` + 2 台 0 首聊对照组设备）连续执行 **10 轮**不同问法实测，结果 **100% 复现上述规律**：
+
+| 分组 | `device_id` | 条件 | 轮次 | 问法 | 结果 | 分享链接 / 错误 | 报告文件 |
+|---|---|---|---:|---|---|---|---|
+| **A1** | `2495217916988715` | 真机预热 + **本地生成 `.iphonems`**（9 文件） | #1 | 用一句话介绍地球 | **PASS** | `https://www.doubao.com/thread/xlmlO61hyTasjE6aY` | `reports/new-device-chain-20261229-131840.json` |
+| **A1** | `2495217916988715` | 同上 | #2 | 1+1等于几？简短回答 | **PASS** | `https://www.doubao.com/thread/xhmvyvx5dHMyMs2qM` | `reports/new-device-chain-20261229-131847.json` |
+| **A1** | `2495217916988715` | 同上 | #3 | 推荐一本入门编程书 | **PASS** | `https://www.doubao.com/thread/xai5mExXOqScajyLA` | `reports/new-device-chain-20261229-131856.json` |
+| **A2** | `2671139781899528` | 真机预热 + **现场 `fresh_seed` 本地新生成 `.iphonems`**（`/ri/report` 4,546 B，9 文件） | #1 | 太阳为什么东升西落？一句话 | **PASS** | `https://www.doubao.com/thread/xlv3cWZu434VEMuer` | `reports/new-device-chain-20261229-132013.json` |
+| **A2** | `2671139781899528` | 同上 | #2 | 北京的简称是什么？ | **PASS** | `https://www.doubao.com/thread/x0TwQ3JWrAMgQNzF5` | `reports/new-device-chain-20261229-132020.json` |
+| **A2** | `2671139781899528` | 同上 | #3 | 给我讲个一句话冷笑话 | **PASS** | `https://www.doubao.com/thread/xWqtNInj35PuomZmS` | `reports/new-device-chain-20261229-132024.json` |
+| **B** | `1105435259832651` | `10.10.10.10` 真机冷启 0 首聊 + 真机 `.iphonems` + 同出口 `9464` | #1 | 你好，介绍一下自己 | **FAIL** | `710022002` | `reports/new-device-chain-20261229-132050.json` |
+| **B** | `1105435259832651` | 同上 | #2 | 今天适合做什么运动？ | **FAIL** | `710022002` | `reports/new-device-chain-20261229-132056.json` |
+| **C** | `1809122675678080` | 本地冷注册 0 首聊 + 本地 `.iphonems` + 同出口 `9229` | #1 | 你好，介绍一下自己 | **FAIL** | `710022002` | `reports/new-device-chain-20261229-132128.json` |
+| **C** | `1809122675678080` | 同上 | #2 | 水的化学式是什么？ | **FAIL** | `710022002` | `reports/new-device-chain-20261229-132136.json` |
+
+**统计结果**：
+- **Group A（2 台独立真机预热设备 × 本地全新生成 9 文件 `.iphonems`）**：**6/6 PASS（100%）**，每轮均返回完整 SSE 回复与有效分享链接；
+- **Group B + C（2 台独立 0 首聊设备 × 同出口代理）**：**4/4 稳定命中 `710022002`（100%）**。
