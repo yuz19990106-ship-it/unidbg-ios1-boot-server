@@ -133,9 +133,14 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
     private final AtomicLong topSignatureCalls = new AtomicLong(0);
     private final AtomicLong degradedHeaderCalls = new AtomicLong(0);
     private final AtomicLong dtraitCalls = new AtomicLong(0);
-    /** Security 兼容层：dtrait 用的 RSA 公钥（DER SPKI）与调用计数。 */
+    /** Security 兼容层：dtrait 用的 RSA 公钥（DER SPKI）、按数据/句柄隔离表与调用计数。 */
     private volatile byte[] securityPublicKeyDer;
     private volatile long securityKeyHandlePeer;
+    private volatile long securityKeyHandlePeer2;
+    private final java.util.concurrent.ConcurrentHashMap<Long, byte[]> securityPublicKeyDerByDataPtr =
+        new java.util.concurrent.ConcurrentHashMap<>();
+    private final java.util.concurrent.ConcurrentHashMap<Long, byte[]> securityPublicKeyDerByHandle =
+        new java.util.concurrent.ConcurrentHashMap<>();
     private final AtomicLong securityCreateKeyCalls = new AtomicLong(0);
     private final AtomicLong securityGetBlockSizeCalls = new AtomicLong(0);
     private final AtomicLong securityEncryptCalls = new AtomicLong(0);
@@ -283,6 +288,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         public final Map<String, Integer> iphonemsFiles;
         public final String exportedIphonemsDir;
         public final int postMedusaChars;
+        public final int iflistHits;
 
         public MsCaptureOutcome(
             java.util.List<CapturedMsHttpRequest> requests,
@@ -290,10 +296,21 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             String exportedIphonemsDir,
             int postMedusaChars
         ) {
+            this(requests, iphonemsFiles, exportedIphonemsDir, postMedusaChars, 0);
+        }
+
+        public MsCaptureOutcome(
+            java.util.List<CapturedMsHttpRequest> requests,
+            Map<String, Integer> iphonemsFiles,
+            String exportedIphonemsDir,
+            int postMedusaChars,
+            int iflistHits
+        ) {
             this.requests = requests != null ? requests : java.util.Collections.emptyList();
             this.iphonemsFiles = iphonemsFiles != null ? iphonemsFiles : java.util.Collections.emptyMap();
             this.exportedIphonemsDir = exportedIphonemsDir;
             this.postMedusaChars = postMedusaChars;
+            this.iflistHits = Math.max(0, iflistHits);
         }
     }
 
@@ -384,6 +401,13 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                 try {
                     ObjC objc = ObjC.getInstance(emu);
                     ObjcObject mgr = ensureMsManagerInitialized(emu, objc);
+                    if (mgr != null && shouldRunSeededMsWarmup(
+                        msSkipSeed,
+                        System.getProperty("unidbg.ms.seedDir"),
+                        System.getProperty("unidbg.ms.seedWarmup")
+                    )) {
+                        runSeededMsPreloadWarmup(emu, objc, mgr);
+                    }
                     return mgr != null;
                 } finally {
                     popAutoreleasePool(emu, pool);
@@ -397,6 +421,38 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                 System.currentTimeMillis() - t0, usedMb, maxMb);
         } catch (Throwable e) {
             log.warn("[UNIDBG-TRACE][Engine#{}][PRELOAD-WARN] Preload encountered error: {}", engineId, e.getMessage(), e);
+        }
+    }
+
+    /** 判断带 .iphonems 种子启动的 Phase-2 进程是否应执行启动预热（默认开启，unidbg.ms.seedWarmup=false 可关）。 */
+    static boolean shouldRunSeededMsWarmup(boolean skipSeed, String seedDirProp, String warmupProp) {
+        if (skipSeed || seedDirProp == null || seedDirProp.trim().isEmpty()) {
+            return false;
+        }
+        return warmupProp == null || !"false".equalsIgnoreCase(warmupProp.trim());
+    }
+
+    /** Phase-2 种子进程预热：在 /api/unified/ready 返回 200 前排空前 2 次 mssdk 签名的 1044 冷启瞬态。 */
+    private void runSeededMsPreloadWarmup(Emulator<DarwinFileIO> emu, ObjC objc, ObjcObject mgr) {
+        String warmupUrl = "https://mssdk.bytedance.com/sdi/get_token?lc_id=183875662&platform=iOS"
+            + "&device_platform=ios&sdk_ver=v04.10.05-ml-iOS&sdk_ver_code=67765505"
+            + "&app_ver=16.0.0&version_code=16000047&aid=482431";
+        try {
+            installIdentityGetterOverrides(emu, objc);
+            NSString urlStr = objc.newString(warmupUrl);
+            int[] medusaLens = new int[2];
+            for (int i = 0; i < 2; i++) {
+                ObjcObject dictObj = mgr.callObjc("getFeatureHash:Body:", urlStr, null);
+                if (dictObj != null) {
+                    Map<String, String> h = nsDictionaryToMap(objc, dictObj);
+                    String m = h != null ? h.get("x-medusa") : null;
+                    medusaLens[i] = m != null ? m.length() : 0;
+                }
+            }
+            log.info("[UNIDBG-TRACE][Engine#{}][PRELOAD-WARMUP] seeded Phase-2 warmup done (2 calls, medusaChars={},{})",
+                engineId, medusaLens[0], medusaLens[1]);
+        } catch (Throwable t) {
+            log.warn("[UNIDBG-TRACE][Engine#{}][PRELOAD-WARMUP] warmup failed (ignored): {}", engineId, t.toString());
         }
     }
 
@@ -2042,12 +2098,21 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             @Override
             public long handle(Emulator<?> e) {
                 long data = e.getContext().getLongArg(0);
-                long handle = securityKeyHandlePeer;
+                long handle = resolveSecurityKeyHandle(
+                    securityPublicKeyDerByDataPtr,
+                    securityPublicKeyDerByHandle,
+                    data,
+                    securityKeyHandlePeer,
+                    securityKeyHandlePeer2,
+                    securityPublicKeyDer
+                );
                 recordStubCall(e, "SecKeyCreateWithData",
                     e.getContext().getLRPointer() != null ? e.getContext().getLRPointer().peer : 0L, "compat_stub");
-                if (securityCreateKeyCalls.incrementAndGet() <= 3) {
-                    log.info("[UNIDBG-TRACE][Engine#{}][SEC-STUB] SecKeyCreateWithData(data=0x{}) -> key=0x{}",
-                        engineId, Long.toHexString(data), Long.toHexString(handle));
+                if (securityCreateKeyCalls.incrementAndGet() <= 5) {
+                    byte[] bound = securityPublicKeyDerByHandle.get(handle);
+                    log.info("[UNIDBG-TRACE][Engine#{}][SEC-STUB] SecKeyCreateWithData(data=0x{}) -> key=0x{} (derLen={})",
+                        engineId, Long.toHexString(data), Long.toHexString(handle),
+                        bound != null ? bound.length : -1);
                 }
                 return handle;
             }
@@ -2087,10 +2152,11 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                         return -1L;
                     }
                     byte[] plain = in.getByteArray(0, (int) inLen);
-                    byte[] cipher = rsaPkcs1Encrypt(securityPublicKeyDer, plain);
+                    byte[] keyDer = resolveSecurityPublicKeyDer(securityPublicKeyDerByHandle, key, securityPublicKeyDer);
+                    byte[] cipher = rsaPkcs1Encrypt(keyDer, plain);
                     if (cipher == null) {
-                        log.warn("[UNIDBG-TRACE][Engine#{}][SEC-STUB] SecKeyEncrypt rsa failed (pubkeyLen={})",
-                            engineId, securityPublicKeyDer != null ? securityPublicKeyDer.length : -1);
+                        log.warn("[UNIDBG-TRACE][Engine#{}][SEC-STUB] SecKeyEncrypt rsa failed (key=0x{} pubkeyLen={})",
+                            engineId, Long.toHexString(key), keyDer != null ? keyDer.length : -1);
                         return -1L;
                     }
                     out.write(0, cipher, 0, cipher.length);
@@ -9228,6 +9294,9 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             }
             int exitCode = proc.exitValue();
             MsCaptureOutcome parsed = readCapturedOutcomeJsonFile(outFile);
+            if (parsed.iflistHits > 0) {
+                iflistHitCount.addAndGet(parsed.iflistHits);
+            }
             long elapsedMs = System.currentTimeMillis() - t0;
             if (exitCode != 0 || parsed.requests.isEmpty()) {
                 log.warn("[UNIDBG-TRACE][Engine#{}][MS-CAPTURE-WORKER] exitCode={} captured={} elapsedMs={}; tail:\n{}",
@@ -9328,7 +9397,8 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             }
             String exportedDir = root.get("exportedIphonemsDir") != null ? String.valueOf(root.get("exportedIphonemsDir")) : null;
             int postMedusaChars = root.get("postMedusaChars") instanceof Number ? ((Number) root.get("postMedusaChars")).intValue() : -1;
-            return new MsCaptureOutcome(reqs, iphonemsFiles, exportedDir, postMedusaChars);
+            int workerIflistHits = root.get("iflistHits") instanceof Number ? ((Number) root.get("iflistHits")).intValue() : 0;
+            return new MsCaptureOutcome(reqs, iphonemsFiles, exportedDir, postMedusaChars, workerIflistHits);
         } catch (Exception e) {
             log.warn("[UNIDBG-TRACE][MS-CAPTURE-WORKER] failed to parse output json: {}", e.getMessage());
             return new MsCaptureOutcome(java.util.Collections.emptyList(), java.util.Collections.emptyMap(), null, -1);
@@ -9476,6 +9546,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             root.put("iphonemsFiles", outcome.iphonemsFiles);
             root.put("exportedIphonemsDir", outcome.exportedIphonemsDir);
             root.put("postMedusaChars", outcome.postMedusaChars);
+            root.put("iflistHits", worker.getIflistHitCount());
             com.fasterxml.jackson.databind.ObjectMapper mapper = new com.fasterxml.jackson.databind.ObjectMapper();
             byte[] jsonBytes = mapper.writeValueAsBytes(root);
             java.nio.file.Files.write(java.nio.file.Paths.get(outPath), jsonBytes);
@@ -9948,11 +10019,100 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         }
     }
 
+    /** 按 SecKeyCreateWithData 传入的 NSData* 地址区分 pk1/pk2，返回各自独立句柄并写入句柄->DER 映射。 */
+    static long resolveSecurityKeyHandle(Map<Long, byte[]> derByDataPtr, Map<Long, byte[]> derByHandle,
+                                         long dataPtr, long primaryHandle, long secondaryHandle, byte[] primaryDer) {
+        byte[] matched = (derByDataPtr != null && dataPtr != 0L) ? derByDataPtr.get(dataPtr) : null;
+        if (matched != null && secondaryHandle != 0L && primaryDer != null
+            && !java.util.Arrays.equals(matched, primaryDer)) {
+            if (derByHandle != null) {
+                derByHandle.put(secondaryHandle, matched);
+            }
+            return secondaryHandle;
+        }
+        if (matched != null && primaryHandle != 0L && derByHandle != null) {
+            derByHandle.put(primaryHandle, matched);
+        }
+        return primaryHandle;
+    }
+
+    /** 按 SecKeyEncrypt 传入的 key 句柄查找对应公钥 DER，未命中时回退主公钥。 */
+    static byte[] resolveSecurityPublicKeyDer(Map<Long, byte[]> derByHandle, long keyHandle, byte[] fallbackDer) {
+        if (derByHandle != null && keyHandle != 0L) {
+            byte[] found = derByHandle.get(keyHandle);
+            if (found != null && found.length > 0) {
+                return found;
+            }
+        }
+        return fallbackDer;
+    }
+
+    /** 为 pk1/pk2 准备独立 retained CFData 句柄，并把 NSData* 地址绑定到对应 RSA 公钥 DER（零重入）。 */
+    private void prepareSecurityKeyHandles(Emulator<DarwinFileIO> emu, ObjC objc,
+                                           String dtraitPk1, String dtraitPk2,
+                                           ObjcObject key1Obj, ObjcObject key2Obj,
+                                           String tag) {
+        byte[] pk1Der = decodePublicKeyDer(dtraitPk1);
+        byte[] pk2Der = decodePublicKeyDer(dtraitPk2);
+        byte[] primaryDer = pk1Der != null ? pk1Der : pk2Der;
+        if (primaryDer != null) {
+            securityPublicKeyDer = primaryDer;
+        } else {
+            log.warn("[{}][Engine#{}] pubkey der both null; keep existing securityPublicKeyDer len={}",
+                tag, engineId, securityPublicKeyDer != null ? securityPublicKeyDer.length : -1);
+        }
+        if (key1Obj != null && pk1Der != null) {
+            long p1 = UnidbgPointer.nativeValue(key1Obj.getPointer());
+            if (p1 != 0L) {
+                securityPublicKeyDerByDataPtr.put(p1, pk1Der);
+            }
+        }
+        if (key2Obj != null && pk2Der != null) {
+            long p2 = UnidbgPointer.nativeValue(key2Obj.getPointer());
+            if (p2 != 0L) {
+                securityPublicKeyDerByDataPtr.put(p2, pk2Der);
+            }
+        }
+        try {
+            Symbol cfRetain = emu.getMemory().findModule("CoreFoundation").findSymbolByName("_CFRetain", false);
+            if (securityKeyHandlePeer == 0L) {
+                com.github.unidbg.ios.objc.NSData handleData = objc.newData(new byte[]{1, 2, 3, 4});
+                securityKeyHandlePeer = handleData != null
+                    ? UnidbgPointer.nativeValue(handleData.getPointer()) : 0L;
+                if (cfRetain != null && securityKeyHandlePeer != 0L) {
+                    for (int i = 0; i < 3; i++) {
+                        cfRetain.call(emu, securityKeyHandlePeer);
+                    }
+                }
+            }
+            if (securityKeyHandlePeer2 == 0L) {
+                com.github.unidbg.ios.objc.NSData handleData2 = objc.newData(new byte[]{5, 6, 7, 8});
+                securityKeyHandlePeer2 = handleData2 != null
+                    ? UnidbgPointer.nativeValue(handleData2.getPointer()) : 0L;
+                if (cfRetain != null && securityKeyHandlePeer2 != 0L) {
+                    for (int i = 0; i < 3; i++) {
+                        cfRetain.call(emu, securityKeyHandlePeer2);
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            log.warn("[{}][Engine#{}] key handle prepare failed: {}", tag, engineId, t.getMessage());
+        }
+        if (securityKeyHandlePeer != 0L && primaryDer != null) {
+            securityPublicKeyDerByHandle.put(securityKeyHandlePeer, primaryDer);
+        }
+        if (securityKeyHandlePeer2 != 0L && pk2Der != null) {
+            securityPublicKeyDerByHandle.put(securityKeyHandlePeer2, pk2Der);
+        }
+    }
+
     /** Badger cert 前置（emulator 线程内）：构造 BDInstallDtraitConfig 并注入 GFManager 单例，
      *  备好 SecKey 句柄，与 generateBdInstallDtraitPayload 的前置同序；pk 缺失时跳过 config 注入。 */
     private void prepareBadgerCertConfig(Emulator<DarwinFileIO> emu, ObjC objc, String deviceId,
                                          String dtraitPk1, String dtraitPk2, String pk1Version, String pk2Version,
                                          int dtraitVersion, boolean bindDtrait) {
+        ObjcObject k1 = null;
+        ObjcObject k2 = null;
         ObjcClass cfgCls = lookupCachedClass(objc, "BDInstallDtraitConfig");
         if (cfgCls != null && dtraitPk1 != null && !dtraitPk1.isEmpty()
                 && dtraitPk2 != null && !dtraitPk2.isEmpty()) {
@@ -9971,11 +10131,11 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                 String effPk2Ver = (pk2Version != null && !pk2Version.isEmpty()) ? pk2Version : "b0";
                 config.call("setDtraitPublicKey1Version:", objc.newString(effPk1Ver));
                 config.call("setDtraitPublicKey2Version:", objc.newString(effPk2Ver));
-                ObjcObject k1 = cfgCls.callObjc("publicKeyWithBase64String:", objc.newString(dtraitPk1));
+                k1 = cfgCls.callObjc("publicKeyWithBase64String:", objc.newString(dtraitPk1));
                 if (k1 != null) {
                     config.call("setDtraitPublicKey1:", k1);
                 }
-                ObjcObject k2 = cfgCls.callObjc("publicKeyWithBase64String:", objc.newString(dtraitPk2));
+                k2 = cfgCls.callObjc("publicKeyWithBase64String:", objc.newString(dtraitPk2));
                 if (k2 != null) {
                     config.call("setDtraitPublicKey2:", k2);
                 }
@@ -10000,34 +10160,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                 }
             }
         }
-        byte[] pubKeyDer = decodePublicKeyDer(dtraitPk1);
-        if (pubKeyDer == null) {
-            pubKeyDer = decodePublicKeyDer(dtraitPk2);
-        }
-        // 两者皆 null 时不写 null 冲掉 BDInstall 链已备好的 securityPublicKeyDer（原无条件覆写会把 null 写回）。
-        if (pubKeyDer != null) {
-            securityPublicKeyDer = pubKeyDer;
-        } else {
-            log.warn("[BADGER][Engine#{}] pubkey der both null; keep existing securityPublicKeyDer len={}",
-                engineId, securityPublicKeyDer != null ? securityPublicKeyDer.length : -1);
-        }
-        // 句柄复用：securityKeyHandlePeer 已备好时不重建伪句柄（避免 newData({1,2,3,4}) 反复新建 + CFRetain×3 叠加引用）。
-        if (securityKeyHandlePeer != 0L) {
-            return;
-        }
-        try {
-            com.github.unidbg.ios.objc.NSData handleData = objc.newData(new byte[]{1, 2, 3, 4});
-            securityKeyHandlePeer = handleData != null
-                ? UnidbgPointer.nativeValue(handleData.getPointer()) : 0L;
-            Symbol cfRetain = emu.getMemory().findModule("CoreFoundation").findSymbolByName("_CFRetain", false);
-            if (cfRetain != null && securityKeyHandlePeer != 0L) {
-                for (int i = 0; i < 3; i++) {
-                    cfRetain.call(emu, securityKeyHandlePeer);
-                }
-            }
-        } catch (Throwable t) {
-            log.warn("[BADGER][Engine#{}] key handle prepare failed: {}", engineId, t.getMessage());
-        }
+        prepareSecurityKeyHandles(emu, objc, dtraitPk1, dtraitPk2, k1, k2, "BADGER");
     }
 
     /**
@@ -10689,6 +10822,8 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                 //    unidbg 运行时未实现该分类 → unrecognized selector → abort），改用 alloc/init + setter。
                 ObjcClass cfgCls = lookupCachedClass(objc, "BDInstallDtraitConfig");
                 ObjcObject config = null;
+                ObjcObject key1Obj = null;
+                ObjcObject key2Obj = null;
                 if (cfgCls != null) {
                     ObjcClass numCls = lookupCachedClass(objc, "NSNumber");
                     ObjcObject alloc = cfgCls.callObjc("alloc");
@@ -10715,19 +10850,19 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                             config.call("setDtraitPublicKey2Version:", objc.newString(effectivePk2Ver));
                         }
                         if (dtraitPk1 != null && !dtraitPk1.isEmpty()) {
-                            ObjcObject key1 = cfgCls.callObjc("publicKeyWithBase64String:", objc.newString(dtraitPk1));
-                            log.info("[UNIDBG-TRACE][Engine#{}][DTRAIT] publicKey1 -> {}", engineId, ptrHex(key1));
-                            if (key1 != null) {
-                                config.call("setDtraitPublicKey1:", key1);
+                            key1Obj = cfgCls.callObjc("publicKeyWithBase64String:", objc.newString(dtraitPk1));
+                            log.info("[UNIDBG-TRACE][Engine#{}][DTRAIT] publicKey1 -> {}", engineId, ptrHex(key1Obj));
+                            if (key1Obj != null) {
+                                config.call("setDtraitPublicKey1:", key1Obj);
                             } else {
                                 log.warn("[UNIDBG-TRACE][Engine#{}][DTRAIT] publicKeyWithBase64String(pk1) returned nil", engineId);
                             }
                         }
                         if (dtraitPk2 != null && !dtraitPk2.isEmpty()) {
-                            ObjcObject key2 = cfgCls.callObjc("publicKeyWithBase64String:", objc.newString(dtraitPk2));
-                            log.info("[UNIDBG-TRACE][Engine#{}][DTRAIT] publicKey2 -> {}", engineId, ptrHex(key2));
-                            if (key2 != null) {
-                                config.call("setDtraitPublicKey2:", key2);
+                            key2Obj = cfgCls.callObjc("publicKeyWithBase64String:", objc.newString(dtraitPk2));
+                            log.info("[UNIDBG-TRACE][Engine#{}][DTRAIT] publicKey2 -> {}", engineId, ptrHex(key2Obj));
+                            if (key2Obj != null) {
+                                config.call("setDtraitPublicKey2:", key2Obj);
                             } else {
                                 log.warn("[UNIDBG-TRACE][Engine#{}][DTRAIT] publicKeyWithBase64String(pk2) returned nil", engineId);
                             }
@@ -10819,29 +10954,13 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                 //        若返回 BDInstallDtraitRequestParam（did_dtrait + dtrait_timestamp）走 bind-dtrait 路径；
                 //        返回值类型由原生决定，上层不得无条件视为 sinr 信封（旧「type=23→1205B NSData」说法已废弃）。
                 //    （0/1 的 HighRisk/LowRisk 枚举属于 BDInstallGFManager.getDtraitWithType:，别混淆。）
-                //    先给 Security 兼容层备好 RSA 公钥（PKCS#1 v1.5 用 pk1，失败回退 pk2）。
-                byte[] pubKeyDer = decodePublicKeyDer(dtraitPk1);
-                if (pubKeyDer == null) {
-                    pubKeyDer = decodePublicKeyDer(dtraitPk2);
-                }
-                securityPublicKeyDer = pubKeyDer;
-                // SecKeyCreateWithData 的替身句柄：一个真实 CFData，避免 nil key 走进异常分支
-                try {
-                    com.github.unidbg.ios.objc.NSData handleData = objc.newData(new byte[]{1, 2, 3, 4});
-                    securityKeyHandlePeer = handleData != null
-                        ? UnidbgPointer.nativeValue(handleData.getPointer()) : 0L;
-                    Symbol cfRetain = emu.getMemory().findModule("CoreFoundation").findSymbolByName("_CFRetain", false);
-                    if (cfRetain != null && securityKeyHandlePeer != 0L) {
-                        for (int i = 0; i < 3; i++) {
-                            cfRetain.call(emu, securityKeyHandlePeer);
-                        }
-                    }
-                } catch (Throwable t) {
-                    log.warn("[UNIDBG-TRACE][Engine#{}][DTRAIT] key handle prepare failed: {}", engineId, t.getMessage());
-                }
-                log.info("[UNIDBG-TRACE][Engine#{}][DTRAIT] rsa public key: {} keyHandle=0x{}", engineId,
+                //    先给 Security 兼容层备好 pk1/pk2 各自独立的 RSA 公钥句柄与映射（支持 type=0/a0 与 type=1/b0 隔离）。
+                prepareSecurityKeyHandles(emu, objc, dtraitPk1, dtraitPk2, key1Obj, key2Obj, "DTRAIT");
+                byte[] pubKeyDer = securityPublicKeyDer;
+                log.info("[UNIDBG-TRACE][Engine#{}][DTRAIT] rsa public key: {} keyHandle1=0x{} keyHandle2=0x{}", engineId,
                     pubKeyDer != null ? (pubKeyDer.length + "B DER") : "unavailable",
-                    Long.toHexString(securityKeyHandlePeer));
+                    Long.toHexString(securityKeyHandlePeer),
+                    Long.toHexString(securityKeyHandlePeer2));
                 // BDInstallDtrait 链 type 仅 0/1（入口已前置拦截 23）；默认 0=bind-dtrait 对照链。
                 // scene=23 属 Badger 链，须 BadgerHandler collect 回调产出 reportData，本方法不合成。
                 long dtraitType = requestedType;

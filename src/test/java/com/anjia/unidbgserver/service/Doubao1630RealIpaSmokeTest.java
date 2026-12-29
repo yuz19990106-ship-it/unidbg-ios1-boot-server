@@ -67,7 +67,8 @@ class Doubao1630RealIpaSmokeTest {
         props.setOpTimeoutMs(60_000L);
 
         try (GraceIpaEngine engine = new GraceIpaEngine(props)) {
-            String gfConfig = loadGfConfigFromHar(new File(DEFAULT_HAR));
+            File harFile = resolveHarFile(ipa);
+            String gfConfig = loadGfConfigFromHar(harFile);
             if (gfConfig != null) {
                 engine.setGfCollectConfig(gfConfig);
                 assertTrue(engine.ensureGfCollectConfigInstalled(), "GF 采集配置应安装成功");
@@ -150,6 +151,24 @@ class Doubao1630RealIpaSmokeTest {
             sb.append(String.format("%02x", x & 0xFF));
         }
         return sb.toString();
+    }
+
+    private static File resolveHarFile(File ipaFile) {
+        String envHar = System.getenv("UNIDBG_HAR_PATH");
+        String harPath = System.getProperty("har.path",
+            (envHar != null && !envHar.isEmpty()) ? envHar : DEFAULT_HAR);
+        File direct = new File(harPath);
+        if (direct.isFile()) {
+            return direct;
+        }
+        // worktree 下通过 UNIDBG_IPA_PATH 指向主仓库 research/*.ipa 时，顺带查找主仓库的 data/captured/*.har
+        if (ipaFile != null && ipaFile.getParentFile() != null && ipaFile.getParentFile().getParentFile() != null) {
+            File sibling = new File(ipaFile.getParentFile().getParentFile(), DEFAULT_HAR);
+            if (sibling.isFile()) {
+                return sibling;
+            }
+        }
+        return direct;
     }
 
     private static String loadGfConfigFromHar(File harFile) throws Exception {

@@ -8,6 +8,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Map;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
@@ -253,5 +254,30 @@ class DeviceTimingTest {
         assertTrue(GraceIpaEngine.isPrivilegedBindPort(443));
         assertFalse(GraceIpaEngine.isPrivilegedBindPort(1024));
         assertFalse(GraceIpaEngine.isPrivilegedBindPort(8080));
+    }
+
+    @Test
+    void securityKeyHandleIsolationAndSeededWarmupGateWorkCorrectly() {
+        byte[] pk1 = new byte[]{0x30, 0x01, 0x11};
+        byte[] pk2 = new byte[]{0x30, 0x02, 0x22};
+        java.util.Map<Long, byte[]> byData = new java.util.HashMap<>();
+        java.util.Map<Long, byte[]> byHandle = new java.util.HashMap<>();
+        byData.put(0x1001L, pk1);
+        byData.put(0x2002L, pk2);
+
+        long h1 = GraceIpaEngine.resolveSecurityKeyHandle(byData, byHandle, 0x1001L, 0xA001L, 0xB002L, pk1);
+        long h2 = GraceIpaEngine.resolveSecurityKeyHandle(byData, byHandle, 0x2002L, 0xA001L, 0xB002L, pk1);
+        assertEquals(0xA001L, h1, "pk1 dataPtr 应返回主句柄");
+        assertEquals(0xB002L, h2, "pk2 dataPtr 应返回副句柄实现隔离");
+        assertArrayEquals(pk1, GraceIpaEngine.resolveSecurityPublicKeyDer(byHandle, h1, pk1));
+        assertArrayEquals(pk2, GraceIpaEngine.resolveSecurityPublicKeyDer(byHandle, h2, pk1));
+        assertArrayEquals(pk1, GraceIpaEngine.resolveSecurityPublicKeyDer(byHandle, 0x9999L, pk1),
+            "未知句柄应安全回退主公钥");
+
+        assertFalse(GraceIpaEngine.shouldRunSeededMsWarmup(true, "/tmp/seed", null));
+        assertFalse(GraceIpaEngine.shouldRunSeededMsWarmup(false, "", null));
+        assertFalse(GraceIpaEngine.shouldRunSeededMsWarmup(false, "/tmp/seed", "false"));
+        assertTrue(GraceIpaEngine.shouldRunSeededMsWarmup(false, "/tmp/seed", null));
+        assertTrue(GraceIpaEngine.shouldRunSeededMsWarmup(false, "/tmp/seed", "true"));
     }
 }
