@@ -11,6 +11,7 @@
 """
 
 import base64
+import contextlib
 import hashlib
 import importlib.util
 import json
@@ -19,23 +20,22 @@ import os
 import random
 import re
 import secrets
+import tempfile
 import time
 import urllib.parse
 import uuid
-from typing import Any, Dict, Optional, Union
+from typing import Any, Dict, Optional, Set, Tuple, Union
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 
 import requests
 
 DEFAULT_BASE_URL = "https://api-normal.doubao.com"
 DEFAULT_BOT_ID = "7234781073513644036"
 
-# 巨量 IP 动态代理取 IP 接口（trade_no/sign 为账号凭据；接口证书域名为 bd.juliangip.com，
-# 与主机名不匹配，取 IP 时必须 verify=False）。pt=2 为 socks5，TTL 约 50 秒，须启动时现取。
-JULIANG_PROXY_API_URL = (
-    "https://v2.api.juliangip.com/company/dynamic/getips"
-    "?auto_white=1&filter=1&num=1&pt=2&result_type=text&split=1"
-    "&trade_no=2657264786002268&sign=f3d5194f928d65925f4af6905b1b721b"
-)
 _PROXY_SOCKS_RE = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}:\d{2,5}$")
 _HK_PROXY_ALIASES = {
     "hk": "auto",
@@ -45,6 +45,19 @@ _HK_PROXY_ALIASES = {
     "hk:miyaip": "miyaip",
     "miyaip": "miyaip",
 }
+
+
+def get_juliang_proxy_api_url() -> str:
+    """从环境变量读取巨量动态代理提取链接（优先 DOUBAO_JULIANG_PROXY_API_URL，兼容 JULIANG_PROXY_API_URL）。"""
+    return (
+        os.environ.get("DOUBAO_JULIANG_PROXY_API_URL")
+        or os.environ.get("JULIANG_PROXY_API_URL")
+        or ""
+    ).strip()
+
+
+# 向后兼容导出符号（不再硬编码任何账号凭据，未配置环境变量时为空串）
+JULIANG_PROXY_API_URL = get_juliang_proxy_api_url()
 
 
 def _parse_hk_proxy_mode(proxy: Optional[str]) -> Optional[str]:
@@ -71,13 +84,25 @@ def has_brotli_decoder() -> bool:
     )
 
 
-def fetch_socks5_proxy(api_url: str = JULIANG_PROXY_API_URL, timeout: int = 20) -> str:
+def fetch_socks5_proxy(
+    api_url: Optional[str] = None,
+    timeout: int = 20,
+    verify: Optional[bool] = None,
+) -> str:
     """向巨量 IP 接口取一个新 SOCKS5 出口，返回 ``socks5h://ip:port``。
 
-    接口证书与主机名不匹配（CN=bd.juliangip.com），故 verify=False；
-    该 IP TTL 仅约 50 秒，返回值应立即用于建连。
+    默认启用 TLS 证书校验（verify=True）；仅当显式传入 ``verify=False`` 或设置
+    环境变量 ``DOUBAO_PROXY_API_INSECURE=1`` 时跳过校验。
     """
-    resp = requests.get(api_url, timeout=timeout, verify=False)
+    resolved_url = (api_url or "").strip() or get_juliang_proxy_api_url()
+    if not resolved_url:
+        raise RuntimeError(
+            "未配置巨量代理提取地址，请设置环境变量 DOUBAO_JULIANG_PROXY_API_URL"
+            "（或兼容变量 JULIANG_PROXY_API_URL），或显式传入 api_url"
+        )
+    if verify is None:
+        verify = os.environ.get("DOUBAO_PROXY_API_INSECURE", "").strip() != "1"
+    resp = requests.get(resolved_url, timeout=timeout, verify=verify)
     resp.raise_for_status()
     text = resp.text.strip()
     m = _PROXY_SOCKS_RE.search(text)
@@ -101,7 +126,8 @@ def resolve_proxy(proxy: Optional[str]) -> Optional[str]:
     hk_mode = _parse_hk_proxy_mode(p)
     if hk_mode is not None:
         from doubao_hk_providers import HKProxyPool
-        return HKProxyPool.from_env(preferred=hk_mode).acquire().to_url()
+        with HKProxyPool.from_env(preferred=hk_mode) as pool:
+            return pool.acquire().to_url()
     if p in ("auto", "juliang", "巨量"):
         return fetch_socks5_proxy()
     if "getips" in p or "juliangip.com" in p:
@@ -109,6 +135,207 @@ def resolve_proxy(proxy: Optional[str]) -> Optional[str]:
     if _PROXY_SOCKS_RE.match(p):
         return f"socks5h://{p}"
     return p
+
+# 真实 iOS 机型档案库（避免多设备碰撞于同一机型/分辨率/主板代号）
+IOS_DEVICE_PROFILES: Dict[str, Dict[str, Any]] = {
+    "iPhone12,1": {
+        "device_type": "iPhone12,1",
+        "hardware_model": "N104AP",
+        "screen_width": "414.0",
+        "screen_height": "896.0",
+        "screen_scale": 2,
+        "resolution": "828*1792",
+        "os_version": "16.6.1",
+    },
+    "iPhone13,2": {
+        "device_type": "iPhone13,2",
+        "hardware_model": "D53gAP",
+        "screen_width": "390.0",
+        "screen_height": "844.0",
+        "screen_scale": 3,
+        "resolution": "1170*2532",
+        "os_version": "16.1.1",
+    },
+    "iPhone13,3": {
+        "device_type": "iPhone13,3",
+        "hardware_model": "D53pAP",
+        "screen_width": "390.0",
+        "screen_height": "844.0",
+        "screen_scale": 3,
+        "resolution": "1170*2532",
+        "os_version": "16.5.1",
+    },
+    "iPhone14,2": {
+        "device_type": "iPhone14,2",
+        "hardware_model": "D63AP",
+        "screen_width": "390.0",
+        "screen_height": "844.0",
+        "screen_scale": 3,
+        "resolution": "1170*2532",
+        "os_version": "16.6.1",
+    },
+    "iPhone14,5": {
+        "device_type": "iPhone14,5",
+        "hardware_model": "D17AP",
+        "screen_width": "390.0",
+        "screen_height": "844.0",
+        "screen_scale": 3,
+        "resolution": "1170*2532",
+        "os_version": "16.7.2",
+    },
+    "iPhone14,7": {
+        "device_type": "iPhone14,7",
+        "hardware_model": "D27AP",
+        "screen_width": "390.0",
+        "screen_height": "844.0",
+        "screen_scale": 3,
+        "resolution": "1170*2532",
+        "os_version": "17.2.1",
+    },
+    "iPhone15,2": {
+        "device_type": "iPhone15,2",
+        "hardware_model": "D73AP",
+        "screen_width": "393.0",
+        "screen_height": "852.0",
+        "screen_scale": 3,
+        "resolution": "1179*2556",
+        "os_version": "17.4.1",
+    },
+    "iPhone15,3": {
+        "device_type": "iPhone15,3",
+        "hardware_model": "D74AP",
+        "screen_width": "430.0",
+        "screen_height": "932.0",
+        "screen_scale": 3,
+        "resolution": "1290*2796",
+        "os_version": "17.5.1",
+    },
+    "iPhone16,1": {
+        "device_type": "iPhone16,1",
+        "hardware_model": "D83AP",
+        "screen_width": "393.0",
+        "screen_height": "852.0",
+        "screen_scale": 3,
+        "resolution": "1179*2556",
+        "os_version": "17.6.1",
+    },
+}
+
+
+def get_ios_device_profile(device_type: Optional[str] = None) -> Dict[str, Any]:
+    """按机型标识查找真实 iOS 设备档案；传 ``random`` 随机挑选，未命中回退 iPhone13,2。"""
+    key = str(device_type or "").strip()
+    if key.lower() == "random":
+        chosen = secrets.choice(list(IOS_DEVICE_PROFILES.keys()))
+        return dict(IOS_DEVICE_PROFILES[chosen])
+    if key in IOS_DEVICE_PROFILES:
+        return dict(IOS_DEVICE_PROFILES[key])
+    return dict(IOS_DEVICE_PROFILES["iPhone13,2"])
+
+
+def _deterministic_uuid4(seed: str) -> str:
+    """从种子确定性派生合法 RFC 4122 UUIDv4（版本位固定为 4，变体位 10xx），用于老设备补齐 IDFV/CDID。"""
+    raw = bytearray(hashlib.sha256(seed.encode("utf-8")).digest()[:16])
+    raw[6] = (raw[6] & 0x0F) | 0x40  # UUID version 4
+    raw[8] = (raw[8] & 0x3F) | 0x80  # RFC 4122 variant
+    return str(uuid.UUID(bytes=bytes(raw))).upper()
+
+
+def _generate_flow_process_id() -> str:
+    """生成合理区间内的随机 iOS 进程号（10000~65000）。"""
+    return str(10000 + secrets.randbelow(55001))
+
+
+@contextlib.contextmanager
+def _exclusive_file_lock(lock_path: str):
+    """POSIX 文件排他锁（fcntl.flock），保护设备文件原子写与备份免受并发竞争。"""
+    if fcntl is None:
+        yield
+        return
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            pass
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _atomic_write_private_bytes(target_path: str, payload: bytes) -> None:
+    """同目录临时文件（0o600）+ flush/fsync + os.replace 原子落盘。"""
+    abs_target = os.path.abspath(target_path)
+    parent = os.path.dirname(abs_target) or "."
+    os.makedirs(parent, exist_ok=True)
+    tmp_path = ""
+    try:
+        fd, tmp_path = tempfile.mkstemp(
+            prefix=f".{os.path.basename(abs_target)}.",
+            suffix=".tmp",
+            dir=parent,
+        )
+        try:
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+            with os.fdopen(fd, "wb") as f:
+                fd = -1
+                f.write(payload)
+                f.flush()
+                os.fsync(f.fileno())
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        os.replace(tmp_path, abs_target)
+        tmp_path = ""
+        try:
+            os.chmod(abs_target, 0o600)
+        except OSError:
+            pass
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def _load_device_file_with_backup(device_file: str) -> Dict[str, Any]:
+    """加载设备 JSON；若主文件 JSONDecodeError，自动尝试从 `<path>.bak` 恢复。"""
+    def _read_dict(p: str) -> Dict[str, Any]:
+        with open(p, "r", encoding="utf-8") as f:
+            obj = json.load(f)
+        if not isinstance(obj, dict):
+            raise json.JSONDecodeError("设备 JSON 顶层必须为对象", "", 0)
+        return obj
+
+    try:
+        return _read_dict(device_file)
+    except json.JSONDecodeError as primary_err:
+        bak_path = f"{device_file}.bak"
+        if os.path.isfile(bak_path):
+            try:
+                recovered = _read_dict(bak_path)
+                print(
+                    f"⚠️ 设备文件损坏 ({device_file}: {primary_err})，"
+                    f"已自动从备份恢复: {bak_path}"
+                )
+                return recovered
+            except (OSError, json.JSONDecodeError) as bak_err:
+                raise ValueError(
+                    f"设备文件 JSON 损坏且备份不可用: path={device_file} ({primary_err}); "
+                    f"bak={bak_path} ({bak_err})"
+                ) from primary_err
+        raise ValueError(
+            f"设备文件 JSON 损坏且无可用备份: path={device_file} ({primary_err})"
+        ) from primary_err
+
 
 V16_BUILD_META = {
     "aid": "482431",
@@ -278,12 +505,17 @@ class DouBaoDevice:
         self.sign_service = sign_service.rstrip("/")
         self.base_url = base_url.rstrip("/")
         self.session = requests.Session()
-        # 本地签名服务不得走代理；其余外网请求走代理（TTL 短时现取，见 resolve_proxy）
+        # 外网业务会话不读取系统环境代理，由显式 proxy 控制
         self.session.trust_env = False
+        # 本地签名服专用连接池：强制禁用系统代理并复用连接
+        self.sign_session = requests.Session()
+        self.sign_session.trust_env = False
         raw_proxy = proxy or os.environ.get("DOUBAO_PROXY")
         self._proxy_auto_url: Optional[str] = None
         self._hk_proxy_mode: Optional[str] = None
         self._hk_proxy_pool: Any = None
+        self._owns_hk_proxy_pool: bool = False
+        self._current_hk_endpoint: Any = None
         if raw_proxy:
             _rp = str(raw_proxy).strip()
             _hk_mode = _parse_hk_proxy_mode(_rp)
@@ -291,10 +523,13 @@ class DouBaoDevice:
                 from doubao_hk_providers import HKProxyPool
                 self._hk_proxy_mode = _hk_mode
                 self._hk_proxy_pool = HKProxyPool.from_env(preferred=_hk_mode)
-                self.proxy = self._hk_proxy_pool.acquire().to_url()
+                self._owns_hk_proxy_pool = True
+                ep = self._hk_proxy_pool.acquire()
+                self._current_hk_endpoint = ep
+                self.proxy = ep.to_url()
             else:
                 if _rp in ("auto", "juliang", "巨量"):
-                    self._proxy_auto_url = JULIANG_PROXY_API_URL
+                    self._proxy_auto_url = get_juliang_proxy_api_url() or None
                 elif "getips" in _rp or "juliangip.com" in _rp:
                     self._proxy_auto_url = _rp if "://" in _rp else f"https://{_rp}"
                 self.proxy = resolve_proxy(raw_proxy)
@@ -306,8 +541,7 @@ class DouBaoDevice:
         if device_info is not None:
             self.device_info = dict(device_info)
         elif device_file is not None:
-            with open(device_file, "r", encoding="utf-8") as f:
-                self.device_info = json.load(f)
+            self.device_info = _load_device_file_with_backup(device_file)
         else:
             self.device_info = {}
 
@@ -331,10 +565,51 @@ class DouBaoDevice:
             self.device_info.get("user_is_login")
             or ("1" if (self.uid or self.x_tt_token) else "0")
         )
-        self.device_type = str(self.device_info.get("device_type") or V16_BUILD_META["device_type"])
-        self.os_version = str(self.device_info.get("os_version") or V16_BUILD_META["os_version"])
-        self.screen_width = str(self.device_info.get("screen_width") or V16_BUILD_META["screen_width"])
-        self.screen_height = str(self.device_info.get("screen_height") or V16_BUILD_META["screen_height"])
+
+        # 机型档案库联动：显式指定 device_type 时自动匹配真实主板代号/逻辑分辨率/像素倍率/系统版本
+        raw_device_type = str(self.device_info.get("device_type") or "").strip()
+        if raw_device_type.lower() == "random":
+            profile = get_ios_device_profile("random")
+            self.device_type = profile["device_type"]
+            self.device_info["device_type"] = self.device_type
+        elif raw_device_type:
+            profile = get_ios_device_profile(raw_device_type)
+            self.device_type = raw_device_type
+        else:
+            profile = get_ios_device_profile(V16_BUILD_META["device_type"])
+            self.device_type = profile["device_type"]
+
+        explicit_sw = str(self.device_info.get("screen_width") or "").strip()
+        explicit_sh = str(self.device_info.get("screen_height") or "").strip()
+        explicit_scale = _existing_int(self.device_info.get("screen_scale"))
+        self.hardware_model = str(self.device_info.get("hardware_model") or profile["hardware_model"])
+        self.os_version = str(self.device_info.get("os_version") or profile["os_version"])
+        self.screen_width = explicit_sw or str(profile["screen_width"])
+        self.screen_height = explicit_sh or str(profile["screen_height"])
+        self.screen_scale = explicit_scale if (explicit_scale and explicit_scale > 0) else int(profile["screen_scale"])
+
+        explicit_res = str(self.device_info.get("resolution") or "").strip()
+        if explicit_res:
+            self.resolution = explicit_res
+        elif explicit_sw or explicit_sh or explicit_scale:
+            self.resolution = self._compute_resolution(self.screen_width, self.screen_height, self.screen_scale)
+        else:
+            self.resolution = str(profile["resolution"])
+
+        # 写回 device_info 以便下游模块（doubao_full_flow / doubao_sms_login 等）自动读到一致档案
+        self.device_info.setdefault("device_type", self.device_type)
+        self.device_info.setdefault("hardware_model", self.hardware_model)
+        self.device_info.setdefault("os_version", self.os_version)
+        self.device_info.setdefault("screen_width", self.screen_width)
+        self.device_info.setdefault("screen_height", self.screen_height)
+        self.device_info.setdefault("screen_scale", self.screen_scale)
+        self.device_info.setdefault("resolution", self.resolution)
+
+        # 动态按设备持久化 flow_process_id（10000~65000，保留显式指定覆盖）
+        existing_pid = str(self.device_info.get("flow_process_id") or "").strip()
+        self.flow_process_id = existing_pid or _generate_flow_process_id()
+        self.device_info["flow_process_id"] = self.flow_process_id
+
         self.dtrait_pk1 = self.device_info.get("dtrait_pk1")
         self.dtrait_pk2 = self.device_info.get("dtrait_pk2")
         self.dtrait_pk1_version = str(self.device_info.get("dtrait_pk1_version") or "")
@@ -353,26 +628,76 @@ class DouBaoDevice:
         self.xss_early_stage = bool(self.device_info.get("xss_early_stage"))
 
         # 设备时间上下文：统一补齐/派生 mb_time 及跨端契约字段并挂到实例属性。
-        # 先固定 vendor_id / cdid 再派生时间尾数，确保全新设备（无 device_id）也有唯一
-        # 派生种子，不会因 "pending" 种子导致跨设备纳秒尾数碰撞。
+        # 先固定合法 UUIDv4 格式的 vendor_id / cdid 再派生时间尾数，确保全新设备也有唯一种子。
         if not self.device_info.get("vendor_id"):
             if self.device_id:
-                self.device_info["vendor_id"] = str(
-                    uuid.uuid5(uuid.NAMESPACE_URL, f"doubao-vendor-{self.device_id}")
-                ).upper()
+                self.device_info["vendor_id"] = _deterministic_uuid4(f"doubao-vendor-{self.device_id}")
             else:
                 self.device_info["vendor_id"] = str(uuid.uuid4()).upper()
         if not self.device_info.get("cdid"):
             if self.device_id:
-                self.device_info["cdid"] = str(
-                    uuid.uuid5(uuid.NAMESPACE_URL, f"doubao-cdid-{self.device_id}")
-                ).upper()
+                self.device_info["cdid"] = _deterministic_uuid4(f"doubao-cdid-{self.device_id}")
             else:
                 self.device_info["cdid"] = str(uuid.uuid4()).upper()
         self.ensure_timing_context()
 
         if self.device_id:
             print(f"✓ 设备已加载: device_id={self.device_id}, install_id={self.install_id}")
+
+    @staticmethod
+    def _compute_resolution(screen_width: Any, screen_height: Any, screen_scale: Any = 3) -> str:
+        try:
+            scale = int(screen_scale or 3)
+            w = int(round(float(screen_width) * scale))
+            h = int(round(float(screen_height) * scale))
+            if w > 0 and h > 0:
+                return f"{w}*{h}"
+        except (TypeError, ValueError):
+            pass
+        return "1170*2532"
+
+    def get_resolution(self) -> str:
+        """返回当前设备的物理像素分辨率（如 ``1170*2532``、``1179*2556``）。"""
+        if getattr(self, "resolution", ""):
+            return str(self.resolution)
+        return self._compute_resolution(
+            getattr(self, "screen_width", "390.0"),
+            getattr(self, "screen_height", "844.0"),
+            getattr(self, "screen_scale", 3),
+        )
+
+    def post_sign_service(self, path: str, **kwargs) -> requests.Response:
+        """向本地 Java 签名服发起 POST 请求（禁用环境代理、复用 sign_session 连接池）。"""
+        if path.startswith(("http://", "https://")):
+            url = path
+        else:
+            clean_path = path if path.startswith("/") else f"/{path}"
+            url = f"{self.sign_service}{clean_path}"
+        return self.sign_session.post(url, **kwargs)
+
+    def close(self) -> None:
+        """关闭外网 session、签名服 sign_session 及自建代理池资源。"""
+        for sess in (getattr(self, "session", None), getattr(self, "sign_session", None)):
+            if sess is not None and hasattr(sess, "close"):
+                try:
+                    sess.close()
+                except Exception:
+                    pass
+        if (
+            getattr(self, "_owns_hk_proxy_pool", False)
+            and self._hk_proxy_pool is not None
+            and hasattr(self._hk_proxy_pool, "close")
+        ):
+            try:
+                self._hk_proxy_pool.close()
+            except Exception:
+                pass
+
+    def __enter__(self) -> "DouBaoDevice":
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()
 
     def ensure_timing_context(self) -> Dict[str, Any]:
         """重新计算设备时间上下文并同步 self 属性，返回时间字段字典。"""
@@ -410,6 +735,7 @@ class DouBaoDevice:
         if self._hk_proxy_pool is not None:
             try:
                 ep = self._hk_proxy_pool.acquire()
+                self._current_hk_endpoint = ep
                 new_proxy = ep.to_url()
             except Exception as exc:  # noqa: BLE001
                 print(f"⚠️ 刷新香港短效代理失败: {exc}")
@@ -454,8 +780,8 @@ class DouBaoDevice:
         if vendor_id:
             params["vendorId"] = vendor_id.upper()
         try:
-            resp = requests.post(
-                f"{self.sign_service}/api/enhanced/device-timing",
+            resp = self.post_sign_service(
+                "/api/enhanced/device-timing",
                 params=params,
                 timeout=5,
             )
@@ -509,9 +835,10 @@ class DouBaoDevice:
         return False
 
     @staticmethod
-    def _extract_set_cookie_pairs(resp) -> Dict[str, str]:
-        """从响应 CookieJar 与原始 Set-Cookie 头提取所有非空键值（同名后值覆盖前值）。"""
+    def _extract_set_cookie_changes(resp) -> Tuple[Dict[str, str], Set[str]]:
+        """从响应 CookieJar 与原始 Set-Cookie 头提取 (有效键值字典, 被清空/Max-Age<=0 的键集合)。"""
         found: Dict[str, str] = {}
+        cleared: Set[str] = set()
         # 1) 原始 Set-Cookie 头（先解析，保证多 Set-Cookie 头不丢，同名后者覆盖前者）
         raw_headers = getattr(resp, "headers", None)
         set_cookie_list = []
@@ -536,28 +863,79 @@ class DouBaoDevice:
             v = v.strip()
             if not k:
                 continue
-            # Max-Age=0 或空值视为清 Cookie，不写入
-            if not v or re.search(r"(?:^|;\s*)max-age\s*=\s*0(?:\s*;|$)", line, re.I):
+            max_age_match = re.search(r"(?:^|;\s*)max-age\s*=\s*(-?\d+)(?:\s*;|$)", line, re.I)
+            is_expired_max_age = bool(max_age_match and int(max_age_match.group(1)) <= 0)
+            # Max-Age<=0 或显式空值视为服务端清 Cookie（踢登/删除）
+            if not v or is_expired_max_age:
                 found.pop(k, None)
+                cleared.add(k)
                 continue
+            cleared.discard(k)
             found[k] = v
 
-        # 2) CookieJar 兜底（覆盖缺失项）
+        # 2) CookieJar 兜底（不覆盖已被 Set-Cookie 显式清空的键）
         jar = getattr(resp, "cookies", None)
         if jar is not None:
             try:
                 for c in jar:
                     cname = getattr(c, "name", None)
                     cval = getattr(c, "value", None)
-                    if cname and cval:
+                    if cname and cval and str(cname) not in cleared:
                         found[str(cname)] = str(cval)
             except TypeError:
                 if hasattr(jar, "get"):
                     for name in (*DouBaoDevice._COOKIE_TRACKED_KEYS, *DouBaoDevice._AUTH_COOKIE_KEYS):
+                        if name in cleared:
+                            continue
                         val = jar.get(name)
                         if val:
                             found[name] = str(val)
+        return found, cleared
+
+    @staticmethod
+    def _extract_set_cookie_pairs(resp) -> Dict[str, str]:
+        """从响应 CookieJar 与原始 Set-Cookie 头提取所有非空键值（同名后值覆盖前值）。"""
+        found, _ = DouBaoDevice._extract_set_cookie_changes(resp)
         return found
+
+    def _remove_cookies_from_string(self, keys_to_remove: Set[str]) -> str:
+        """从 self.cookie 中删除指定键集合，保留其余键的原有顺序。"""
+        if not self.cookie or not keys_to_remove:
+            return self.cookie
+        kept = []
+        for item in self.cookie.split(";"):
+            item = item.strip()
+            if not item:
+                continue
+            if "=" in item:
+                k, v = item.split("=", 1)
+                if k.strip() in keys_to_remove:
+                    continue
+                kept.append(f"{k.strip()}={v.strip()}")
+            else:
+                kept.append(item)
+        return "; ".join(kept)
+
+    def clear_login_state(self, persist_file: Optional[str] = None) -> None:
+        """清空登录态（服务端踢登或主动登出），保留设备基础标识与四件套 Cookie。"""
+        self.uid = ""
+        self.sec_user_id = ""
+        self.x_tt_token = ""
+        self.user_is_login = "0"
+        self.device_info["uid"] = ""
+        self.device_info["sec_user_id"] = ""
+        self.device_info["x_tt_token"] = ""
+        self.device_info["user_is_login"] = "0"
+        for extra_key in ("x_tt_token_sign", "x_tt_token_supplement"):
+            if extra_key in self.device_info:
+                self.device_info[extra_key] = ""
+        auth_keys = set(self._AUTH_COOKIE_KEYS) | set(self._SESSION_INDICATOR_KEYS)
+        self.cookie = self._remove_cookies_from_string(auth_keys)
+        rebuilt = self.build_cookie_header()
+        self.cookie = rebuilt
+        self.device_info["cookie"] = rebuilt
+        if persist_file:
+            self.save_device_file(persist_file)
 
     @staticmethod
     def _find_header_ignore_case(headers, target: str) -> str:
@@ -595,19 +973,49 @@ class DouBaoDevice:
                 seen.add(k)
         return "; ".join(f"{k}={v}" if k is not None else v for k, v in ordered)
 
-    def sync_cookies_from_response(self, resp, persist_file: Optional[str] = None) -> Dict[str, str]:
+    def sync_cookies_from_response(
+        self,
+        resp,
+        persist_file: Optional[str] = None,
+        url: Optional[str] = None,
+    ) -> Dict[str, str]:
         """从响应 Set-Cookie 与响应头同步四件套、登录态 Cookie 及 x-tt-token 到设备对象。
 
-        HAR #146 device_register 下发 odin_tt_v2/install_id/ttreq，#100 下发 odin_tt；
-        /passport/mobile/send_code/v1/ 下发 passport_csrf_token；
-        /passport/mobile/sms_login/ 下发 sessionid/sid_tt/uid_tt/sid_guard/d_ticket 等登录
-        Cookie 与 X-Tt-Token 响应头。统一在此捕获并回写 self.cookie / self.device_info。
+        支持：
+        - 域名隔离：``*.snssdk.com`` 响应下发的 ``odin_tt`` 仅写入 ``device_info["snssdk_odin_tt"]``，
+          绝不污染 ``.doubao.com`` 的 ``self.odin_tt`` 与登录态；
+        - 服务端踢登 / 删 Cookie：遇到 ``Max-Age=0``（或空值）的 Cookie 时，真正从
+          ``self.cookie`` 与结构化属性中移除；若核心会话 Cookie 被清除则自动调用 ``clear_login_state()``。
         """
         updated: Dict[str, str] = {}
         auth_updates: Dict[str, str] = {}
+        cleared_cookies: Set[str] = set()
         token_updated = False
+        state_changed = False
+
+        resp_url = url or getattr(resp, "url", None) or ""
+        host = ""
+        if resp_url:
+            try:
+                host = (urllib.parse.urlsplit(str(resp_url)).hostname or "").lower()
+            except Exception:
+                host = ""
+        is_snssdk_host = host.endswith(".snssdk.com") or host == "snssdk.com"
+
         try:
-            all_cookies = self._extract_set_cookie_pairs(resp)
+            all_cookies, cleared_cookies = self._extract_set_cookie_changes(resp)
+            if is_snssdk_host:
+                if "odin_tt" in cleared_cookies:
+                    if "snssdk_odin_tt" in self.device_info:
+                        self.device_info["snssdk_odin_tt"] = ""
+                        state_changed = True
+                elif all_cookies.get("odin_tt"):
+                    self.device_info["snssdk_odin_tt"] = all_cookies["odin_tt"]
+                    updated["snssdk_odin_tt"] = all_cookies["odin_tt"]
+                if (updated or state_changed) and persist_file:
+                    self.save_device_file(persist_file)
+                return updated
+
             for name in self._COOKIE_TRACKED_KEYS:
                 if name in all_cookies and all_cookies[name]:
                     updated[name] = all_cookies[name]
@@ -632,6 +1040,19 @@ class DouBaoDevice:
         except Exception:
             pass
 
+        # 处理 Max-Age<=0 / 空值删除的 Cookie（先删除，再应用本次新下发值）
+        if cleared_cookies:
+            before_cookie = self.cookie
+            self.cookie = self._remove_cookies_from_string(cleared_cookies)
+            if self.cookie != before_cookie:
+                state_changed = True
+            for name in self._COOKIE_TRACKED_KEYS:
+                if name in cleared_cookies:
+                    if self._structured_cookie_value(name) or name in self.device_info:
+                        self._set_structured_cookie_value(name, "")
+                        self.device_info[name] = ""
+                        state_changed = True
+
         for name in self._COOKIE_TRACKED_KEYS:
             val = updated.get(name)
             if not val:
@@ -645,19 +1066,37 @@ class DouBaoDevice:
                 self.user_is_login = "1"
                 self.device_info["user_is_login"] = "1"
 
-        if updated:
+        # 服务端踢登检测：核心会话 Cookie 被清除且同响应未下发新的有效会话/token
+        cleared_session_keys = cleared_cookies & set(self._SESSION_INDICATOR_KEYS)
+        active_session_keys = set(auth_updates.keys()) & set(self._SESSION_INDICATOR_KEYS)
+        if cleared_session_keys and not active_session_keys and not token_updated:
+            remaining_session = False
+            if self.cookie:
+                for item in self.cookie.split(";"):
+                    item = item.strip()
+                    if "=" not in item:
+                        continue
+                    k, v = item.split("=", 1)
+                    if k.strip() in self._SESSION_INDICATOR_KEYS and v.strip():
+                        remaining_session = True
+                        break
+            if ("sessionid" in cleared_session_keys or "sid_tt" in cleared_session_keys) or not remaining_session:
+                self.clear_login_state()
+                state_changed = True
+
+        if updated or state_changed:
             # 结构化字段与登录态 Cookie 已刷新：重建 cookie 长串，避免旧脏串继续被优先发送
             rebuilt = self.build_cookie_header()
-            if rebuilt:
-                self.cookie = rebuilt
+            self.cookie = rebuilt
+            if rebuilt or "cookie" in self.device_info:
                 self.device_info["cookie"] = rebuilt
 
-        if (updated or token_updated) and persist_file:
+        if (updated or token_updated or state_changed) and persist_file:
             self.save_device_file(persist_file)
         return updated
 
     def save_device_file(self, path: str) -> str:
-        """将当前设备与登录态完整持久化到 JSON 文件。"""
+        """将当前设备与登录态原子持久化到 JSON 文件（0o600 + flock + .bak 备份）。"""
         info = dict(self.device_info)
         for field in (
             "device_id",
@@ -678,7 +1117,13 @@ class DouBaoDevice:
             "badger_signal",
             "badger_payload_data",
             "device_type",
+            "hardware_model",
             "os_version",
+            "screen_width",
+            "screen_height",
+            "screen_scale",
+            "resolution",
+            "flow_process_id",
             "uid",
             "sec_user_id",
             "mobile",
@@ -686,19 +1131,40 @@ class DouBaoDevice:
             "user_is_login",
         ):
             val = getattr(self, field, "")
-            if val:
+            # 非空写入；若原字典已有该键而当前被显式清空，覆盖写回以消除旧脏值
+            if val not in ("", None, 0) or field in info:
                 info[field] = val
+        # badger_sec_ts_at 补齐落盘（来自 _badger_sec_ts_at）
+        sec_ts_at = float(getattr(self, "_badger_sec_ts_at", 0.0) or 0.0)
+        if sec_ts_at > 0.0 or "badger_sec_ts_at" in info:
+            info["badger_sec_ts_at"] = sec_ts_at
         info["xss_early_stage"] = bool(getattr(self, "xss_early_stage", False))
         rebuilt = self.build_cookie_header()
-        if rebuilt:
-            self.cookie = rebuilt
+        self.cookie = rebuilt
+        if rebuilt or "cookie" in info:
             info["cookie"] = rebuilt
         self.device_info = info
-        parent = os.path.dirname(os.path.abspath(path))
+
+        abs_path = os.path.abspath(path)
+        parent = os.path.dirname(abs_path)
         if parent:
             os.makedirs(parent, exist_ok=True)
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(info, f, ensure_ascii=False, indent=2)
+        lock_path = f"{abs_path}.lock"
+        bak_path = f"{abs_path}.bak"
+        payload = json.dumps(info, ensure_ascii=False, indent=2).encode("utf-8")
+
+        with _exclusive_file_lock(lock_path):
+            # 若旧文件存在且为合法 JSON 对象，先原子保存 0o600 备份，避免写入异常损坏唯一副本
+            if os.path.isfile(abs_path):
+                try:
+                    with open(abs_path, "rb") as old_f:
+                        old_raw = old_f.read()
+                    old_obj = json.loads(old_raw.decode("utf-8"))
+                    if isinstance(old_obj, dict):
+                        _atomic_write_private_bytes(bak_path, old_raw)
+                except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                    pass
+            _atomic_write_private_bytes(abs_path, payload)
         return path
 
     def apply_login_state(
@@ -890,8 +1356,8 @@ class DouBaoDevice:
         sign_params: Dict[str, str] = {"url": url}
         if cookie:
             sign_params["cookie"] = cookie
-        resp = requests.post(
-            f"{self.sign_service}/api/gorgon/sign",
+        resp = self.post_sign_service(
+            "/api/gorgon/sign",
             params=sign_params,
             data=body_bytes,
             headers={"Content-Type": "application/octet-stream"},
@@ -909,8 +1375,8 @@ class DouBaoDevice:
         {"message":"error data"}。
         """
         payload = data.encode("utf-8") if isinstance(data, str) else data
-        resp = requests.post(
-            f"{self.sign_service}/api/tt-encrypt/tc-encrypt",
+        resp = self.post_sign_service(
+            "/api/tt-encrypt/tc-encrypt",
             params={"gzip": "true"} if gzip_payload else None,
             data=payload,
             headers={"Content-Type": "application/octet-stream"},
@@ -959,7 +1425,7 @@ class DouBaoDevice:
             "enterprise_mode": "0",
             "use-olympus-account": "1",
             "flow_process_name": V16_BUILD_META["flow_process_name"],
-            "flow_process_id": V16_BUILD_META["flow_process_id"],
+            "flow_process_id": self.flow_process_id,
             "flow_git_commit_id": V16_BUILD_META["flow_git_commit_id"],
             "flow_build_branch": V16_BUILD_META["flow_build_branch"],
             "flow_build_job_id": V16_BUILD_META["flow_build_job_id"],
@@ -1056,14 +1522,14 @@ class DouBaoDevice:
 
         签名服当前恒回 501 available=false（见 BdTicketGuardController），此时返回空 dict
         并打印缺口；未来签名服接入真机 App Attest 原生路径后返回 material 时才取材。
-        本方法是模块级 requests.post —— 绝不使用 self.session（其代理指向外网出口，
-        无法连 127.0.0.1 签名服），也不填充任何 cert/sn/签名值。
+        本方法通过 self.post_sign_service(...) 使用独立的 sign_session（trust_env=False）
+        直连本地签名服，绝不使用 self.session（其代理指向外网出口），也不填充任何假 cert/sn/签名值。
         """
         if self._bd_ticket_guard_unavailable:
             return {}
         try:
-            resp = requests.post(
-                f"{self.sign_service}/api/bd-ticket-guard/material",
+            resp = self.post_sign_service(
+                "/api/bd-ticket-guard/material",
                 json={"device_id": self.device_id},
                 timeout=10,
             )
@@ -1562,42 +2028,91 @@ class DouBaoDevice:
             )
         wire_cookie = cookie_header
 
-        # 始终使用最终线上发送的原始字节与 wire_cookie 参与签名
-        signs = self.generate_sign(full_url, body_bytes=body_bytes, cookie=wire_cookie or None)
         upper_method = method.upper()
-        if upper_method == "GET":
-            # 对齐 HAR 16.0.0：GET 请求不携带 x-ss-stub（0/38）
-            signs = {k: v for k, v in signs.items() if k.lower() != "x-ss-stub"}
-        elif "x-ss-stub" not in {k.lower() for k in signs}:
-            signs["x-ss-stub"] = hashlib.md5(body_bytes).hexdigest().upper()
+        req_path = urllib.parse.urlsplit(full_url).path
 
-        headers = self.build_common_headers(
-            device_register=device_register,
-            log_service=log_service,
-            device_register_refresh=device_register_refresh,
-        )
-        headers.update(signs)
-        # Cookie 头直接用签名时的 wire_cookie，不再覆写（签发一致）。
-        if wire_cookie:
-            headers["Cookie"] = wire_cookie
-        if xss_cookie_header:
-            headers["x-ss-cookie"] = xss_cookie_header
-        if self.x_tt_token and not device_register and not is_snssdk_host:
-            headers["x-tt-token"] = self.x_tt_token
+        def _refresh_btg_headers_if_present(hdrs: Dict[str, str]) -> None:
+            low_map = {k.lower(): k for k in hdrs}
+            if "bd-ticket-guard-client-data" not in low_map:
+                return
+            iter_ver = str(hdrs.get(low_map.get("bd-ticket-guard-iteration-version", ""), "")).strip()
+            has_cert = "bd-ticket-guard-client-cert" in low_map
+            if iter_ver == "3" and self.device_info.get("bd_ree_private_key_pem"):
+                refreshed = self._build_local_ree_v3_headers(path=req_path, include_cert=has_cert)
+                if refreshed:
+                    hdrs.update(refreshed)
+                    return
+            if iter_ver == "2" and self.device_info.get("bd_ree_private_key_pem"):
+                refreshed = self._build_local_ree_v2_headers(path=req_path, include_cert=has_cert)
+                if refreshed:
+                    hdrs.update(refreshed)
+                    return
+            if self.device_info.get("bd_ticket_req_sign_ree"):
+                refreshed = self.build_bd_ticket_guard_headers()
+                if refreshed:
+                    hdrs.update(refreshed)
+                    return
+            # 兜底：若调用方手传自定义 client-data，刷新其中的 timestamp 字段
+            cd_key = low_map["bd-ticket-guard-client-data"]
+            try:
+                cd_obj = json.loads(base64.b64decode(hdrs[cd_key]).decode("utf-8"))
+                if isinstance(cd_obj, dict) and "timestamp" in cd_obj:
+                    cd_obj["timestamp"] = int(time.time())
+                    hdrs[cd_key] = base64.b64encode(
+                        json.dumps(cd_obj, separators=(",", ":")).encode("utf-8")
+                    ).decode("ascii")
+            except Exception:
+                pass
 
-        if content_type:
-            headers["Content-Type"] = content_type
-        elif need_tc_encrypt and body_bytes:
-            headers["Content-Type"] = "application/octet-stream;tt-data=a"
-        elif body is not None:
-            headers["Content-Type"] = "application/json; encoding=utf-8"
+        def _build_signed_headers(is_retry: bool = False) -> Dict[str, str]:
+            # 始终使用最终线上发送的原始字节与 wire_cookie 参与签名（重试时重新生成时间戳与签名）
+            signs = self.generate_sign(full_url, body_bytes=body_bytes, cookie=wire_cookie or None)
+            if upper_method == "GET":
+                # 对齐 HAR 16.0.0：GET 请求不携带 x-ss-stub（0/38）
+                signs = {k: v for k, v in signs.items() if k.lower() != "x-ss-stub"}
+            elif "x-ss-stub" not in {k.lower() for k in signs}:
+                signs["x-ss-stub"] = hashlib.md5(body_bytes).hexdigest().upper()
 
-        if extra_headers:
-            headers.update(extra_headers)
-        if is_chat_completion and os.environ.get("DOUBAO_CHAT_NO_XSSDP"):
-            for _k in list(headers):
-                if _k.lower() == "x-ss-dp":
-                    headers.pop(_k, None)
+            hdrs = self.build_common_headers(
+                device_register=device_register,
+                log_service=log_service,
+                device_register_refresh=device_register_refresh,
+            )
+            hdrs.update(signs)
+            # Cookie 头直接用签名时的 wire_cookie，不再覆写（签发一致）。
+            if wire_cookie:
+                hdrs["Cookie"] = wire_cookie
+            if xss_cookie_header:
+                hdrs["x-ss-cookie"] = xss_cookie_header
+            if self.x_tt_token and not device_register and not is_snssdk_host:
+                hdrs["x-tt-token"] = self.x_tt_token
+
+            if content_type:
+                hdrs["Content-Type"] = content_type
+            elif need_tc_encrypt and body_bytes:
+                hdrs["Content-Type"] = "application/octet-stream;tt-data=a"
+            elif body is not None:
+                hdrs["Content-Type"] = "application/json; encoding=utf-8"
+
+            if extra_headers:
+                hdrs.update(extra_headers)
+                if is_retry:
+                    _refresh_btg_headers_if_present(hdrs)
+            if is_chat_completion and os.environ.get("DOUBAO_CHAT_NO_XSSDP"):
+                for _k in list(hdrs):
+                    if _k.lower() == "x-ss-dp":
+                        hdrs.pop(_k, None)
+            return hdrs
+
+        def _send_once(req_headers: Dict[str, str]) -> requests.Response:
+            if upper_method == "GET":
+                return self.session.get(full_url, headers=req_headers, timeout=timeout, stream=stream)
+            if upper_method == "POST":
+                return self.session.post(full_url, data=body_bytes, headers=req_headers, timeout=timeout, stream=stream)
+            raise ValueError(f"不支持的 HTTP 方法: {method}")
+
+        headers = _build_signed_headers(is_retry=False)
+
         _dump_req = os.environ.get("DOUBAO_DUMP_REQ")
         if _dump_req:
             try:
@@ -1613,34 +2128,39 @@ class DouBaoDevice:
                 pass
         _btg_keys = sorted(k for k in headers if k.lower().startswith("bd-ticket-guard"))
         if _btg_keys:
-            print(f"  [BTG] {urllib.parse.urlsplit(full_url).path} hdrs={_btg_keys} static_sign={'bd-ticket-guard-static-sign' in _btg_keys}")
+            print(f"  [BTG] {req_path} hdrs={_btg_keys} static_sign={'bd-ticket-guard-static-sign' in _btg_keys}")
 
-        # GET/POST 后自动从 Set-Cookie 同步 odin_tt_v2/ttreq/install_id/odin_tt（HAR #146/#100）
+        # GET/POST 后自动从 Set-Cookie 同步（支持域名隔离、Max-Age=0 踢登与断连/超时换代理重签）
         try:
-            if upper_method == "GET":
-                _resp = self.session.get(full_url, headers=headers, timeout=timeout, stream=stream)
-            elif upper_method == "POST":
-                _resp = self.session.post(full_url, data=body_bytes, headers=headers, timeout=timeout, stream=stream)
-            else:
-                raise ValueError(f"不支持的 HTTP 方法: {method}")
-        except requests.exceptions.ConnectionError:
+            _resp = _send_once(headers)
+        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as exc:
+            if self._hk_proxy_pool is not None and hasattr(self._hk_proxy_pool, "report_failure"):
+                try:
+                    self._hk_proxy_pool.report_failure(
+                        self._current_hk_endpoint or self.proxy,
+                        reason=f"{type(exc).__name__}: {exc}",
+                    )
+                except Exception:
+                    pass
             if self.pin_proxy:
-                # 锁定单出口模式：不换 IP，短暂退避后同出口重试一次
+                # 锁定单出口模式：不换 IP，短暂退避后重新生成时间戳与签名再重试一次
                 time.sleep(1.0)
-                if upper_method == "GET":
-                    _resp = self.session.get(full_url, headers=headers, timeout=timeout, stream=stream)
-                else:
-                    _resp = self.session.post(full_url, data=body_bytes, headers=headers, timeout=timeout, stream=stream)
+                headers = _build_signed_headers(is_retry=True)
+                _resp = _send_once(headers)
             else:
-                # 自动取 IP 的短效代理 TTL 到期会断连：刷新一次出口代理后重试同一请求
+                # 短效代理断连或超时：刷新出口代理，重新生成时间戳/BTG/签名后重试
                 if not self.refresh_proxy():
                     raise
-                if upper_method == "GET":
-                    _resp = self.session.get(full_url, headers=headers, timeout=timeout, stream=stream)
-                else:
-                    _resp = self.session.post(full_url, data=body_bytes, headers=headers, timeout=timeout, stream=stream)
+                headers = _build_signed_headers(is_retry=True)
+                _resp = _send_once(headers)
+
+        if self._hk_proxy_pool is not None and self._current_hk_endpoint is not None and hasattr(self._hk_proxy_pool, "report_success"):
+            try:
+                self._hk_proxy_pool.report_success(self._current_hk_endpoint)
+            except Exception:
+                pass
         try:
-            self.sync_cookies_from_response(_resp)
+            self.sync_cookies_from_response(_resp, url=full_url)
         except Exception:
             pass
         # 捕获响应头 x-ms-token（大小写不敏感）并持久化到设备对象与 device_info（P1-5）
@@ -1657,17 +2177,21 @@ class DouBaoDevice:
             _res_btg = {k: v for k, v in resp_hdrs.items()
                         if "ticket-guard" in k and k not in ("bd-ticket-guard-sec-ts", "bd-ticket-guard-ts")}
             if _res_btg:
-                print(f"  [BTG-RES] {urllib.parse.urlsplit(full_url).path} {_res_btg}")
+                print(f"  [BTG-RES] {req_path} {_res_btg}")
             sec_ts_hdr = (resp_hdrs.get("bd-ticket-guard-sec-ts") or "").strip()
             ts_hdr = (resp_hdrs.get("bd-ticket-guard-ts") or "").strip()
             if sec_ts_hdr:
+                now_ts = time.time()
                 self.badger_sec_ts = sec_ts_hdr
                 self.device_info["badger_sec_ts"] = sec_ts_hdr
-                self._badger_sec_ts_at = time.time()
+                self._badger_sec_ts_at = now_ts
+                self.device_info["badger_sec_ts_at"] = now_ts
             if ts_hdr and ts_hdr.isdigit():
+                now_ts = time.time()
                 self.badger_sec_ts_v2 = int(ts_hdr)
                 self.device_info["badger_sec_ts_v2"] = int(ts_hdr)
-                self._badger_sec_ts_at = time.time()
+                self._badger_sec_ts_at = now_ts
+                self.device_info["badger_sec_ts_at"] = now_ts
         except Exception:
             pass
         return _resp

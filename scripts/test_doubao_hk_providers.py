@@ -8,6 +8,8 @@ import os
 import re
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -552,6 +554,262 @@ class RedlineAndHKProxyTest(unittest.TestCase):
             self.assertEqual(saved["x_ms_token"], "MS_TOK_1")
             self.assertEqual(saved["redline_activation"]["pkey"], "PK_CHAIN_1")
             self.assertNotIn("chain_secret_pw", json.dumps(saved, ensure_ascii=False))
+
+    def test_hk_proxy_pool_cooldown_switches_trustsource_to_miyaip_and_recovers(self):
+        clock = [1000.0]
+
+        ts = TrustSourceProxyProvider(
+            endpoint="socks5h://45.207.201.110:21090",
+            username_prefix="ts_cool",
+            password="pw",
+        )
+
+        class _StaticMiya:
+            kind = "miyaip"
+            priority = 999
+
+            def acquire(self):
+                return HKProxyEndpoint(
+                    provider="miyaip",
+                    protocol="socks5",
+                    host="hk.miyaip.online",
+                    port=1112,
+                    username="miya_u",
+                    password="miya_p",
+                )
+
+        pool = HKProxyPool(
+            [ts, _StaticMiya()],
+            failure_threshold=2,
+            cooldown_seconds=60.0,
+            monotonic_fn=lambda: clock[0],
+        )
+
+        # 初始优先 TrustSource
+        ep1 = pool.acquire()
+        self.assertEqual(ep1.provider, "trustsource")
+
+        # 失败 1 次未达阈值，不冷却
+        self.assertFalse(pool.report_failure(ep1, reason="timeout 1"))
+        self.assertFalse(pool.is_in_cooldown("trustsource"))
+        self.assertEqual(pool.acquire().provider, "trustsource")
+
+        # 连续失败第 2 次触发 60s 冷却 -> 自动切 MiyaIP
+        self.assertTrue(pool.report_failure(ep1.to_url(), reason="risk 1105"))
+        self.assertTrue(pool.is_in_cooldown("trustsource"))
+        ep_fallback = pool.acquire()
+        self.assertEqual(ep_fallback.provider, "miyaip")
+
+        # 若 MiyaIP 在 10s 后也进入冷却，全部冷却时兜底选最早到期的（TrustSource 1060 < MiyaIP 1070）
+        clock[0] = 1010.0
+        pool.report_failure("miyaip", reason="err1")
+        pool.report_failure("miyaip", reason="err2")
+        self.assertTrue(pool.is_in_cooldown("miyaip"))
+        self.assertEqual(pool.acquire().provider, "trustsource")
+
+        # 60s 后 TrustSource 冷却到期恢复，report_success 清零状态
+        clock[0] = 1065.0
+        self.assertFalse(pool.is_in_cooldown("trustsource"))
+        ep_recovered = pool.acquire()
+        self.assertEqual(ep_recovered.provider, "trustsource")
+        pool.report_success(ep_recovered)
+        self.assertFalse(pool.is_in_cooldown("trustsource"))
+
+    def test_miyaip_ttl_expiration_and_thread_safe_buffer(self):
+        req_url = (
+            "https://miyaip.com/api/ProxyLogic/Generate?Key=demo&Num=3"
+            "&Server=hk&Country=HK&SessionTime=1&GenType=socks5&Crc=XYZ"
+        )
+        wall = [5000.0]
+        mono = [100.0]
+        batch_num = [0]
+
+        def handler(url, params):
+            batch_num[0] += 1
+            b = batch_num[0]
+            return _FakeResp(
+                200,
+                text=(
+                    f"hk.miyaip.online:1112:b{b}_u1:p1\n"
+                    f"hk.miyaip.online:1112:b{b}_u2:p2\n"
+                    f"hk.miyaip.online:1112:b{b}_u3:p3\n"
+                ),
+            )
+
+        sess = _FakeSession(handler)
+        provider = MiyaIPProxyProvider(
+            url=req_url,
+            session=sess,
+            min_fetch_interval_sec=0.0,
+            monotonic_fn=lambda: mono[0],
+            sleep_fn=lambda s: None,
+            time_fn=lambda: wall[0],
+        )
+        e1 = provider.acquire()
+        self.assertEqual(e1.username, "b1_u1")
+        self.assertEqual(e1.ttl_seconds, 60)
+        self.assertEqual(len(sess.calls), 1)
+
+        # 超过 60s TTL：缓冲中剩余 b1_u2 / b1_u3 必须被跳过并触发新一轮拉取
+        wall[0] += 65.0
+        e_fresh = provider.acquire()
+        self.assertEqual(e_fresh.username, "b2_u1")
+        self.assertEqual(len(sess.calls), 2)
+
+        # 并发安全测试：8 线程同时 acquire 不发生重复消费或缓冲越界
+        concurrent_batch = [0]
+        fetch_lock_probe = threading.Lock()
+
+        def concurrent_handler(url, params):
+            time.sleep(0.01)
+            with fetch_lock_probe:
+                concurrent_batch[0] += 1
+                b = concurrent_batch[0]
+            return _FakeResp(
+                200,
+                text="\n".join(f"hk.miyaip.online:1112:c{b}_u{i}:p{i}" for i in range(4)),
+            )
+
+        c_provider = MiyaIPProxyProvider(
+            url=req_url,
+            session=_FakeSession(concurrent_handler),
+            min_fetch_interval_sec=0.0,
+        )
+        results = []
+        errors = []
+        res_lock = threading.Lock()
+
+        def worker():
+            try:
+                ep = c_provider.acquire()
+                with res_lock:
+                    results.append(ep.username)
+            except Exception as exc:
+                with res_lock:
+                    errors.append(exc)
+
+        threads = [threading.Thread(target=worker) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), 8)
+        self.assertEqual(len(set(results)), 8)
+
+    def test_provider_and_client_close_methods(self):
+        sess_redline = mock.MagicMock()
+        with RedlineSMSClient(token="a" * 32, session=sess_redline) as client:
+            self.assertIsNotNone(client)
+        sess_redline.close.assert_called_once()
+
+        sess_miya = mock.MagicMock()
+        miya = MiyaIPProxyProvider(url="https://miyaip.com/api?Key=x", session=sess_miya)
+        with HKProxyPool([miya]) as pool:
+            self.assertEqual(pool.configured_kinds(), ["miyaip"])
+        sess_miya.close.assert_called_once()
+
+    def test_auto_login_reports_failure_to_switch_trustsource_to_miyaip_and_stops_on_invalid_phone(self):
+        # 1) TrustSource 连续 2 次风控/断连后冷却，第 3 轮自动切到 MiyaIP 成功，且带短退避
+        dev = DouBaoDevice(device_info={"device_id": "1001", "install_id": "2002"})
+        dev.generate_sign = lambda url, body_bytes=b"", cookie=None: {"x-gorgon": "8404"}
+        attempts_proxy = []
+        sleeps = []
+
+        def fake_post(url, data=None, headers=None, timeout=30, stream=False):
+            attempts_proxy.append(dev.proxy)
+            if SEND_CODE_PATH in url:
+                if len(attempts_proxy) == 1:
+                    raise requests.exceptions.ConnectionError("ts proxy reset")
+                if len(attempts_proxy) == 2:
+                    return _FakeResp(200, {"message": "error", "data": {"error_code": 1105, "description": "请求受限"}})
+                return _FakeResp(200, {"message": "success", "data": {"mobile_ticket": "MT_MIYA"}})
+            if SMS_LOGIN_PATH in url:
+                return _FakeResp(200, {"message": "success", "data": {"user_id_str": "8888", "sec_user_id": "SEC"}})
+            raise AssertionError(url)
+
+        dev.session.post = fake_post
+        dev.session.get = lambda url, headers=None, timeout=30, stream=False: _FakeResp(
+            200, {"message": "success", "data": {"user_id": 8888}}
+        )
+
+        class _MiyaStub:
+            kind = "miyaip"
+            priority = 999
+
+            def acquire(self):
+                return HKProxyEndpoint(
+                    provider="miyaip",
+                    protocol="socks5",
+                    host="hk.miyaip.online",
+                    port=1112,
+                    username="miya_ok",
+                    password="pw",
+                )
+
+        pool = HKProxyPool(
+            [
+                TrustSourceProxyProvider(
+                    endpoint="socks5h://45.207.201.110:21090",
+                    username_prefix="ts_fail",
+                    password="pw",
+                ),
+                _MiyaStub(),
+            ],
+            failure_threshold=2,
+            cooldown_seconds=60.0,
+        )
+        fake_redline = mock.MagicMock(spec=RedlineSMSClient)
+        fake_redline.get_phone.return_value = RedlinePhoneLease(
+            pkey="PK_SWITCH", phone="+85270434108", local_phone="70434108", raw_phone="70434108"
+        )
+        fake_redline.poll_phone_code.return_value = RedlineCodeResult(waiting=False, code="123456", text="123456")
+
+        res = run_redline_auto_login(
+            dev=dev,
+            redline=fake_redline,
+            hk_proxy_pool=pool,
+            max_proxy_retries=4,
+            retry_backoff_sec=0.5,
+            sleep_fn=sleeps.append,
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(len(res["send_code_attempts"]), 3)
+        self.assertIn("ts_fail", attempts_proxy[0])
+        self.assertIn("ts_fail", attempts_proxy[1])
+        self.assertIn("hk.miyaip.online", attempts_proxy[2])
+        self.assertEqual(sleeps, [0.5, 1.0])
+        self.assertTrue(pool.is_in_cooldown("trustsource"))
+
+        # 2) 确定性错误（非法手机号 error_code=1002）：不盲目重试，也不归咎代理
+        dev2 = DouBaoDevice(device_info={"device_id": "1001", "install_id": "2002"})
+        dev2.generate_sign = lambda url, body_bytes=b"", cookie=None: {"x-gorgon": "8404"}
+        dev2.session.post = lambda url, data=None, headers=None, timeout=30, stream=False: _FakeResp(
+            200, {"message": "error", "data": {"error_code": 1002, "description": "手机号格式错误"}}
+        )
+        pool2 = HKProxyPool(
+            [TrustSourceProxyProvider(endpoint="socks5h://45.207.201.110:21090", username_prefix="ts_ok", password="pw")],
+            failure_threshold=1,
+            cooldown_seconds=60.0,
+        )
+        fake_redline2 = mock.MagicMock(spec=RedlineSMSClient)
+        fake_redline2.get_phone.return_value = RedlinePhoneLease(
+            pkey="PK_BAD_PHONE", phone="+85270434108", local_phone="70434108", raw_phone="70434108"
+        )
+        fake_redline2.release_phone.return_value = {"released": True, "retry_after_sec": 0, "note": "released"}
+
+        res2 = run_redline_auto_login(
+            dev=dev2,
+            redline=fake_redline2,
+            hk_proxy_pool=pool2,
+            max_proxy_retries=5,
+            sleep_fn=lambda _: self.fail("确定性错误不应进入重试退避"),
+        )
+        self.assertFalse(res2["ok"])
+        self.assertEqual(len(res2["send_code_attempts"]), 1)
+        self.assertFalse(res2["send_code_attempts"][0]["retryable"])
+        self.assertFalse(pool2.is_in_cooldown("trustsource"))
 
 
 if __name__ == "__main__":

@@ -6,11 +6,16 @@
 import base64
 import json
 import os
+import stat
 import sys
 import tempfile
 import unittest
 import urllib.parse
+import uuid
 from pathlib import Path
+from unittest import mock
+
+import requests
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -19,15 +24,22 @@ from doubao_chat_complete import (  # noqa: E402
     parse_sse_stream,
     resolve_chat_mode,
 )
-from doubao_device_manager import DouBaoDevice  # noqa: E402
+from doubao_device_manager import (  # noqa: E402
+    IOS_DEVICE_PROFILES,
+    DouBaoDevice,
+    fetch_socks5_proxy,
+)
 from doubao_sms_login import (  # noqa: E402
     ACCOUNT_INFO_PATH,
     SEND_CODE_PATH,
     SEND_VOICE_CODE_PATH,
     SMS_LOGIN_PATH,
     DouBaoSmsAuth,
+    _default_hk_device_filename,
     build_passport_headers,
+    build_passport_params,
     normalize_mobile,
+    sanitize_result_for_output,
     xor_decode,
     xor_hex,
 )
@@ -43,6 +55,10 @@ class FakeHttpResponse:
 
     def json(self):
         return self._json
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise requests.HTTPError(f"HTTP {self.status_code}")
 
 
 class DouBaoSmsLoginTest(unittest.TestCase):
@@ -482,6 +498,312 @@ class DouBaoSmsLoginTest(unittest.TestCase):
 
         chat.send_message("hello")
         self.assertEqual(captured["body"]["client_meta"]["last_section_id"], "38462507020015999")
+
+    def test_max_age_zero_cookie_kicks_out_login_state_and_deletes_tracked_cookie(self):
+        dev = DouBaoDevice(device_info={
+            "device_id": "1001",
+            "install_id": "2002",
+            "odin_tt": "ODIN_KEEP",
+            "odin_tt_v2": "V2_KEEP",
+            "ttreq": "TTREQ_KEEP",
+            "uid": "1730003550079772",
+            "sec_user_id": "SEC_1",
+            "x_tt_token": "00tok-alive",
+            "user_is_login": "1",
+            "cookie": "odin_tt_v2=V2_KEEP; install_id=2002; ttreq=TTREQ_KEEP; odin_tt=ODIN_KEEP; sessionid=SID_OLD; sid_tt=SID_OLD",
+        })
+        self.assertTrue(dev.is_logged_in)
+
+        # 服务端下发 Max-Age=0 踢登
+        kick_resp = FakeHttpResponse(
+            200,
+            {"message": "error", "data": {"error_code": 13}},
+            headers={"Set-Cookie": "sessionid=; Path=/; Domain=doubao.com; Max-Age=0; HttpOnly"},
+        )
+        dev.sync_cookies_from_response(kick_resp, url="https://api-normal.doubao.com/passport/account/info/v2/")
+        self.assertFalse(dev.is_logged_in)
+        self.assertEqual(dev.uid, "")
+        self.assertEqual(dev.sec_user_id, "")
+        self.assertEqual(dev.x_tt_token, "")
+        self.assertEqual(dev.user_is_login, "0")
+        self.assertNotIn("sessionid=", dev.cookie)
+        self.assertNotIn("sid_tt=", dev.cookie)
+        # 设备四件套应保留
+        self.assertEqual(dev.odin_tt, "ODIN_KEEP")
+        self.assertIn("odin_tt=ODIN_KEEP", dev.cookie)
+
+        # 显式清空跟踪 Cookie（odin_tt=; Max-Age=0）应同步删除 self.odin_tt 与 self.cookie 中对应项
+        clear_odin_resp = FakeHttpResponse(
+            200,
+            {},
+            headers={"Set-Cookie": "odin_tt=; Path=/; Max-Age=0"},
+        )
+        dev.sync_cookies_from_response(clear_odin_resp, url="https://api-normal.doubao.com/test")
+        self.assertEqual(dev.odin_tt, "")
+        self.assertNotIn("odin_tt=", dev.cookie)
+
+    def test_snssdk_response_set_cookie_does_not_pollute_doubao_odin_tt(self):
+        dev = DouBaoDevice(device_info={
+            "device_id": "1001",
+            "install_id": "2002",
+            "odin_tt": "DOUBAO_ODIN_REAL",
+            "odin_tt_v2": "V2_REAL",
+            "ttreq": "TTREQ_REAL",
+        })
+        dev.generate_sign = lambda url, body_bytes=b"", cookie=None: {"x-gorgon": "8404"}
+        sent_cookies = []
+
+        def fake_post(url, data=None, headers=None, timeout=30, stream=False):
+            sent_cookies.append((url, (headers or {}).get("Cookie", "")))
+            if "snssdk.com" in url:
+                return FakeHttpResponse(
+                    200,
+                    {"message": "ok"},
+                    headers={"Set-Cookie": "odin_tt=SNSSDK_ODIN_999; Path=/; Domain=.snssdk.com"},
+                )
+            return FakeHttpResponse(200, {"message": "ok"})
+
+        dev.session.post = fake_post
+        dev.call_api("POST", "https://log.snssdk.com/service/3/device_sdk/stats_collect/", body="abc", log_service=True)
+
+        # .snssdk.com 的 odin_tt 写入 snssdk_odin_tt，绝不污染 .doubao.com 的 self.odin_tt
+        self.assertEqual(dev.odin_tt, "DOUBAO_ODIN_REAL")
+        self.assertEqual(dev.device_info.get("snssdk_odin_tt"), "SNSSDK_ODIN_999")
+        self.assertNotIn("SNSSDK_ODIN_999", dev.cookie)
+
+        # 再次请求 snssdk 与 doubao 时各自携带隔离的 Cookie
+        dev.call_api("POST", "https://log.snssdk.com/service/3/device_sdk/stats_collect/", body="abc", log_service=True)
+        dev.call_api("POST", "/alice/basic/launch", body={})
+        self.assertEqual(sent_cookies[1][1], "odin_tt=SNSSDK_ODIN_999")
+        self.assertIn("odin_tt=DOUBAO_ODIN_REAL", sent_cookies[2][1])
+        self.assertNotIn("SNSSDK_ODIN_999", sent_cookies[2][1])
+
+    def test_save_device_file_atomic_permissions_bak_recovery_and_roundtrip_fields(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "device_atomic.json")
+            bak_path = f"{path}.bak"
+
+            dev = DouBaoDevice(device_info={
+                "device_id": "1001",
+                "install_id": "2002",
+                "odin_tt": "ODIN_V1",
+                "device_type": "iPhone15,2",
+                "uid": "123456",
+                "x_tt_token": "TOK_V1",
+                "user_is_login": "1",
+            })
+            dev.generate_sign = lambda url, body_bytes=b"", cookie=None: {"x-gorgon": "8404"}
+            dev.session.get = lambda url, headers=None, timeout=30, stream=False: FakeHttpResponse(
+                200,
+                {"code": 0},
+                headers={"bd-ticket-guard-sec-ts": "#secTsCaptured", "bd-ticket-guard-ts": "1798000123"},
+            )
+            dev.call_api("GET", "/passport/user_info/get_sec_ts/")
+            self.assertGreater(dev._badger_sec_ts_at, 0.0)
+            self.assertEqual(dev.device_info["badger_sec_ts_at"], dev._badger_sec_ts_at)
+
+            # 第 1 次落盘
+            dev.save_device_file(path)
+            if os.name == "posix":
+                self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+
+            # 验证 screen_width / screen_height / badger_sec_ts_at 完整往返
+            reloaded = DouBaoDevice(device_file=path)
+            self.assertEqual(reloaded.screen_width, "393.0")
+            self.assertEqual(reloaded.screen_height, "852.0")
+            self.assertEqual(reloaded.resolution, "1179*2556")
+            self.assertAlmostEqual(reloaded._badger_sec_ts_at, dev._badger_sec_ts_at, places=3)
+
+            # 清空登录态后第 2 次落盘：旧文件应先备份到 .bak（0o600），新文件不残留旧脏 uid/token
+            reloaded.clear_login_state()
+            reloaded.odin_tt = "ODIN_V2"
+            reloaded.save_device_file(path)
+            self.assertTrue(os.path.isfile(bak_path))
+            if os.name == "posix":
+                self.assertEqual(stat.S_IMODE(os.stat(bak_path).st_mode), 0o600)
+                self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+
+            after_clear = DouBaoDevice(device_file=path)
+            self.assertFalse(after_clear.is_logged_in)
+            self.assertEqual(after_clear.uid, "")
+            self.assertEqual(after_clear.x_tt_token, "")
+            self.assertEqual(after_clear.odin_tt, "ODIN_V2")
+
+            # 破坏主文件 JSON -> 自动从 .bak 恢复（ODIN_V1）
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("{truncated bad json")
+            recovered = DouBaoDevice(device_file=path)
+            self.assertEqual(recovered.odin_tt, "ODIN_V1")
+            self.assertEqual(recovered.uid, "123456")
+
+            # 主文件与 .bak 同时损坏 -> 抛出带文件路径信息的明确异常
+            with open(bak_path, "w", encoding="utf-8") as f:
+                f.write("not json at all")
+            with self.assertRaises(ValueError) as ctx:
+                DouBaoDevice(device_file=path)
+            self.assertIn(path, str(ctx.exception))
+
+    def test_call_api_timeout_rotates_proxy_and_resigns_with_fresh_timestamps(self):
+        dev = DouBaoDevice(device_info={
+            "device_id": "1001",
+            "install_id": "2002",
+            "odin_tt": "ODIN_1",
+            "badger_sec_ts": "#secTs1",
+        })
+        fake_now = [1798500000.0]
+        sign_calls = []
+        post_headers = []
+        proxies_used = []
+        refresh_count = [0]
+
+        def fake_sign(url, body_bytes=b"", cookie=None):
+            sign_calls.append(len(sign_calls) + 1)
+            return {
+                "x-gorgon": f"8404sign_{len(sign_calls)}",
+                "x-khronos": str(int(fake_now[0])),
+            }
+
+        def fake_refresh():
+            refresh_count[0] += 1
+            fake_now[0] += 12.0  # 模拟超时耗时后换代理重试
+            dev.set_proxy(f"socks5h://127.0.0.1:{20000 + refresh_count[0]}")
+            return True
+
+        def fake_post(url, data=None, headers=None, timeout=30, stream=False):
+            proxies_used.append(dev.proxy)
+            post_headers.append(dict(headers or {}))
+            if len(post_headers) == 1:
+                raise requests.exceptions.Timeout("read timed out")
+            return FakeHttpResponse(200, {"message": "success"})
+
+        dev.set_proxy("socks5h://127.0.0.1:20000")
+        dev.generate_sign = fake_sign
+        dev.refresh_proxy = fake_refresh
+        dev.session.post = fake_post
+
+        with mock.patch("doubao_device_manager.time.time", side_effect=lambda: fake_now[0]):
+            btg = build_passport_headers(dev, path=SEND_CODE_PATH)
+            resp = dev.call_api(
+                "POST",
+                SEND_CODE_PATH,
+                body="a=1",
+                content_type="application/x-www-form-urlencoded",
+                extra_headers=btg,
+            )
+
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(refresh_count[0], 1)
+        self.assertEqual(len(sign_calls), 2)
+        self.assertEqual(proxies_used, ["socks5h://127.0.0.1:20000", "socks5h://127.0.0.1:20001"])
+        # 重试请求必须使用重新生成的 tt-request-time / x-gorgon / x-khronos / BTG timestamp
+        self.assertNotEqual(post_headers[0]["x-gorgon"], post_headers[1]["x-gorgon"])
+        self.assertGreater(int(post_headers[1]["tt-request-time"]), int(post_headers[0]["tt-request-time"]))
+        cd0 = json.loads(base64.b64decode(post_headers[0]["bd-ticket-guard-client-data"]).decode("utf-8"))
+        cd1 = json.loads(base64.b64decode(post_headers[1]["bd-ticket-guard-client-data"]).decode("utf-8"))
+        self.assertGreater(cd1["timestamp"], cd0["timestamp"])
+        self.assertNotEqual(cd0["req_sign_ree"], cd1["req_sign_ree"])
+
+    def test_device_profiles_dynamic_pid_uuid4_idfv_sign_session_and_no_hardcoded_juliang(self):
+        # 1) 机型档案库联动分辨率与 build_passport_params
+        for model in ("iPhone12,1", "iPhone13,2", "iPhone14,2", "iPhone15,2"):
+            self.assertIn(model, IOS_DEVICE_PROFILES)
+
+        dev15 = DouBaoDevice(device_info={"device_id": "1001", "install_id": "2002", "device_type": "iPhone15,2"})
+        self.assertEqual(dev15.hardware_model, "D73AP")
+        self.assertEqual(dev15.screen_width, "393.0")
+        self.assertEqual(dev15.screen_height, "852.0")
+        self.assertEqual(dev15.get_resolution(), "1179*2556")
+        self.assertEqual(build_passport_params(dev15)["resolution"], "1179*2556")
+
+        dev12 = DouBaoDevice(device_info={"device_id": "1001", "install_id": "2002", "device_type": "iPhone12,1"})
+        self.assertEqual(dev12.screen_scale, 2)
+        self.assertEqual(dev12.get_resolution(), "828*1792")
+        self.assertEqual(build_passport_params(dev12)["resolution"], "828*1792")
+
+        # 2) 动态持久化 flow_process_id（10000~65000，且支持显式覆盖）
+        pid = int(dev15.flow_process_id)
+        self.assertGreaterEqual(pid, 10000)
+        self.assertLessEqual(pid, 65000)
+        self.assertEqual(dev15.build_common_params()["flow_process_id"], dev15.flow_process_id)
+        dev_custom_pid = DouBaoDevice(device_info={"device_id": "1001", "flow_process_id": "42424"})
+        self.assertEqual(dev_custom_pid.flow_process_id, "42424")
+        self.assertEqual(dev_custom_pid.build_common_params()["flow_process_id"], "42424")
+
+        # 3) 老设备补齐 vendor_id / cdid 必须为合法 RFC 4122 UUIDv4（版本位 4）
+        v_uuid = uuid.UUID(dev15.device_info["vendor_id"])
+        c_uuid = uuid.UUID(dev15.device_info["cdid"])
+        self.assertEqual(v_uuid.version, 4)
+        self.assertEqual(v_uuid.variant, uuid.RFC_4122)
+        self.assertEqual(c_uuid.version, 4)
+        self.assertEqual(c_uuid.variant, uuid.RFC_4122)
+
+        # 4) 签名服专用 sign_session 禁用环境代理，支持 post_sign_service 与 context manager 关闭
+        with DouBaoDevice(device_info={"device_id": "1001"}) as d_ctx:
+            self.assertFalse(d_ctx.sign_session.trust_env)
+            d_ctx.sign_session = mock.MagicMock()
+            d_ctx.sign_session.post.return_value = FakeHttpResponse(200, {"x-gorgon": "8404"})
+            d_ctx.session = mock.MagicMock()
+            out = d_ctx.generate_sign("https://api-normal.doubao.com/test")
+            self.assertEqual(out["x-gorgon"], "8404")
+            self.assertTrue(d_ctx.sign_session.post.call_args_list[-1][0][0].endswith("/api/gorgon/sign"))
+        d_ctx.session.close.assert_called_once()
+        d_ctx.sign_session.close.assert_called_once()
+
+        # 5) 源码不得含明文巨量 trade_no/sign 凭据；未配置 env 抛出清晰异常；默认 verify=True
+        mgr_src = (Path(__file__).resolve().parent / "doubao_device_manager.py").read_text(encoding="utf-8")
+        self.assertNotIn("2657264786002268", mgr_src)
+        self.assertNotIn("f3d5194f928d65925f4af6905b1b721b", mgr_src)
+
+        clean_env = {k: v for k, v in os.environ.items() if k not in ("DOUBAO_JULIANG_PROXY_API_URL", "JULIANG_PROXY_API_URL", "DOUBAO_PROXY_API_INSECURE")}
+        with mock.patch.dict(os.environ, clean_env, clear=True):
+            with self.assertRaises(RuntimeError) as ctx:
+                fetch_socks5_proxy()
+            self.assertIn("DOUBAO_JULIANG_PROXY_API_URL", str(ctx.exception))
+
+        with mock.patch.dict(os.environ, {**clean_env, "DOUBAO_JULIANG_PROXY_API_URL": "https://proxy.example/getips"}, clear=True):
+            with mock.patch("doubao_device_manager.requests.get", return_value=FakeHttpResponse(200, text="1.2.3.4:1080")) as mock_get:
+                proxy_url = fetch_socks5_proxy()
+            self.assertEqual(proxy_url, "socks5h://1.2.3.4:1080")
+            self.assertIs(mock_get.call_args.kwargs["verify"], True)
+
+        with mock.patch.dict(
+            os.environ,
+            {**clean_env, "DOUBAO_JULIANG_PROXY_API_URL": "https://proxy.example/getips", "DOUBAO_PROXY_API_INSECURE": "1"},
+            clear=True,
+        ):
+            with mock.patch("doubao_device_manager.requests.get", return_value=FakeHttpResponse(200, text="1.2.3.4:1080")) as mock_get2:
+                fetch_socks5_proxy()
+            self.assertIs(mock_get2.call_args.kwargs["verify"], False)
+
+    def test_sms_login_result_masks_secrets_by_default_and_unique_default_filename(self):
+        fake_resp = FakeHttpResponse(
+            200,
+            {"message": "success", "data": {}},
+            headers={
+                "x-tt-token": "00secret_token_abcdef123456",
+                "x-tt-token-sign": "sign_secret_9876543210",
+                "set-cookie": "sessionid=SUPER_SECRET_SID; Path=/; HttpOnly, store-region=cn-hk; Path=/",
+            },
+        )
+        with mock.patch.dict(os.environ, {"DOUBAO_LOG_RAW_SECRETS": ""}, clear=False):
+            masked = DouBaoSmsAuth._format_response(fake_resp, "+85270434108")
+            dumped = json.dumps(sanitize_result_for_output(masked), ensure_ascii=False)
+            self.assertNotIn("00secret_token_abcdef123456", dumped)
+            self.assertNotIn("sign_secret_9876543210", dumped)
+            self.assertNotIn("SUPER_SECRET_SID", dumped)
+            self.assertIn("sessionid=***", masked["headers"]["set-cookie"])
+
+        with mock.patch.dict(os.environ, {"DOUBAO_LOG_RAW_SECRETS": "1"}, clear=False):
+            raw = DouBaoSmsAuth._format_response(fake_resp, "+85270434108")
+            self.assertEqual(raw["headers"]["x-tt-token"], "00secret_token_abcdef123456")
+            self.assertEqual(raw["headers"]["x-tt-token-sign"], "sign_secret_9876543210")
+            self.assertIn("SUPER_SECRET_SID", raw["headers"]["set-cookie"])
+
+        # 默认落盘文件名含毫秒与随机后缀，连续生成不撞名
+        names = {_default_hk_device_filename() for _ in range(10)}
+        self.assertEqual(len(names), 10)
+        for name in names:
+            self.assertRegex(name, r"^device_hk_reg_\d{14}_\d{3}_[0-9a-f]{6}\.json$")
 
 
 if __name__ == "__main__":

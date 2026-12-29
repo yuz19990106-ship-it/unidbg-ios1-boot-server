@@ -23,10 +23,11 @@ import argparse
 import json
 import os
 import re
+import secrets
 import sys
 import time
 import urllib.parse
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -51,6 +52,106 @@ ACCOUNT_INFO_PATH = "/passport/account/info/v2/"
 SHARE_SAVE_PATH = "/im/message/share/save"
 
 _NON_PHONE_CHARS_RE = re.compile(r"[\s\-()]+")
+_SENSITIVE_HEADER_KEYS = frozenset(
+    {"x-tt-token", "x-tt-token-sign", "x-tt-token-supplement", "set-cookie"}
+)
+# ByteDance Passport 确定性非重试错误码（如手机号格式非法、不支持该号段、参数错误等）
+_NON_RETRYABLE_SEND_CODE_ERRORS = frozenset({1001, 1002, 1003, 1004, 1005, 1006, 1009, 1023})
+_NON_RETRYABLE_SEND_CODE_KEYWORDS = (
+    "手机号格式",
+    "号码格式",
+    "非法手机号",
+    "手机号无效",
+    "不支持该号段",
+    "invalid mobile",
+    "invalid phone",
+)
+
+
+def _should_log_raw_secrets() -> bool:
+    return os.environ.get("DOUBAO_LOG_RAW_SECRETS", "").strip() == "1"
+
+
+def mask_secret_value(value: Any) -> str:
+    """对 token / sign 等敏感值做脱敏掩码（默认隐藏主体，保留极短前后缀便于排障）。"""
+    s = str(value or "")
+    if not s:
+        return ""
+    if len(s) <= 8:
+        return "***"
+    return f"{s[:3]}***{s[-3:]}"
+
+
+def mask_set_cookie_header(raw_header: Any) -> str:
+    """对 Set-Cookie 响应头做脱敏：保留 Cookie 名与属性（Path/Domain/Max-Age/HttpOnly），掩码 Cookie 值。"""
+    s = str(raw_header or "").strip()
+    if not s:
+        return ""
+    directives = re.split(r",\s*(?=[A-Za-z0-9_.-]+=)", s)
+    masked_parts = []
+    for item in directives:
+        segs = item.split(";")
+        first = segs[0].strip()
+        if "=" in first:
+            k, v = first.split("=", 1)
+            k = k.strip()
+            v = v.strip()
+            masked_first = f"{k}=" if not v else f"{k}=***"
+        else:
+            masked_first = first
+        rest = [seg.strip() for seg in segs[1:] if seg.strip()]
+        masked_parts.append("; ".join([masked_first, *rest]))
+    return ", ".join(masked_parts)
+
+
+def sanitize_result_for_output(data: Any, *, raw_secrets: Optional[bool] = None) -> Any:
+    """递归脱敏结果字典中的 x-tt-token / x-tt-token-sign / set-cookie（除非开启 DOUBAO_LOG_RAW_SECRETS=1）。"""
+    allow_raw = _should_log_raw_secrets() if raw_secrets is None else bool(raw_secrets)
+    if allow_raw:
+        return data
+    if isinstance(data, dict):
+        out: Dict[str, Any] = {}
+        for k, v in data.items():
+            kl = str(k).lower()
+            if kl == "set-cookie" and isinstance(v, str):
+                out[k] = mask_set_cookie_header(v)
+            elif kl in _SENSITIVE_HEADER_KEYS and isinstance(v, str):
+                out[k] = mask_secret_value(v)
+            else:
+                out[k] = sanitize_result_for_output(v, raw_secrets=False)
+        return out
+    if isinstance(data, list):
+        return [sanitize_result_for_output(item, raw_secrets=False) for item in data]
+    return data
+
+
+def _default_hk_device_filename() -> str:
+    """生成带毫秒时间戳与随机后缀的默认设备文件名，避免同秒并发覆盖。"""
+    now = time.time()
+    ts = time.strftime("%Y%m%d%H%M%S", time.localtime(now))
+    ms = int((now % 1.0) * 1000)
+    rand = secrets.token_hex(3)
+    return f"device_hk_reg_{ts}_{ms:03d}_{rand}.json"
+
+
+def _is_non_retryable_send_code_error(send_res: Optional[Dict[str, Any]]) -> bool:
+    """判断 send_code 失败是否属于确定性业务/参数错误（如非法手机号），无需换代理重试。"""
+    if not isinstance(send_res, dict):
+        return False
+    body = send_res.get("body")
+    if not isinstance(body, dict):
+        return False
+    data = body.get("data")
+    if not isinstance(data, dict):
+        return False
+    err_code = data.get("error_code")
+    try:
+        if err_code is not None and int(err_code) in _NON_RETRYABLE_SEND_CODE_ERRORS:
+            return True
+    except (TypeError, ValueError):
+        pass
+    desc = f"{data.get('description') or ''} {body.get('message') or ''}".lower()
+    return any(kw in desc for kw in _NON_RETRYABLE_SEND_CODE_KEYWORDS)
 
 
 def normalize_mobile(mobile: str) -> str:
@@ -78,7 +179,15 @@ def xor_decode(hex_str: str, key: int = 0x05) -> str:
 
 
 def build_passport_params(dev: DouBaoDevice) -> Dict[str, str]:
-    """构建 Passport 接口专属 Query 扩展参数（对齐 HAR 16.0.0 AccountSDK）。"""
+    """构建 Passport 接口专属 Query 扩展参数（对齐 HAR 16.0.0 AccountSDK，动态读取设备分辨率）。"""
+    if hasattr(dev, "get_resolution"):
+        resolution = dev.get_resolution()
+    else:
+        resolution = str(
+            getattr(dev, "resolution", "")
+            or (getattr(dev, "device_info", {}) or {}).get("resolution")
+            or "1170*2532"
+        )
     return {
         "app_version_in_dbact_sdk": "16.0.0.47",
         "doubao_account_sdk_version": "0.0.2",
@@ -89,7 +198,7 @@ def build_passport_params(dev: DouBaoDevice) -> Dict[str, str]:
         "os_type": "5",
         "passport-sdk-version": "5.19.0",
         "passport_support_flow": "flow_ban,verify",
-        "resolution": "1170*2532",
+        "resolution": resolution,
         "ssmix": "a",
         "terminal_type": "4",
         "use_new_token_expire_rule": "1",
@@ -233,6 +342,7 @@ class DouBaoSmsAuth:
             body_json = None
         headers_summary = {}
         raw_headers = getattr(resp, "headers", None) or {}
+        raw_secrets = _should_log_raw_secrets()
         for hk in (
             "x-tt-logid",
             "x-tt-verify-passport-decision",
@@ -243,7 +353,14 @@ class DouBaoSmsAuth:
         ):
             val = DouBaoDevice._find_header_ignore_case(raw_headers, hk)
             if val:
-                headers_summary[hk] = val
+                if raw_secrets:
+                    headers_summary[hk] = val
+                elif hk == "set-cookie":
+                    headers_summary[hk] = mask_set_cookie_header(val)
+                elif hk in _SENSITIVE_HEADER_KEYS:
+                    headers_summary[hk] = mask_secret_value(val)
+                else:
+                    headers_summary[hk] = val
         ok = (
             resp.status_code == 200
             and isinstance(body_json, dict)
@@ -341,8 +458,10 @@ def run_redline_auto_login(
     chat_mode: str = "fast",
     do_share: bool = True,
     blacklist_on_fail: bool = False,
+    retry_backoff_sec: float = 0.5,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> Dict[str, Any]:
-    """全自动香港短效代理 + Redline 取号/轮询取码 + 豆包短信登录（失败自动换代理重试与退号）。"""
+    """全自动香港短效代理 + Redline 取号/轮询取码 + 豆包短信登录（失败自动故障上报、短退避换代理重试与退号）。"""
     auth = DouBaoSmsAuth(dev)
     lease = redline.get_phone(
         iid=iid,
@@ -363,13 +482,14 @@ def run_redline_auto_login(
     max_rounds = max(1, int(max_proxy_retries))
 
     try:
-        # 1. 发送验证码（支持多轮换香港代理重试，对齐线上 switch_proxy_2..5 -> prepare_2..5）
+        # 1. 发送验证码（区分确定性错误与可重试网络/代理/风控失败，上报故障并短退避换代理）
         send_res: Optional[Dict[str, Any]] = None
+        current_ep: Any = None
         for attempt in range(1, max_rounds + 1):
             if hk_proxy_pool is not None and (attempt > 1 or not dev.proxy):
-                ep = hk_proxy_pool.acquire()
-                dev.set_proxy(ep.to_url())
-                out["proxy_used"] = ep.masked_url()
+                current_ep = hk_proxy_pool.acquire()
+                dev.set_proxy(current_ep.to_url())
+                out["proxy_used"] = current_ep.masked_url()
             try:
                 send_res = auth.send_code(
                     mobile=lease.phone,
@@ -379,33 +499,67 @@ def run_redline_auto_login(
                     voice=voice,
                     persist_file=persist_file,
                 )
-            except Exception as exc:
+            except ValueError as exc:
+                # 确定性参数错误（例如非法手机号），不归咎代理也不盲目重试
                 out["send_code_attempts"].append(
                     {
                         "attempt": attempt,
                         "ok": False,
+                        "retryable": False,
                         "proxy": mask_proxy_url(dev.proxy),
                         "error": str(exc),
                     }
                 )
                 send_res = None
+                break
+            except Exception as exc:
+                out["send_code_attempts"].append(
+                    {
+                        "attempt": attempt,
+                        "ok": False,
+                        "retryable": True,
+                        "proxy": mask_proxy_url(dev.proxy),
+                        "error": str(exc),
+                    }
+                )
+                send_res = None
+                if hk_proxy_pool is not None and hasattr(hk_proxy_pool, "report_failure"):
+                    hk_proxy_pool.report_failure(current_ep or dev.proxy, reason=str(exc))
                 if hk_proxy_pool is None:
                     break
+                if attempt < max_rounds and retry_backoff_sec > 0:
+                    sleep_fn(min(retry_backoff_sec * attempt, 5.0))
                 continue
 
+            non_retryable = (not send_res.get("ok")) and _is_non_retryable_send_code_error(send_res)
             out["send_code_attempts"].append(
                 {
                     "attempt": attempt,
                     "ok": bool(send_res.get("ok")),
+                    "retryable": not non_retryable,
                     "http_status": send_res.get("http_status"),
                     "proxy": mask_proxy_url(dev.proxy),
                     "body": send_res.get("body"),
                 }
             )
             if send_res.get("ok"):
+                if hk_proxy_pool is not None and hasattr(hk_proxy_pool, "report_success"):
+                    hk_proxy_pool.report_success(current_ep or dev.proxy)
                 break
+            if non_retryable:
+                break
+            if hk_proxy_pool is not None and hasattr(hk_proxy_pool, "report_failure"):
+                body_obj = send_res.get("body") if isinstance(send_res.get("body"), dict) else {}
+                data_obj = body_obj.get("data") if isinstance(body_obj.get("data"), dict) else {}
+                reason = (
+                    f"send_code_failed(http={send_res.get('http_status')},"
+                    f"code={data_obj.get('error_code')},desc={data_obj.get('description') or ''})"
+                )
+                hk_proxy_pool.report_failure(current_ep or dev.proxy, reason=reason)
             if hk_proxy_pool is None:
                 break
+            if attempt < max_rounds and retry_backoff_sec > 0:
+                sleep_fn(min(retry_backoff_sec * attempt, 5.0))
 
         out["send_code"] = send_res
         if not send_res or not send_res.get("ok"):
@@ -670,9 +824,9 @@ def main() -> int:
             "hk_proxy_providers": hk_pool.configured_kinds(),
         }
         try:
-            redline = RedlineSMSClient.from_env(token=args.redline_token or None)
-            info = redline.my_info()
-            dockings = redline.list_dockings(iid=args.redline_iid, country=args.redline_country)
+            with RedlineSMSClient.from_env(token=args.redline_token or None) as redline:
+                info = redline.my_info()
+                dockings = redline.list_dockings(iid=args.redline_iid, country=args.redline_country)
             result["redline"] = {
                 "my_info": info.to_dict(),
                 "iid": args.redline_iid,
@@ -687,7 +841,7 @@ def main() -> int:
     elif args.action == "register_and_login":
         root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         out_device = args.output_device or args.device_file or os.path.join(
-            root_dir, "data", "devices", f"device_hk_reg_{time.strftime('%Y%m%d%H%M%S')}.json"
+            root_dir, "data", "devices", _default_hk_device_filename()
         )
         initial_proxy = args.proxy
         is_hk_alias = bool(initial_proxy) and str(initial_proxy).strip().lower() in (
@@ -702,32 +856,32 @@ def main() -> int:
         if (not initial_proxy or is_hk_alias) and hk_pool.configured_kinds():
             active_hk_pool = hk_pool
             initial_proxy = None
-        redline = RedlineSMSClient.from_env(token=args.redline_token or None)
-        result = run_register_and_hk_login(
-            sign_service=args.sign_service,
-            redline=redline,
-            output_device=out_device,
-            hk_proxy_pool=active_hk_pool,
-            proxy=initial_proxy,
-            iid=args.redline_iid,
-            country=args.redline_country,
-            dockquy=args.redline_dockquy,
-            max_price=args.redline_max_price,
-            code_type=args.code_type,
-            is6digits=args.is6digits,
-            app_name=args.app_name,
-            register_new_user=args.register_new_user,
-            max_proxy_retries=args.max_proxy_retries,
-            code_timeout_sec=args.code_timeout,
-            poll_interval_sec=args.poll_interval,
-            with_chat=args.with_chat,
-            chat_message=args.message,
-            chat_mode=args.mode,
-            do_share=not args.no_share,
-            blacklist_on_fail=args.blacklist_on_fail,
-            mssdk_live_relay=args.mssdk_live_relay,
-            mssdk_fresh_seed=args.mssdk_fresh_seed,
-        )
+        with RedlineSMSClient.from_env(token=args.redline_token or None) as redline:
+            result = run_register_and_hk_login(
+                sign_service=args.sign_service,
+                redline=redline,
+                output_device=out_device,
+                hk_proxy_pool=active_hk_pool,
+                proxy=initial_proxy,
+                iid=args.redline_iid,
+                country=args.redline_country,
+                dockquy=args.redline_dockquy,
+                max_price=args.redline_max_price,
+                code_type=args.code_type,
+                is6digits=args.is6digits,
+                app_name=args.app_name,
+                register_new_user=args.register_new_user,
+                max_proxy_retries=args.max_proxy_retries,
+                code_timeout_sec=args.code_timeout,
+                poll_interval_sec=args.poll_interval,
+                with_chat=args.with_chat,
+                chat_message=args.message,
+                chat_mode=args.mode,
+                do_share=not args.no_share,
+                blacklist_on_fail=args.blacklist_on_fail,
+                mssdk_live_relay=args.mssdk_live_relay,
+                mssdk_fresh_seed=args.mssdk_fresh_seed,
+            )
     else:
         if not args.device_file:
             ap.error(f"action={args.action} 必须提供 --device-file")
@@ -751,84 +905,88 @@ def main() -> int:
             active_hk_pool = hk_pool
             initial_proxy = None
 
-        dev = DouBaoDevice(
+        with DouBaoDevice(
             device_file=args.device_file,
             sign_service=args.sign_service,
             proxy=initial_proxy,
-        )
-        if active_hk_pool is not None and args.action != "auto_login":
-            dev._hk_proxy_pool = active_hk_pool
-            dev.set_proxy(active_hk_pool.acquire().to_url())
-        auth = DouBaoSmsAuth(dev)
-        persist_path = args.output_device or args.device_file
+        ) as dev:
+            if active_hk_pool is not None and args.action != "auto_login":
+                dev._hk_proxy_pool = active_hk_pool
+                ep = active_hk_pool.acquire()
+                dev._current_hk_endpoint = ep
+                dev.set_proxy(ep.to_url())
+            auth = DouBaoSmsAuth(dev)
+            persist_path = args.output_device or args.device_file
 
-        if args.action in ("send_code", "send_voice_code"):
-            result = auth.send_code(
-                mobile=args.mobile,
-                code_type=args.code_type,
-                is6digits=args.is6digits,
-                app_name=args.app_name,
-                voice=(args.action == "send_voice_code"),
-                persist_file=persist_path,
-            )
-        elif args.action == "sms_login":
-            result = auth.sms_login(
-                mobile=args.mobile,
-                code=args.code,
-                app_name=args.app_name,
-                register_new_user=args.register_new_user,
-                sms_code_key=args.sms_code_key,
-                sec_uid=args.sec_uid,
-                mobile_ticket=args.mobile_ticket,
-                persist_file=persist_path,
-            )
-        elif args.action == "account_info":
-            result = auth.account_info()
-        elif args.action == "auto_login":
-            redline = RedlineSMSClient.from_env(token=args.redline_token or None)
-            result = run_redline_auto_login(
-                dev=dev,
-                redline=redline,
-                hk_proxy_pool=active_hk_pool,
-                iid=args.redline_iid,
-                country=args.redline_country,
-                dockquy=args.redline_dockquy,
-                max_price=args.redline_max_price,
-                code_type=args.code_type,
-                is6digits=args.is6digits,
-                app_name=args.app_name,
-                register_new_user=args.register_new_user,
-                max_proxy_retries=args.max_proxy_retries,
-                code_timeout_sec=args.code_timeout,
-                poll_interval_sec=args.poll_interval,
-                persist_file=persist_path,
-                with_chat=args.with_chat,
-                chat_message=args.message,
-                chat_mode=args.mode,
-                do_share=not args.no_share,
-                blacklist_on_fail=args.blacklist_on_fail,
-            )
-        else:
-            result = run_authenticated_chat(
-                dev,
-                message=args.message,
-                do_share=not args.no_share,
-                mode=args.mode,
-                need_deep_think=args.need_deep_think,
-                reasoning_effort=args.reasoning_effort,
-                model_item_key=args.model_item_key,
-                skip_dtrait_sinr=args.skip_sinr,
-                close_after=not args.no_close,
-            )
+            if args.action in ("send_code", "send_voice_code"):
+                result = auth.send_code(
+                    mobile=args.mobile,
+                    code_type=args.code_type,
+                    is6digits=args.is6digits,
+                    app_name=args.app_name,
+                    voice=(args.action == "send_voice_code"),
+                    persist_file=persist_path,
+                )
+            elif args.action == "sms_login":
+                result = auth.sms_login(
+                    mobile=args.mobile,
+                    code=args.code,
+                    app_name=args.app_name,
+                    register_new_user=args.register_new_user,
+                    sms_code_key=args.sms_code_key,
+                    sec_uid=args.sec_uid,
+                    mobile_ticket=args.mobile_ticket,
+                    persist_file=persist_path,
+                )
+            elif args.action == "account_info":
+                result = auth.account_info()
+            elif args.action == "auto_login":
+                with RedlineSMSClient.from_env(token=args.redline_token or None) as redline:
+                    result = run_redline_auto_login(
+                        dev=dev,
+                        redline=redline,
+                        hk_proxy_pool=active_hk_pool,
+                        iid=args.redline_iid,
+                        country=args.redline_country,
+                        dockquy=args.redline_dockquy,
+                        max_price=args.redline_max_price,
+                        code_type=args.code_type,
+                        is6digits=args.is6digits,
+                        app_name=args.app_name,
+                        register_new_user=args.register_new_user,
+                        max_proxy_retries=args.max_proxy_retries,
+                        code_timeout_sec=args.code_timeout,
+                        poll_interval_sec=args.poll_interval,
+                        persist_file=persist_path,
+                        with_chat=args.with_chat,
+                        chat_message=args.message,
+                        chat_mode=args.mode,
+                        do_share=not args.no_share,
+                        blacklist_on_fail=args.blacklist_on_fail,
+                    )
+            else:
+                result = run_authenticated_chat(
+                    dev,
+                    message=args.message,
+                    do_share=not args.no_share,
+                    mode=args.mode,
+                    need_deep_think=args.need_deep_think,
+                    reasoning_effort=args.reasoning_effort,
+                    model_item_key=args.model_item_key,
+                    skip_dtrait_sinr=args.skip_sinr,
+                    close_after=not args.no_close,
+                )
 
+    safe_result = sanitize_result_for_output(result)
     if args.save_result:
         out_dir = os.path.dirname(os.path.abspath(args.save_result))
         if out_dir:
             os.makedirs(out_dir, exist_ok=True)
         with open(args.save_result, "w", encoding="utf-8") as f:
-            json.dump(result, f, ensure_ascii=False, indent=2)
+            json.dump(safe_result, f, ensure_ascii=False, indent=2)
 
-    print(json.dumps(result, ensure_ascii=False, indent=2))
+    print(json.dumps(safe_result, ensure_ascii=False, indent=2))
+    hk_pool.close()
     if args.action == "chat":
         return 0 if (result.get("finished") and not result.get("error")) else 1
     return 0 if result.get("ok") else 1

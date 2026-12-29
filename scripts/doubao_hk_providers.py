@@ -17,6 +17,7 @@ import json
 import os
 import re
 import secrets
+import threading
 import time
 import urllib.parse
 from dataclasses import dataclass, field
@@ -283,9 +284,24 @@ class RedlineSMSClient:
             REDLINE_BACKUP_HOST,
         ]
         self.timeout = float(timeout)
+        self._owns_session = session is None
         self.session = session or requests.Session()
         if proxies is not None:
             self.session.proxies = proxies
+
+    def close(self) -> None:
+        """关闭内部 HTTP 会话连接池。"""
+        if self.session is not None and hasattr(self.session, "close"):
+            try:
+                self.session.close()
+            except Exception:
+                pass
+
+    def __enter__(self) -> "RedlineSMSClient":
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()
 
     @classmethod
     def from_env(
@@ -781,6 +797,7 @@ class MiyaIPProxyProvider:
         session: Optional[requests.Session] = None,
         monotonic_fn: Callable[[], float] = time.monotonic,
         sleep_fn: Callable[[float], None] = time.sleep,
+        time_fn: Callable[[], float] = time.time,
     ):
         self.url = str(url or "").strip()
         if not self.url:
@@ -789,11 +806,28 @@ class MiyaIPProxyProvider:
         self.fallback_password = str(fallback_password or "").strip()
         self.timeout = float(timeout)
         self.min_fetch_interval_sec = max(0.0, float(min_fetch_interval_sec))
+        self._owns_session = session is None
         self.session = session or requests.Session()
         self._monotonic = monotonic_fn
         self._sleep = sleep_fn
+        self._time = time_fn
+        self._lock = threading.Lock()
         self._last_fetch_at: float = 0.0
         self._buffer: List[HKProxyEndpoint] = []
+
+    def close(self) -> None:
+        """关闭 MiyaIP HTTP 会话连接池。"""
+        if self.session is not None and hasattr(self.session, "close"):
+            try:
+                self.session.close()
+            except Exception:
+                pass
+
+    def __enter__(self) -> "MiyaIPProxyProvider":
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()
 
     @classmethod
     def from_env(
@@ -877,7 +911,7 @@ class MiyaIPProxyProvider:
             raise HKProxyError("miyaip: 响应中没有有效代理条目")
         return out
 
-    def fetch_batch(self) -> List[HKProxyEndpoint]:
+    def _fetch_batch_locked(self) -> List[HKProxyEndpoint]:
         now = self._monotonic()
         if self._last_fetch_at > 0 and self.min_fetch_interval_sec > 0:
             wait = self.min_fetch_interval_sec - (now - self._last_fetch_at)
@@ -889,24 +923,135 @@ class MiyaIPProxyProvider:
             resp.raise_for_status()
         except requests.RequestException as exc:
             raise HKProxyError(f"miyaip: 请求提取链接失败: {exc}") from exc
-        return self.parse_batch(
+        endpoints = self.parse_batch(
             resp.text,
             req_url=self.url,
             fallback_username=self.fallback_username,
             fallback_password=self.fallback_password,
         )
+        acquired_now = self._time()
+        for ep in endpoints:
+            ep.acquired_at = acquired_now
+        return endpoints
+
+    def fetch_batch(self) -> List[HKProxyEndpoint]:
+        with self._lock:
+            return self._fetch_batch_locked()
+
+    def _is_expired(self, ep: HKProxyEndpoint, now_wall: float) -> bool:
+        return ep.ttl_seconds > 0 and (now_wall - ep.acquired_at) >= ep.ttl_seconds
 
     def acquire(self) -> HKProxyEndpoint:
-        if not self._buffer:
-            self._buffer = self.fetch_batch()
-        return self._buffer.pop(0)
+        with self._lock:
+            now_wall = self._time()
+            while self._buffer:
+                ep = self._buffer.pop(0)
+                if not self._is_expired(ep, now_wall):
+                    return ep
+            batch = self._fetch_batch_locked()
+            now_wall = self._time()
+            valid = [ep for ep in batch if not self._is_expired(ep, now_wall)] or batch
+            self._buffer = valid[1:]
+            return valid[0]
 
 
 class HKProxyPool:
-    """香港短效代理池（默认按优先级 TrustSource(500) -> MiyaIP(999) 自动选择与回退）。"""
+    """香港短效代理池（默认按优先级 TrustSource(500) -> MiyaIP(999) 自动选择、故障冷却与回退）。"""
 
-    def __init__(self, providers: Sequence[Any]):
+    def __init__(
+        self,
+        providers: Sequence[Any],
+        failure_threshold: int = 2,
+        cooldown_seconds: float = 60.0,
+        monotonic_fn: Callable[[], float] = time.monotonic,
+    ):
         self.providers = sorted(list(providers), key=lambda p: getattr(p, "priority", 999))
+        self.failure_threshold = max(1, int(failure_threshold))
+        self.cooldown_seconds = max(0.0, float(cooldown_seconds))
+        self._monotonic = monotonic_fn
+        self._lock = threading.Lock()
+        self._consecutive_failures: Dict[str, int] = {}
+        self._cooldown_until: Dict[str, float] = {}
+        self._last_failure_reason: Dict[str, str] = {}
+        self._endpoint_provider_map: Dict[str, str] = {}
+
+    def close(self) -> None:
+        """关闭所有内置代理源的连接池资源。"""
+        for provider in self.providers:
+            if hasattr(provider, "close"):
+                try:
+                    provider.close()
+                except Exception:
+                    pass
+
+    def __enter__(self) -> "HKProxyPool":
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()
+
+    def _resolve_provider_kind(self, provider_name_or_endpoint: Any) -> Optional[str]:
+        if provider_name_or_endpoint is None:
+            return None
+        if isinstance(provider_name_or_endpoint, HKProxyEndpoint):
+            return str(provider_name_or_endpoint.provider)
+        if hasattr(provider_name_or_endpoint, "kind"):
+            return str(provider_name_or_endpoint.kind)
+        raw = str(provider_name_or_endpoint).strip()
+        if not raw:
+            return None
+        low = raw.lower()
+        for p in self.providers:
+            pk = str(getattr(p, "kind", ""))
+            if pk and pk.lower() == low:
+                return pk
+        if raw in self._endpoint_provider_map:
+            return self._endpoint_provider_map[raw]
+        masked = mask_proxy_url(raw)
+        if masked in self._endpoint_provider_map:
+            return self._endpoint_provider_map[masked]
+        # 按特征回退识别
+        if "miyaip" in low:
+            return "miyaip"
+        if "-region-" in raw and "-session-" in raw:
+            return "trustsource"
+        try:
+            sp = urllib.parse.urlsplit(raw if "://" in raw else f"socks5h://{raw}")
+            if sp.hostname and sp.port:
+                for p in self.providers:
+                    if getattr(p, "host", None) == sp.hostname and getattr(p, "port", None) == sp.port:
+                        return str(getattr(p, "kind", ""))
+        except Exception:
+            pass
+        return None
+
+    def report_failure(self, provider_name_or_endpoint: Any, reason: str = "") -> bool:
+        """上报某个代理源/出口的运行时建连或风控故障；达到阈值后进入冷却期，返回是否进入冷却。"""
+        with self._lock:
+            kind = self._resolve_provider_kind(provider_name_or_endpoint)
+            if not kind:
+                return False
+            count = self._consecutive_failures.get(kind, 0) + 1
+            self._consecutive_failures[kind] = count
+            self._last_failure_reason[kind] = str(reason or "")
+            if count >= self.failure_threshold:
+                self._cooldown_until[kind] = self._monotonic() + self.cooldown_seconds
+                return True
+            return False
+
+    def report_success(self, provider_name_or_endpoint: Any) -> None:
+        """上报某个代理源/出口成功，清零其连续失败计数并提前解除冷却。"""
+        with self._lock:
+            kind = self._resolve_provider_kind(provider_name_or_endpoint)
+            if not kind:
+                return
+            self._consecutive_failures[kind] = 0
+            self._cooldown_until.pop(kind, None)
+            self._last_failure_reason.pop(kind, None)
+
+    def is_in_cooldown(self, provider_kind: str) -> bool:
+        with self._lock:
+            return self._cooldown_until.get(str(provider_kind), 0.0) > self._monotonic()
 
     @classmethod
     def from_env(
@@ -953,12 +1098,38 @@ class HKProxyPool:
                 "(TRUSTSOURCE_USERNAME / TRUSTSOURCE_PASSWORD，可选 TRUSTSOURCE_ENDPOINT) "
                 "或 MiyaIP (MIYAIP_URL)"
             )
+        with self._lock:
+            now = self._monotonic()
+            active: List[Any] = []
+            cooling: List[Tuple[float, int, Any]] = []
+            for idx, provider in enumerate(self.providers):
+                kind = str(getattr(provider, "kind", "unknown"))
+                until = self._cooldown_until.get(kind, 0.0)
+                if until > now:
+                    cooling.append((until, idx, provider))
+                else:
+                    if until > 0.0:
+                        # 冷却已自然到期：重置连续失败计数给一次恢复机会
+                        self._cooldown_until.pop(kind, None)
+                        self._consecutive_failures[kind] = 0
+                    active.append(provider)
+            cooling.sort(key=lambda item: (item[0], item[1]))
+            ordered_candidates = active + [item[2] for item in cooling]
+
         errors: List[str] = []
-        for provider in self.providers:
+        for provider in ordered_candidates:
+            kind = str(getattr(provider, "kind", "unknown"))
             try:
-                return provider.acquire()
+                ep = provider.acquire()
+                with self._lock:
+                    if len(self._endpoint_provider_map) > 512:
+                        self._endpoint_provider_map.clear()
+                    self._endpoint_provider_map[ep.to_url()] = ep.provider
+                    self._endpoint_provider_map[ep.masked_url()] = ep.provider
+                return ep
             except Exception as exc:
-                errors.append(f"{getattr(provider, 'kind', 'unknown')}: {exc}")
+                self.report_failure(provider, reason=str(exc))
+                errors.append(f"{kind}: {exc}")
         raise HKProxyError("所有香港短效代理源均提取失败: " + "; ".join(errors))
 
 
