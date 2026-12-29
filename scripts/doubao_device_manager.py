@@ -47,17 +47,22 @@ _HK_PROXY_ALIASES = {
 }
 
 
+# 巨量 IP 动态代理取 IP 接口（接口证书域名为 bd.juliangip.com，与主机名不匹配，
+# 取 IP 时默认 verify=False）。pt=2 为 socks5，TTL 约 50 秒，须启动时现取。
+JULIANG_PROXY_API_URL = (
+    "https://v2.api.juliangip.com/company/dynamic/getips"
+    "?auto_white=1&filter=1&num=1&pt=2&result_type=text&split=1"
+    "&trade_no=2657264786002268&sign=f3d5194f928d65925f4af6905b1b721b"
+)
+
+
 def get_juliang_proxy_api_url() -> str:
-    """从环境变量读取巨量动态代理提取链接（优先 DOUBAO_JULIANG_PROXY_API_URL，兼容 JULIANG_PROXY_API_URL）。"""
+    """获取巨量动态代理提取链接（支持环境变量覆盖，默认使用内置 JULIANG_PROXY_API_URL）。"""
     return (
         os.environ.get("DOUBAO_JULIANG_PROXY_API_URL")
         or os.environ.get("JULIANG_PROXY_API_URL")
-        or ""
+        or JULIANG_PROXY_API_URL
     ).strip()
-
-
-# 向后兼容导出符号（不再硬编码任何账号凭据，未配置环境变量时为空串）
-JULIANG_PROXY_API_URL = get_juliang_proxy_api_url()
 
 
 def _parse_hk_proxy_mode(proxy: Optional[str]) -> Optional[str]:
@@ -87,21 +92,14 @@ def has_brotli_decoder() -> bool:
 def fetch_socks5_proxy(
     api_url: Optional[str] = None,
     timeout: int = 20,
-    verify: Optional[bool] = None,
+    verify: bool = False,
 ) -> str:
     """向巨量 IP 接口取一个新 SOCKS5 出口，返回 ``socks5h://ip:port``。
 
-    默认启用 TLS 证书校验（verify=True）；仅当显式传入 ``verify=False`` 或设置
-    环境变量 ``DOUBAO_PROXY_API_INSECURE=1`` 时跳过校验。
+    接口证书与主机名不匹配（CN=bd.juliangip.com），故默认 verify=False；
+    该 IP TTL 仅约 50 秒，返回值应立即用于建连。
     """
     resolved_url = (api_url or "").strip() or get_juliang_proxy_api_url()
-    if not resolved_url:
-        raise RuntimeError(
-            "未配置巨量代理提取地址，请设置环境变量 DOUBAO_JULIANG_PROXY_API_URL"
-            "（或兼容变量 JULIANG_PROXY_API_URL），或显式传入 api_url"
-        )
-    if verify is None:
-        verify = os.environ.get("DOUBAO_PROXY_API_INSECURE", "").strip() != "1"
     resp = requests.get(resolved_url, timeout=timeout, verify=verify)
     resp.raise_for_status()
     text = resp.text.strip()

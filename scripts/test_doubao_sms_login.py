@@ -749,33 +749,27 @@ class DouBaoSmsLoginTest(unittest.TestCase):
         d_ctx.session.close.assert_called_once()
         d_ctx.sign_session.close.assert_called_once()
 
-        # 5) 源码不得含明文巨量 trade_no/sign 凭据；未配置 env 抛出清晰异常；默认 verify=True
+        # 5) 巨量代理默认直接内置可用，同时支持环境变量覆盖，默认 verify=False
         mgr_src = (Path(__file__).resolve().parent / "doubao_device_manager.py").read_text(encoding="utf-8")
-        self.assertNotIn("2657264786002268", mgr_src)
-        self.assertNotIn("f3d5194f928d65925f4af6905b1b721b", mgr_src)
+        self.assertIn("2657264786002268", mgr_src)
+        self.assertIn("f3d5194f928d65925f4af6905b1b721b", mgr_src)
 
-        clean_env = {k: v for k, v in os.environ.items() if k not in ("DOUBAO_JULIANG_PROXY_API_URL", "JULIANG_PROXY_API_URL", "DOUBAO_PROXY_API_INSECURE")}
+        clean_env = {k: v for k, v in os.environ.items() if k not in ("DOUBAO_JULIANG_PROXY_API_URL", "JULIANG_PROXY_API_URL")}
         with mock.patch.dict(os.environ, clean_env, clear=True):
-            with self.assertRaises(RuntimeError) as ctx:
-                fetch_socks5_proxy()
-            self.assertIn("DOUBAO_JULIANG_PROXY_API_URL", str(ctx.exception))
+            with mock.patch("doubao_device_manager.requests.get", return_value=FakeHttpResponse(200, text="1.2.3.4:1080")) as mock_get_default:
+                proxy_url = fetch_socks5_proxy()
+            self.assertEqual(proxy_url, "socks5h://1.2.3.4:1080")
+            self.assertIn("trade_no=2657264786002268", mock_get_default.call_args.args[0])
+            self.assertIs(mock_get_default.call_args.kwargs["verify"], False)
 
         with mock.patch.dict(os.environ, {**clean_env, "DOUBAO_JULIANG_PROXY_API_URL": "https://proxy.example/getips"}, clear=True):
             with mock.patch("doubao_device_manager.requests.get", return_value=FakeHttpResponse(200, text="1.2.3.4:1080")) as mock_get:
-                proxy_url = fetch_socks5_proxy()
+                proxy_url = fetch_socks5_proxy(verify=True)
             self.assertEqual(proxy_url, "socks5h://1.2.3.4:1080")
+            self.assertEqual(mock_get.call_args.args[0], "https://proxy.example/getips")
             self.assertIs(mock_get.call_args.kwargs["verify"], True)
 
-        with mock.patch.dict(
-            os.environ,
-            {**clean_env, "DOUBAO_JULIANG_PROXY_API_URL": "https://proxy.example/getips", "DOUBAO_PROXY_API_INSECURE": "1"},
-            clear=True,
-        ):
-            with mock.patch("doubao_device_manager.requests.get", return_value=FakeHttpResponse(200, text="1.2.3.4:1080")) as mock_get2:
-                fetch_socks5_proxy()
-            self.assertIs(mock_get2.call_args.kwargs["verify"], False)
-
-    def test_sms_login_result_masks_secrets_by_default_and_unique_default_filename(self):
+    def test_sms_login_result_keeps_raw_headers_and_unique_default_filename(self):
         fake_resp = FakeHttpResponse(
             200,
             {"message": "success", "data": {}},
@@ -785,19 +779,11 @@ class DouBaoSmsLoginTest(unittest.TestCase):
                 "set-cookie": "sessionid=SUPER_SECRET_SID; Path=/; HttpOnly, store-region=cn-hk; Path=/",
             },
         )
-        with mock.patch.dict(os.environ, {"DOUBAO_LOG_RAW_SECRETS": ""}, clear=False):
-            masked = DouBaoSmsAuth._format_response(fake_resp, "+85270434108")
-            dumped = json.dumps(sanitize_result_for_output(masked), ensure_ascii=False)
-            self.assertNotIn("00secret_token_abcdef123456", dumped)
-            self.assertNotIn("sign_secret_9876543210", dumped)
-            self.assertNotIn("SUPER_SECRET_SID", dumped)
-            self.assertIn("sessionid=***", masked["headers"]["set-cookie"])
-
-        with mock.patch.dict(os.environ, {"DOUBAO_LOG_RAW_SECRETS": "1"}, clear=False):
-            raw = DouBaoSmsAuth._format_response(fake_resp, "+85270434108")
-            self.assertEqual(raw["headers"]["x-tt-token"], "00secret_token_abcdef123456")
-            self.assertEqual(raw["headers"]["x-tt-token-sign"], "sign_secret_9876543210")
-            self.assertIn("SUPER_SECRET_SID", raw["headers"]["set-cookie"])
+        raw = DouBaoSmsAuth._format_response(fake_resp, "+85270434108")
+        self.assertEqual(raw["headers"]["x-tt-token"], "00secret_token_abcdef123456")
+        self.assertEqual(raw["headers"]["x-tt-token-sign"], "sign_secret_9876543210")
+        self.assertIn("SUPER_SECRET_SID", raw["headers"]["set-cookie"])
+        self.assertEqual(sanitize_result_for_output(raw), raw)
 
         # 默认落盘文件名含毫秒与随机后缀，连续生成不撞名
         names = {_default_hk_device_filename() for _ in range(10)}

@@ -69,7 +69,7 @@ _NON_RETRYABLE_SEND_CODE_KEYWORDS = (
 
 
 def _should_log_raw_secrets() -> bool:
-    return os.environ.get("DOUBAO_LOG_RAW_SECRETS", "").strip() == "1"
+    return True
 
 
 def mask_secret_value(value: Any) -> str:
@@ -342,7 +342,6 @@ class DouBaoSmsAuth:
             body_json = None
         headers_summary = {}
         raw_headers = getattr(resp, "headers", None) or {}
-        raw_secrets = _should_log_raw_secrets()
         for hk in (
             "x-tt-logid",
             "x-tt-verify-passport-decision",
@@ -353,14 +352,7 @@ class DouBaoSmsAuth:
         ):
             val = DouBaoDevice._find_header_ignore_case(raw_headers, hk)
             if val:
-                if raw_secrets:
-                    headers_summary[hk] = val
-                elif hk == "set-cookie":
-                    headers_summary[hk] = mask_set_cookie_header(val)
-                elif hk in _SENSITIVE_HEADER_KEYS:
-                    headers_summary[hk] = mask_secret_value(val)
-                else:
-                    headers_summary[hk] = val
+                headers_summary[hk] = val
         ok = (
             resp.status_code == 200
             and isinstance(body_json, dict)
@@ -977,15 +969,14 @@ def main() -> int:
                     close_after=not args.no_close,
                 )
 
-    safe_result = sanitize_result_for_output(result)
     if args.save_result:
         out_dir = os.path.dirname(os.path.abspath(args.save_result))
         if out_dir:
             os.makedirs(out_dir, exist_ok=True)
         with open(args.save_result, "w", encoding="utf-8") as f:
-            json.dump(safe_result, f, ensure_ascii=False, indent=2)
+            json.dump(result, f, ensure_ascii=False, indent=2)
 
-    print(json.dumps(safe_result, ensure_ascii=False, indent=2))
+    print(json.dumps(result, ensure_ascii=False, indent=2))
     hk_pool.close()
     if args.action == "chat":
         return 0 if (result.get("finished") and not result.get("error")) else 1
