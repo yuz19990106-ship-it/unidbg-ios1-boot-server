@@ -65,6 +65,8 @@ stderr.txt
 !/scripts/doubao_device_manager.py
 !/scripts/doubao_chat_complete.py
 !/scripts/doubao_sms_login.py
+!/scripts/doubao_hk_providers.py
 !/scripts/test_doubao_sms_login.py
+!/scripts/test_doubao_hk_providers.py
 !/scripts/badger_codec.py
 /tools/
