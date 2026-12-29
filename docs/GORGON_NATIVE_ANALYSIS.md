@@ -234,8 +234,11 @@ Keychain 流程（HookZz `instrument` Security 模块的 `SecItemCopyMatching` /
 | `id=687` (`/ri/report`) | `1798203875` | `42kuaw==` (`e3692e6b`) | **`840400c90800`** | **892c / 669B** | `/sdi/get_token` 64B `f6` 回灌后上报 |
 | `id=692..1054`（含 `id=1022` `/chat/completion`） | `1798203875`–`1798203967` | `42kuaw==`–`P2ouaw==` | **`8404xxxx0800`** | **660c / 493B** (+32B) | MetaSec 激活后稳态业务签名 |
 
-**关键勘误（修正 12-10 结论）**：
-1. **`x-gorgon` bytes 4..5 不再恒为 `0000`**：在 16.3.0 新容器上，`/sdi/get_token` 返回 64B `f6` 并被 MetaSec 消费后，从 `id=687` `/ri/report` 起直至 `id=1022` `/chat/completion`（`8404c0e80800ce244f2feb70fdf38db1e435c05924486d584a21`），`x-gorgon` bytes 4..5 **全部翻转为 `0800`**。因此 `GraceIpaEngine.isDegradedSignature()` 若仅允许 `0000` 会将激活后的正常真机签名误判为退化。
+**关键勘误（修正 12-10 结论，并由 2026-12-29 反汇编二次勘误）**：
+1. **`x-gorgon` bytes 4..5 的 `0800`（以及 `x-medusa` 尾部 `w1 ^ w2 == 0x08`）不是「MetaSec 激活态」，而是 `cryptid == 0` 砸壳检测位（bit 3 / `0x08`）**：
+   - `Grace 16.0.0` 与 `16.3.0` 内嵌的 MetaSec SDK（`v04.10.05-ml-iOS`）代码完全同源（基址平移 `+0x1665000`）。
+   - 反汇编 `0x1133e7658` → `0x1133bdf74` → `0x1133be058` 证实：后台环境检测线程调用 `__dyld_get_image_header(0)`（`0x115ebba94`）遍历 `LC_ENCRYPTION_INFO_64`（`0x2c`）读取 `cryptid`（`+0x10`）；当 `cryptid == 0`（如越狱机上安装的砸壳 `16.3.0` IPA）时执行 `ldrh w8, [x20]; orr w8, w8, #0x8; strh w8, [x20]`，将 `sec_flags` 的 bit 3 置 1，进而写入 `x-gorgon` bytes 4..5（小端 `0800`）和 `x-medusa` 末 10 字节 `w1 ^ w2`（`0x00000008`）。
+   - App Store 原包（`12-09` 16.0.0 HAR，109/109 条）因 `cryptid=1` 恒为 `0000`；`real_10_2_pass2.jsonl` 中 `/sdi/get_token` 完成后已有 53 条 `493B` 请求仍为 `0000`，直到后台线程跑完 `0x1133bdf74` 才在 `seq=114`（`/ri/report` 之前）翻为 `0800`。本地 unidbg 产出 `0000` 属正常干净态（`isDegradedSignature` 兼容 `0000`/`0800` 仍合理，用于兼容砸壳真机抓包样本）。
 2. **`x-medusa` 长度精确反映 MetaSec 激活阶段**：冷启无 `did` `445B` → 注入 `did` `461B` → 回灌 `sdi/get_token` 响应后常规业务稳定在 **`493B`**（660 chars）；`x-helios` 恒为 48 字符（36B），`x-ladon` 恒为 `"AAAAAA=="`。
 
 ### 剩余缺口

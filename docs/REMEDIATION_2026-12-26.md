@@ -85,8 +85,8 @@ Java 侧 `GraceIpaEngine.registerDeviceTiming(...)` 按 `deviceId` 保存，并�
 | 项 | 状态 | 说明 |
 |---|---|---|
 | P0-1 时间戳统一 | 已完成 | Java `DeviceTiming` + syscall hook 按设备上下文；Python `ensure_device_timing` / `sync_timing_to_sign_service`；无标识时用 `secrets.randbelow` 随机种子，不再用固定 `pending` |
-| P0-2 MetaSec 回流 + f4 | 部分完成（边界已明确） | worker 子进程已接收 `DeviceTiming` 参数并按设备选 `-Dunidbg.ms.seedDir`；主进程内 `applyMsSeedForDevice` 不再假装重置原生单例（已初始化后仅告警，需独立 worker 进程）。**边界**：主签名服 `/api/gorgon/sign` 若要按设备切到激活态（x-gorgon `0800` / x-medusa 493B），须下一阶段补「按设备种子启动/池化签名 worker 进程」（每个 worker 进程冷启动加载该设备 `.iphonems`）；同进程热重载原生 MSManagerML 单例未做、也不可行。 |
-| P0-3 0800 兼容 | 已完成 | `isDegradedSignature` 接受 `0000`/`0800` |
+| P0-2 MetaSec 回流 + f4 | 部分完成（边界已明确） | worker 子进程已接收 `DeviceTiming` 参数并按设备选 `-Dunidbg.ms.seedDir`；主进程内 `applyMsSeedForDevice` 不再假装重置原生单例（已初始化后仅告警，需独立 worker 进程）。**边界**：主签名服 `/api/gorgon/sign` 若要按设备切到激活态（`x-medusa` 493B），须下一阶段补「按设备种子启动/池化签名 worker 进程」（每个 worker 进程冷启动加载该设备 `.iphonems`）；同进程热重载原生 MSManagerML 单例未做、也不可行。（**2026-12-29 勘误**：原注记将 `x-gorgon` `0800` 归为 MetaSec 激活态不准确——反汇编 `Grace+0x133be058` 证实 `0x08` 是 `LC_ENCRYPTION_INFO_64.cryptid == 0` 砸壳标记位，正常未砸壳 App Store 原包与本地 unidbg 均为 `0000`。） |
+| P0-3 0800 兼容 | 已完成 | `isDegradedSignature` 接受 `0000`/`0800`（`0000` 为常态，`0800` 为砸壳真机 `cryptid=0` 置位兼容） |
 | P1-4 冷启动时序/单入口 | 已完成 | `run_full_flow` 唯一入口；`test_new_device_full_chain.py` 复用 |
 | P1-5 头/Cookie/持久化 | 已完成 | `/ri/report` 保留 Cookie + `x-ss-dp`；`/im/chain/single` 带 `x-tt-device-dtrait`；捕获 `x-ms-token`/`encrypted_dtrait` |
 | P1-6 TicketGuard v3 双密钥 | 已完成（兼容旧设备） | REE 私钥做 ECDH-HMAC `req_sign_ree`；客户端证书私钥做 CSR 与 static-sign；旧设备 JSON 缺客户端私钥且 `bd_ticket_client_cert` 对应 REE 公钥时，平滑复用 `bd_ree_private_key_pem`，新设备走双密钥 |

@@ -1750,3 +1750,27 @@ BDTuringDeviceHelper, BDTuringNoCaptchaService, BDTuringLiveDetect, BDTuringSlid
 **统计结果**：
 - **Group A（2 台独立真机预热设备 × 本地全新生成 9 文件 `.iphonems`）**：**6/6 PASS（100%）**，每轮均返回完整 SSE 回复与有效分享链接；
 - **Group B + C（2 台独立 0 首聊设备 × 同出口代理）**：**4/4 稳定命中 `710022002`（100%）**。
+
+### 5.6 `x-medusa` / `x-gorgon` 内部差异、首聊请求逐字段核对与 BTG 密钥绑定复核（2026-12-29）
+
+1. **`x-gorgon` `0800` 与 `x-medusa` 尾部 `w1 ^ w2 == 0x08` 根因定案（`Grace 16.0.0` / `16.3.0` 同源反汇编）**：
+   - 核对本地 `Grace 16.0.0` 与 `豆包-16.3.0.ipa` 内 `Grace`：两版内嵌的 MetaSec SDK 均为 `v04.10.05-ml-iOS`，逻辑指令完全一致（仅整体基址平移 `+0x1665000`，如 VMP 解释器 `0x1133f8e6c` → `0x114a5de6c`、`x-medusa` 常量表 `0x117c13680` → `0x118cbef40`）。
+   - `0x1133e7658` → `0x1133bdf74` 调用 `__dyld_get_image_header(0)`（stub `0x115ebba94`），遍历 `LC_ENCRYPTION_INFO_64`（`0x2c`）检查 `cryptid`（`+0x10`）；当 `cryptid == 0`（砸壳包）时在 `0x1133be058` 置位 `sec_flags` 的 **bit 3 (`0x08`)**，同步写入 `x-gorgon[4..5]`（小端 `0800`）与 `x-medusa[-10:-2]`（`w1 ^ w2 == 0x00000008`）。
+   - 多份抓包印证：App Store 原包 `16.0.0 HAR` 109/109 条恒为 `0000` / `0x00`；越狱机砸壳 `16.3.0`（`real_10_2_pass2.jsonl`）在 `/sdi/get_token` 完成后已有 53 条 `493B` 请求仍为 `0000`，直到后台线程执行完 `0x1133bdf74` 才在 `seq=114`（`/ri/report` 之前）永久翻为 `0800`。因此 `0800` 是砸壳检测位，并非「MetaSec 激活态」；本地 unidbg 产出 `0000` 反而与 App Store 原包一致。
+   - `x-medusa`（`493B`）外层帧对照：前 20B（5 组 `le32(khronos) ^ const`）、2B nonce、`01 02` 标志、中间 `459B`（由 MetaSec 第二套 VMP `0x1134fb4cc` 生成，实测 `UNIDBG_MS_DUMP_F4=1` 挂 `0x1133f5604` 跑 `GraceIpaEngineTest#testNativeMsManagerHeaders` 命中 0 次）、以及末 10B（`w1` 掩码 + `w2 = w1 ^ sec_flags` + 2B 校验字 `((~w1) << 5) >> 16`）在本地 unidbg 与真机间算法与长度完全一致。
+2. **首聊 `/chat/completion` 逐字段递归 diff（`16.0.0 HAR #15` / `16.3.0 id=1022 & seq=122` vs `scripts/doubao_chat_complete.py`）**：
+   - **JSON Body**：在 `DOUBAO_CHAT_ONBOARDING_SCENE=1` 下，递归对比全部嵌套键与取值，除 5 个动态字段（`ext.create_time_ms`、`option.create_time_ms`、`block_id`、`local_message_id`、`unique_key`）外 **0 差异**；默认 `ONBOARDING=0` 仅 5 个场景值不同（`send_message_scene` / `source` / `recommend_from` / `is_douyin_installed` / `tts`），且 `ONBOARDING=1` 实测已排除。
+   - **Query**：51 个唯一键集合 100% 一致（`flow_im_arch=v2`、`is_retry=0`、`ttnet_heartbeat_interval=15`、`ttnet_timeout_millis=15000` 均对齐）；真机客户端在 URL 拼接时会把 47 个公共参数重复拼两次。
+   - **Headers**：核心 31 头逐项对齐；仅 16.3.0 新增头（`imsdk_is_auto=0`、`x-tt-cmcdv2=pi=3`、`x-tt-request-tag=t=1;n=1;s=0|1`、`x-tt-e-*`）已在 Case 2E / Case 3 / KEYHUB-T3 中实测排除。
+3. **BTG (`bd-ticket-guard-*`) 密码学公式与全链路密钥绑定复核**：
+   - **离线验签实锤**：用真机 `reqable_2104` `id=839` 的 `bd-ticket-guard-client-cert`（`pub.BKobzYXpP6bT3AKj...`）公钥离线验证 `id=839`/`id=1022` 的 `bd-ticket-guard-static-sign`，确认真机严格采用 **ECDSA-P256-SHA256(SHA256(`"sec_ts=" + sec_ts`))**（双 SHA256），与 `scripts/doubao_device_manager.py` 现有实现逐比特一致；内置服务器证书与 `get_client_cert` 返回证书公钥相同，序列号均为 `533240336124694022040808462028007165443034493949`（hex `5d6752dadce64a87b00967ca17289632b26ab3fd`）。
+   - **密钥一致性排查**：
+     - 全本地冷注册设备 `1809122675678080`（`data/devices/device_chain_20261229112234.json`）在 `device_register` → `get_client_cert`（已成功下发真实服务端签发 X.509 证书）→ `get_sec_ts` → `sinr`（`error_code=0`）→ `/chat/completion` 全程使用**同一套持久双密钥对**，且与真机 `reqable_2104` 的 `bd-ticket-guard-client-data` 结构完全一致，仍返回 `710022002`；
+     - 且真机 `16.0.0 HAR #15`（无任何 BTG 头）及 `16.3.0 real_10_2_cold12`/`pass2`（`/chat/completion` 仅带 4 头，无 `sec-ts`/`static-sign`）均可直接通过首聊；
+     - 唯一细微差异是首次调用 `/passport/ticket_guard/get_client_cert/` 时真机带了内置证书的 40 位 hex `bd-ticket-guard-server-cert-sn: 5d6752da...`，而本地首次因 `device_info` 尚空省略了该头（服务端仍正常 200 签发了 `server_cert`/`server_sn`/`cert`）。因此 BTG 密钥绑定并非 `710022002` 根因。
+4. **首聊并发握手（`keyhub /handshake`）与 `register.appattest.apple.com` 排除结论**：
+   - 核查两份真机首聊成功抓包 `real_10_2_pass2.jsonl`（`seq=122`）与 `real_10_2_cold12.jsonl`（`seq=196`）：
+     - `real_10_2_pass2.jsonl` 全程 **0 次** `keyhub.zijieapi.com/handshake`、**0 次** `register.appattest.apple.com`；
+     - `real_10_2_cold12.jsonl` 全程 **0 次** `register.appattest.apple.com`；
+     - 两份成功首聊请求的 `x-tt-e-t` 头均为 `MIGOEwdkZWZhdWx0AgUAoTaX0RMQZmFsbGJhY2tmNzY4ZDQ2YQQMPTc7sO+1...`，ASN.1 解码包含 `"default"` + `"fallbackf768d46a"`，直接复用 `get_domains/v5/` 下发的 `bk_t` fallback 票据（与我们 Case KEYHUB-T3 已验证通过的加密路径完全一致），并非必须经 `keyhub /handshake` 换取 `ticket_long`。
+   - 静态定位 `x-medusa` / `x-helios` / `x-argus` / `x-gorgon` 在 `Grace` 内的头生成总控位于 `0x11347d874..0x11347df98`，分别调度 `0x1134ba6b0`（`VMP2_1`，内部经 `0x1134a0d5c` 压缩 + `0x1133c71bc` + `0x1134a0648` Base64）、`0x1134dafd8`（`VMP2_2`，内部经 `0x1134026b0` + `0x1133c8824` + `0x1134a1554` + `0x1134a0648`）、`0x11342f11c` 与 `0x1133cb050`。至此，可公开/协议层核对的差异项已全部排除。
