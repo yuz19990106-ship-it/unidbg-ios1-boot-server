@@ -1374,12 +1374,14 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                                                     backend.reg_write(Arm64Const.UC_ARM64_REG_NZCV, nzcv & ~(1L << 29));
                                                     return;
                                                 }
-                                                // CTL_KERN(1), KERN_USRSTACK64(59) -> 64-bit user stack top
+                                                // CTL_KERN(1), KERN_USRSTACK64(59) -> 必须返回当前模拟器真实栈顶（getStackBase()），
+                                                // 否则 libsystem_pthread 初始化主线程栈边界错位会触发 Badger invalid scene id 失败。
                                                 if (mib0 == 1 && mib1 == 59) {
+                                                    long realStackBase = resolveUsrStack64(getMemory().getStackBase());
                                                     if (oldlenp != null) {
                                                         long cap = oldlenp.getLong(0);
                                                         if (oldp != null && cap >= 8) {
-                                                            oldp.setLong(0, 0x16fdff000L);
+                                                            oldp.setLong(0, realStackBase);
                                                         }
                                                         oldlenp.setLong(0, 8L);
                                                     }
@@ -6169,6 +6171,10 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         return orig.replace("\"/usr/lib/libobjc.A.dylib\"", "\"\"");
     }
 
+    static long resolveUsrStack64(long emulatorStackBase) {
+        return emulatorStackBase > 0L ? emulatorStackBase : 0x16fdff000L;
+    }
+
     /**
      * 构造标准 Darwin ARM64 648 字节 struct kinfo_proc（用于 CTL_KERN/KERN_PROC/KERN_PROC_PID）。
      * p_flag 不含 P_TRACED(0x800)，填真实进程名、启动时间、PID 与父进程 launchd(1)。
@@ -6178,7 +6184,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         java.nio.ByteBuffer bb = java.nio.ByteBuffer.wrap(buf).order(java.nio.ByteOrder.LITTLE_ENDIAN);
         bb.putLong(0x00, startSec);
         bb.putInt(0x08, startUsec);
-        bb.putInt(0x20, 0x00004004); // P_LP64 | P_CONTROLT (no P_TRACED)
+        bb.putInt(0x20, 0x00004004); // P_LP64 | P_EXEC (no P_TRACED)
         buf[0x24] = 2;               // SRUN
         bb.putInt(0x28, pid);
         if (procName != null && !procName.isEmpty()) {
@@ -6186,7 +6192,8 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             int n = Math.min(nb.length, 16);
             System.arraycopy(nb, 0, buf, 0xf3, n);
         }
-        bb.putInt(0x1c8, 501); // mobile uid
+        bb.putInt(0x188, 501); // kp_eproc.e_pcred.p_ruid = mobile
+        bb.putInt(0x1a4, 501); // kp_eproc.e_ucred.cr_uid = mobile
         bb.putInt(0x230, 1);   // e_ppid = launchd
         return buf;
     }
@@ -6309,6 +6316,35 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                 //noinspection ResultOfMethodCallIgnored
                 dir.mkdirs();
             }
+            // 预分配原生 libsystem_malloc 堆块池供 CodeHook 扩容使用：
+            // Unicorn CodeHook 内不可重入调用原生 _malloc，若误用 emu.getMemory().malloc()（unidbg mmap 区）
+            // 写入 obj->dataPtr，在双场景（cold_start,after_launch）第二轮复用/析构对象时，
+            // 原生 libsystem_malloc._free() 会触发 "pointer being freed was not allocated" -> abort。
+            final int nativePoolBlockBytes = 32768;
+            final java.util.concurrent.ConcurrentLinkedQueue<Long> nativeHeapPool =
+                new java.util.concurrent.ConcurrentLinkedQueue<>();
+            if (fillMode2Enabled || fill814Enabled) {
+                Module mallocMod = emu.getMemory().findModule("libsystem_malloc.dylib");
+                if (mallocMod == null) {
+                    mallocMod = emu.getMemory().findModule("libsystem_c.dylib");
+                }
+                Symbol mallocSym = mallocMod != null ? mallocMod.findSymbolByName("_malloc", true) : null;
+                if (mallocSym != null) {
+                    for (int i = 0; i < 12; i++) {
+                        try {
+                            Number ret = mallocSym.call(emu, nativePoolBlockBytes);
+                            long p = ret != null ? ret.longValue() : 0L;
+                            if (p != 0L) {
+                                nativeHeapPool.add(p);
+                            }
+                        } catch (Throwable ignored) {
+                            break;
+                        }
+                    }
+                    log.info("[UNIDBG-TRACE][Engine#{}][MS-F4] pre-allocated {} native heap blocks ({}B each)",
+                        engineId, nativeHeapPool.size(), nativePoolBlockBytes);
+                }
+            }
             final java.util.concurrent.atomic.AtomicInteger seq = new java.util.concurrent.atomic.AtomicInteger();
             emu.getBackend().hook_add_new(new CodeHook() {
                 @Override
@@ -6390,10 +6426,16 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                             if (newLen <= cap) {
                                 newPtr = dataPtr;
                             } else {
-                                com.github.unidbg.memory.MemoryBlock blk =
-                                    emu.getMemory().malloc(newLen, true);
-                                f4PatchBlocks.add(blk);
-                                newPtr = blk.getPointer().peer;
+                                Long pooled = (newLen <= nativePoolBlockBytes) ? nativeHeapPool.poll() : null;
+                                if (pooled != null && pooled.longValue() != 0L) {
+                                    newPtr = pooled.longValue();
+                                    newCap = nativePoolBlockBytes;
+                                } else {
+                                    com.github.unidbg.memory.MemoryBlock blk =
+                                        emu.getMemory().malloc(newLen, true);
+                                    f4PatchBlocks.add(blk);
+                                    newPtr = blk.getPointer().peer;
+                                }
                             }
                             UnidbgPointer newData = UnidbgPointer.pointer(emu, newPtr);
                             newData.write(0, patched, 0, newLen);

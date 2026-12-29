@@ -222,8 +222,12 @@ class DeviceTimingTest {
         assertEquals(0, pFlag & 0x800, "p_flag 不应包含 P_TRACED(0x800)");
         assertEquals(1721, bb.getInt(0x28));
         assertEquals("Grace", new String(kp, 0xf3, 5, StandardCharsets.US_ASCII));
-        assertEquals(501, bb.getInt(0x1c8));
+        assertEquals(501, bb.getInt(0x188));
+        assertEquals(501, bb.getInt(0x1a4));
         assertEquals(1, bb.getInt(0x230));
+        assertEquals(0xe5000000L, GraceIpaEngine.resolveUsrStack64(0xe5000000L),
+            "KERN_USRSTACK64 应返回模拟器真实栈顶，避免 libsystem_pthread 栈边界错位");
+        assertEquals(0x16fdff000L, GraceIpaEngine.resolveUsrStack64(0L));
     }
 
     @Test

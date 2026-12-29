@@ -94,12 +94,14 @@ class Doubao1630RealIpaSmokeTest {
                 "两台不同 deviceId 的 20B 摘要不应相同: " + hex(digestA));
             System.out.println("[SMOKE] digestA=" + hex(digestA) + " digestB=" + hex(digestB));
 
-            // Badger sinr 不崩
+            // Badger sinr 必须产出有效全量载荷（防止 KERN_USRSTACK64 等底层回归静默导致 invalid scene id）
             GraceIpaEngine.BadgerCollectResult badger = engine.generateBadgerPayload(
                 devA, pkB64, pkB64, "a0", "b0", 1, false, 20_000L);
             assertNotNull(badger, "generateBadgerPayload 不应返回 null");
             System.out.println("[SMOKE] badger valid=" + badger.valid
                 + " decodedLen=" + badger.decodedLen + " err=" + badger.error);
+            assertTrue(badger.valid, "Badger sinr 应返回 valid=true，实际 err=" + badger.error);
+            assertTrue(badger.decodedLen >= 1000, "Badger decodedLen 应 >= 1000，实际=" + badger.decodedLen);
 
             // /api/mssdk/capture 正常出包（隔离 worker 子进程）
             List<GraceIpaEngine.CapturedMsHttpRequest> captured = engine.triggerMsReportAndCapture(
