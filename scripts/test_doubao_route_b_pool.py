@@ -212,6 +212,29 @@ class RouteBPoolUnitTest(unittest.TestCase):
         self.assertIsNotNone(chip)
         self.assertEqual(chip["text"], "黄金首饰现在多少钱一克？")
 
+    def test_single_flight_lease_prevents_concurrent_same_device_collision(self):
+        with tempfile.TemporaryDirectory() as td:
+            store = rb.GuestPoolStore(Path(td))
+            t0 = 1_700_000_000.0
+            store.add_device({"device_id": "d1", "install_id": "i1"}, "10.10.10.3", "c1", warmup_sec=0, ttl_sec=3600, now=t0)
+            store.add_device({"device_id": "d2", "install_id": "i2"}, "10.10.10.10", "c2", warmup_sec=0, ttl_sec=3600, now=t0)
+            store.mark_verified("d1", ok=True, now=t0)
+            store.mark_verified("d2", ok=True, now=t0)
+
+            a1 = store.acquire(lease_sec=30, now=t0 + 1)
+            a2 = store.acquire(lease_sec=30, now=t0 + 2)
+            # 两个都在途时第 3 次领取应返回 None，防止同号并发串话
+            a3 = store.acquire(lease_sec=30, now=t0 + 3)
+            self.assertEqual({a1["device_id"], a2["device_id"]}, {"d1", "d2"})
+            self.assertIsNone(a3)
+            # 主动释放 d1 后立刻可再次领取
+            store.release("d1")
+            a4 = store.acquire(lease_sec=30, now=t0 + 4)
+            self.assertEqual(a4["device_id"], "d1")
+            # 超过租约时间自动恢复可领
+            a5 = store.acquire(lease_sec=30, now=t0 + 40)
+            self.assertIsNotNone(a5)
+
 
 if __name__ == "__main__":
     unittest.main()

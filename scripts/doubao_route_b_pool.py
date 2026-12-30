@@ -45,11 +45,12 @@ if str(SCRIPT_DIR) not in sys.path:
 
 DEFAULT_POOL_DIR = REPO_ROOT / "data" / "guest_pool"
 DEFAULT_BUNDLE_ID = "com.bot.doubao"
-DEFAULT_WARMUP_SEC = 10           # 前台首聊+保活 125s（全程 ~165s）结束后已即刻放行，无需再等 4 分钟
-DEFAULT_STAY_SEC = 125            # 首聊后前台保活秒数（越过 2 个 60s app_log 周期上报）
+DEFAULT_WARMUP_SEC = 10           # 前台首聊+保活 80s（全程 ~120s）结束后已即刻放行，无需再等 4 分钟
+DEFAULT_STAY_SEC = 80             # 首聊后前台保活秒数（实测 75s 越过首个 60s app_log 周期即 100% 放行）
 DEFAULT_TTL_SEC = int(23.5 * 3600)  # 23.5 小时安全边际（实际放行窗 24 小时）
 DEFAULT_COOLDOWN_SEC = 180
-DEFAULT_MAX_PER_DEVICE_DAY = 4    # 单台物理真机每日安全造号上限（实测超 ~5-6 个触发物理机级风控）
+DEFAULT_LEASE_SEC = 60            # 单设备单飞租约默认时长（实测同号并发会串话，1 设备同时仅允许 1 路在途请求）
+DEFAULT_MAX_PER_DEVICE_DAY = 4    # 单台物理真机自然日安全造号上限（实测 00:00 自然日重置）
 
 
 def parse_ios_host_specs(raw: str, default_ssh_port: int = 22, default_xxt_port: int = 46952) -> List[Dict[str, Any]]:
@@ -381,6 +382,7 @@ class GuestPoolStore:
             "verify_attempts": 0,
             "last_error": None,
             "cooldown_until": None,
+            "leased_until": 0.0,
             "use_count": 0,
             "last_used_at": 0.0,
         }
@@ -477,8 +479,8 @@ class GuestPoolStore:
                     return dict(e)
         return None
 
-    def acquire(self, now: Optional[float] = None) -> Optional[Dict[str, Any]]:
-        """原子领取一个 ready 且未过期的游客设备（按 last_used_at LRU 轮转）。"""
+    def acquire(self, lease_sec: int = 0, now: Optional[float] = None) -> Optional[Dict[str, Any]]:
+        """原子领取一个 ready 且未过期的游客设备（LRU 轮转；传入 lease_sec>0 可启用单设备单飞锁防 SSE 串话）。"""
         ts = float(time.time() if now is None else now)
         with self._locked():
             data = self._load_unlocked()
@@ -495,6 +497,8 @@ class GuestPoolStore:
                     e["cooldown_until"] = None
                     changed = True
                 if e.get("status") == "ready" and Path(str(e.get("device_file") or "")).exists():
+                    if float(e.get("leased_until") or 0.0) > ts:
+                        continue
                     candidates.append(e)
             if not candidates:
                 if changed:
@@ -504,8 +508,21 @@ class GuestPoolStore:
             chosen = candidates[0]
             chosen["use_count"] = int(chosen.get("use_count") or 0) + 1
             chosen["last_used_at"] = ts
+            if lease_sec and int(lease_sec) > 0:
+                chosen["leased_until"] = ts + int(lease_sec)
             self._save_unlocked(data)
             return dict(chosen)
+
+    def release(self, device_id: str) -> Optional[Dict[str, Any]]:
+        """对话完成后提前释放单设备单飞租约。"""
+        with self._locked():
+            data = self._load_unlocked()
+            for e in data["entries"]:
+                if e.get("device_id") == str(device_id):
+                    e["leased_until"] = 0.0
+                    self._save_unlocked(data)
+                    return dict(e)
+        return None
 
     def stats(self, now: Optional[float] = None) -> Dict[str, int]:
         entries = self.refresh_states(now=now)
@@ -526,17 +543,29 @@ class GuestPoolStore:
             if e.get("source_host") == source_host and float(e.get("minted_at") or 0.0) >= cutoff
         )
 
+    def count_minted_today(self, source_host: str, now: Optional[float] = None) -> int:
+        """统计单台物理真机在当前自然日（本地 00:00 起）已造号次数（实测 00:00 自动重置物理机配额）。"""
+        ts = float(time.time() if now is None else now)
+        lt = time.localtime(ts)
+        midnight = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, lt.tm_wday, lt.tm_yday, lt.tm_isdst))
+        entries = self.refresh_states(now=ts)
+        return sum(
+            1
+            for e in entries
+            if e.get("source_host") == source_host and float(e.get("minted_at") or 0.0) >= midnight
+        )
+
     def pick_next_host(
         self,
         host_specs: List[Dict[str, Any]],
         max_per_day: int = DEFAULT_MAX_PER_DEVICE_DAY,
         now: Optional[float] = None,
     ) -> Optional[Dict[str, Any]]:
-        """在多台真机中选择最近 24h 造号最少且未达日上限的物理设备。"""
+        """在多台真机中选择当前自然日造号最少且未达日上限的物理设备。"""
         ts = float(time.time() if now is None else now)
         candidates: List[Tuple[int, int, Dict[str, Any]]] = []
         for idx, spec in enumerate(host_specs):
-            used = self.count_minted_since(spec["host"], window_sec=86400.0, now=ts)
+            used = self.count_minted_today(spec["host"], now=ts)
             if max_per_day <= 0 or used < max_per_day:
                 candidates.append((used, idx, spec))
         if not candidates:
@@ -1507,8 +1536,8 @@ def cmd_mint(args: argparse.Namespace, store: GuestPoolStore) -> int:
     return 0
 
 
-def cmd_acquire(store: GuestPoolStore, as_json: bool = False) -> int:
-    entry = store.acquire()
+def cmd_acquire(store: GuestPoolStore, as_json: bool = False, lease_sec: int = 0) -> int:
+    entry = store.acquire(lease_sec=lease_sec)
     if not entry:
         if as_json:
             print(json.dumps({"ok": False, "error": "no_ready_guest"}, ensure_ascii=False))
@@ -1519,6 +1548,15 @@ def cmd_acquire(store: GuestPoolStore, as_json: bool = False) -> int:
         print(json.dumps({"ok": True, "entry": entry}, ensure_ascii=False))
     else:
         print(entry["device_file"])
+    return 0
+
+
+def cmd_release(store: GuestPoolStore, device_id: str) -> int:
+    entry = store.release(device_id)
+    if not entry:
+        print(f"NOT_FOUND: {device_id}", file=sys.stderr)
+        return 1
+    print(f"RELEASED: {device_id}")
     return 0
 
 
@@ -1633,6 +1671,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     sp_acq = sub.add_parser("acquire", help="原子领取一个 ready 游客设备 JSON 路径")
     sp_acq.add_argument("--json", action="store_true")
+    sp_acq.add_argument("--lease-sec", type=int, default=0, help="单设备单飞租约秒数（并发场景建议传 30~60 防止同号 SSE 串话）")
+
+    sp_rel = sub.add_parser("release", help="提前释放已领取设备的单飞租约")
+    sp_rel.add_argument("--device-id", required=True)
 
     sp_daemon = sub.add_parser("daemon", help="长期守护维护游客池水位（自动验活 + 自动补号）")
     _add_ios_args(sp_daemon)
@@ -1655,7 +1697,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.cmd == "mint":
         return cmd_mint(args, store)
     if args.cmd == "acquire":
-        return cmd_acquire(store, as_json=args.json)
+        return cmd_acquire(store, as_json=args.json, lease_sec=args.lease_sec)
+    if args.cmd == "release":
+        return cmd_release(store, device_id=args.device_id)
     if args.cmd == "daemon":
         return cmd_daemon(args, store)
     return 2
