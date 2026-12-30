@@ -360,19 +360,79 @@ V16_BUILD_META = {
     "screen_height": "844.0",
 }
 
+# 真机 16.3.0 / build 16030045 基线（来源：2026-12-30 Reqable 全链路抓包 diag_reqable_chat_01，
+# device_id=2301704263199705，/chat/completion id=541 的 requestLine + 45 个请求头）。
+# 仅当 DOUBAO_APP_PROFILE=16.3.0 时整体覆盖 V16_BUILD_META 的对应键，默认仍走 16.0.0 基线，
+# 以免影响既有 16.0.0 HAR 对齐用例。
+V16_3_BUILD_META = {
+    "app_version": "16.3.0",
+    "version_name": "16.3.0",
+    "version_code": "16.3.0",
+    "build_number": "16030045",
+    "update_version_code": "16030045",
+    "flow_git_commit_id": "cbebe980312827637edb9246c93c7ac90f08136d",
+    "flow_build_job_id": "1026699840",
+    "flow_build_branch": "release/261214",
+}
+# 注：flow_process_id 不入 profile —— 它是每次进程启动派生的运行时值（真机抓包时为 4412），
+# 由设备自身的 flow_process_id 字段承载，写死会在换容器后失真。
+
+# 真机 16.3.0 相对 16.0.0 新增的业务请求头（同样仅 16.3.0 profile 下附加）。
+V16_3_EXTRA_HEADERS = {
+    "imsdk_is_auto": "0",
+    "x-tt-cmcdv2": "pi=3",
+    "x-tt-sse-monitor": (
+        "cap=gw-ts_v1,kind_v1;event-level_v1=50,50,500,200;parser-ver=doubao-v2;v=1"
+    ),
+}
+
+
+def apply_app_profile(profile: Optional[str] = None) -> str:
+    """按 DOUBAO_APP_PROFILE 切换 16.0.0 / 16.3.0 构建基线，返回生效的 profile 名。
+
+    profile 为空时读环境变量；取值 "16.3.0" 时把 V16_3_BUILD_META 覆盖进 V16_BUILD_META
+    （原地更新，故 build_common_params / build_common_headers 等所有读取方自动生效），
+    其余取值保持 16.0.0 基线不变。
+    """
+    name = (profile if profile is not None else os.environ.get("DOUBAO_APP_PROFILE") or "").strip()
+    if name == "16.3.0":
+        V16_BUILD_META.update(V16_3_BUILD_META)
+    return name
+
+
+def active_app_profile() -> str:
+    """当前生效的 app profile 名（"" 表示默认 16.0.0 基线）。"""
+    return (os.environ.get("DOUBAO_APP_PROFILE") or "").strip()
+
+
+_V16_BUILD_META_DEFAULT = dict(V16_BUILD_META)
+
+
+def reset_app_profile() -> None:
+    """把 V16_BUILD_META 还原为 16.0.0 默认基线（撤销 apply_app_profile 的原地覆盖）。"""
+    V16_BUILD_META.clear()
+    V16_BUILD_META.update(_V16_BUILD_META_DEFAULT)
+
 
 def new_trace_id() -> str:
     """生成 W3C traceparent 格式 x-tt-trace-id：00-{32hex}-{16hex}-01"""
     return f"00-{secrets.token_hex(16)}-{secrets.token_hex(8)}-01"
 
 
-def build_url_with_params(base_url: str, params: Dict[str, Any]) -> str:
-    """合并 URL 已有 query 与附加参数，使用 %20 编码空格，避免重复 ?。"""
+def build_url_with_params(base_url: str, params: Dict[str, Any], duplicate: bool = False) -> str:
+    """合并 URL 已有 query 与附加参数，使用 %20 编码空格，避免重复 ?。
+
+    duplicate=True 时模拟真机 TTNet 层行为：把公共参数整组再原样拼接一遍
+    （真机 16.3.0 实测 /chat/completion 等接口 47 个公共参数出现 2 份 = 98 KV / 51 唯一键），
+    仅改变 query 字符串，键值集合不变。
+    """
     split = urllib.parse.urlsplit(base_url)
     merged = dict(urllib.parse.parse_qsl(split.query, keep_blank_values=True))
     for k, v in params.items():
         merged[str(k)] = "" if v is None else str(v)
     encoded_query = urllib.parse.urlencode(merged, quote_via=urllib.parse.quote)
+    if duplicate:
+        encoded_query = f"{encoded_query}&{encoded_query}"
     return urllib.parse.urlunsplit((split.scheme, split.netloc, split.path, encoded_query, split.fragment))
 
 
@@ -493,6 +553,9 @@ class DouBaoDevice:
         bd_ticket_guard_from_sign_service: bool = False,
         pin_proxy: bool = False,
     ):
+        # DOUBAO_APP_PROFILE=16.3.0 时在此切换构建基线（而非模块导入时原地改全局），
+        # 使 build_common_params / build_common_headers / User-Agent 全部同步生效。
+        apply_app_profile()
         # bd-ticket-guard 材料取材开关：默认关闭。签名服当前无 App Attest 原生路径
         # （见 BdTicketGuardController 的 501 缺口契约），开启也只会拿到 available=false。
         self.bd_ticket_guard_from_sign_service = bd_ticket_guard_from_sign_service
@@ -1505,6 +1568,9 @@ class DouBaoDevice:
                 "doubao_os_version": self.os_version,
                 "doubao_update_version_code": V16_BUILD_META["update_version_code"],
             })
+        # 真机 16.3.0 新增的 3 个业务头（仅业务接口分支，日志接口真机同样不带）
+        if active_app_profile() == "16.3.0" and not (device_register or log_service):
+            headers.update(V16_3_EXTRA_HEADERS)
         return headers
 
     # 签名服返回的 bd-ticket-guard 材料字段 -> 设备文件字段（设备文件显式字段优先）
@@ -1980,7 +2046,13 @@ class DouBaoDevice:
                     final_params.pop(drop_key, None)
             if params:
                 final_params.update({k: "" if v is None else str(v) for k, v in params.items()})
-        full_url = build_url_with_params(url, final_params)
+        # 真机 16.3.0 在 TTNet 层把 47 个公共参数重复拼接 2 份（98 KV / 51 唯一键），
+        # 实测出现在 /chat/completion、/im/conversation/main、/im/chain/single、/dtrait/sinr。
+        _dup_query = active_app_profile() == "16.3.0" and any(
+            _p in url for _p in ("/chat/completion", "/im/conversation/main",
+                                 "/im/chain/single", "/dtrait/sinr")
+        )
+        full_url = build_url_with_params(url, final_params, duplicate=_dup_query)
 
         body_bytes = self._serialize_body(body, need_tc_encrypt)
 
@@ -2007,7 +2079,30 @@ class DouBaoDevice:
             if is_chat_completion and not logged_in:
                 # 游客态对齐 HAR #14 / #9 /chat/completion：Cookie 仅带 odin_tt（168B），
                 # 完整四件套（odin_tt; install_id; odin_tt_v2; ttreq）由 x-ss-cookie 承载。
-                if self.odin_tt:
+                if active_app_profile() == "16.3.0":
+                    # 真机 16.3.0（2026-12-30 Reqable id=541）游客态 /chat/completion 实发 6 条
+                    # cookie 头：odin_tt + odin_tt_v2 + install_id + ttreq +
+                    # passport_csrf_token + passport_csrf_token_default（后两者由 get_client_cert
+                    # 的 Set-Cookie 下发）。缺这两个 csrf 键是本地与真机的已知 Cookie 差异。
+                    cookie_parts = []
+                    for _k, _v in (
+                        ("odin_tt", self.odin_tt),
+                        ("odin_tt_v2", self.odin_tt_v2),
+                        ("install_id", self.install_id),
+                        ("ttreq", self.ttreq),
+                    ):
+                        if _v:
+                            cookie_parts.append(f"{_k}={_v}")
+                    _cookie_map = {}
+                    for _item in (self.cookie or "").split(";"):
+                        if "=" in _item:
+                            _ck, _cv = _item.split("=", 1)
+                            _cookie_map[_ck.strip()] = _cv.strip()
+                    for _k in ("passport_csrf_token", "passport_csrf_token_default"):
+                        if _cookie_map.get(_k):
+                            cookie_parts.append(f"{_k}={_cookie_map[_k]}")
+                    cookie_header = "; ".join(cookie_parts)
+                elif self.odin_tt:
                     cookie_header = f"odin_tt={self.odin_tt}"
             elif getattr(self, "xss_early_stage", False) and not logged_in:
                 # 早期阶段（HAR #141/#120/#114/#100）：Cookie 仅带 odin_tt_v2/install_id/ttreq，

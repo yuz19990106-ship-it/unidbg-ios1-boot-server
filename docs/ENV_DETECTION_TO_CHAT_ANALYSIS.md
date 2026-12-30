@@ -1869,3 +1869,21 @@ BDTuringDeviceHelper, BDTuringNoCaptchaService, BDTuringLiveDetect, BDTuringSlid
        - **路线 B（游客池）大幅简化**：真机冷启容器**根本不需要在手机上点首聊**，冷启完成等待 ~4 分钟即可直接交由本地 Unidbg 明文并发对话 24 小时；
        - **路线 A（纯本地冷注册）下一步唯一核心靶点**：不再排查业务接口或传输指纹，聚焦补齐本地 Unidbg 环境下 `mssdk /ri/report`（`4,546 B → ~5,200 B`）及冷启 `app_log` / `stats_collect` 相比真机的具体缺失字段（真机 `16,154 B` vs 本地 `11,195 B` 明文 `ByteBuffer` 逐字段对照与 11 项精确差异已整理在 `docs/MSSDK_PROTOBUF_ANALYSIS.md` 第 7 节）；
        - **路线 C（短信登录）**：完全不受游客冷启画像门控限制，仍为当前最稳定的零真机方案。
+
+### 6.8 2026-12-30 `/ri/report` 15 项字段拉平与 `16.3.0 + 代理` 4.5–11 分钟对照实测
+
+在 `GraceIpaEngine.java` 中对照真机 16.3.0 样本（`real163-03-ch0-mode0-len16154.bin`）完成全部 15 项 `/ri/report` 明文差异修复与单测覆盖（`DeviceTimingTest` 13/13 通过）：
+
+1. **修复项与体积核验（`UNIDBG_MS_FILL_MODE2=1 UNIDBG_MS_FILL_814=1`）**：
+   - 修复 `top.10`：`fc` 嵌套转义 JSON 匹配、撤回 `d20/d21` 与 `opps/cpps` 及 `libobjc` 反向补丁、`d26/d27` 对齐 `/sdi/get_token` `1.140/1.141` zigzag 解码值（兼容 `.0` 与科学计数法）、`tf_i` 与 `dyn_feature.2003/2004` 补全（`2002.dylibs/regionfns` 刻意保持 `!empty!` 不抄越狱库）、`s100..s102=-1/-1/1`、`s111="45"`、`a105` 当前秒；
+   - 修复 `top.8`：`SYS_getppid(39)` 返回 `1`（`8.8=2`）、移除 `8.13/8.73`、归一化 `8.69` 证书 Subject；并核实 `top.8` 剩余 `490 B` 差额全部来自测试机 Crane 容器环境变量（`8.47 +178B`）、TrollStore entitlement（`8.14 +124B / 8.70 +120B`）与路径双拼（`8.61 +96B`）；
+   - 修复 `top.4` / `top.6`：补齐 `4.15` 豆包官方 Apple Team ID（`b64-OTZMNzhINkxNSA==` = `96L78H6LMH`）、`6.3=zh-Hans-CN`、`6.6`（`kern.bootsessionuuid`）、`6.8=ARM64E`，并将 `6.18 / 6.2002` 改为按设备派生的 `CLOCK_UPTIME_RAW` 活跃时长（严格 `< d18/1000`）与非零微秒位；
+   - **最终落包体积**：`/ri/report` 明文由 `11,195 B` 提升至 **`13,969 B`**（扣除真机 `1,610 B` RootHide 越狱库 + `490 B` Crane/TrollStore 痕迹后与真机 `16,154 B` 仅差 `~85 B`），线上压缩密文 POST 体积达 **`5,026 B`**（真机 `5,186 B`）。
+2. **三组纯本地全链路 + 延迟等待实测结果**：
+   - `1228581022733956`（`16.0.0` + 直连 + `4,994 B /ri/report` + `+270s` 重试）：`710022002`（报告 `reports/new-device-chain-20261230202910_483_7f81d3.json`）；
+   - `366563918647380`（`DOUBAO_APP_PROFILE=16.3.0` + `--proxy auto` 住宅代理 + `5,026 B /ri/report` + 完整 `alice/launch` / `app_log` / `stats_collect` / `dtrait/sinr` + `+270s` 重试）：`710022002`（报告 `reports/new-device-chain-20261230211449_402_dc5833.json`）；
+   - `2987799638233264`（`DOUBAO_APP_PROFILE=16.3.0` + `--proxy auto` + 首次 `5,026 B` 上报后延迟 **`+11 分钟`** 复测并再次完成 `5,842 B` 上报）：`710022002`（报告 `reports/new-device-chain-20261230211703_793_d8da96.json`）。
+3. **阶段性定案**：
+   - 至此已基本排除 `/ri/report` 明文 Protobuf 字段缺口、`/chat/completion` 头/加密体、Frontier `/ws/v2`、`16.3.0` 协议版本、代理出口 IP 以及 4.5–11 分钟等待窗口；
+   - 路线 A 剩余可能因素已收窄到更底层的非 `/ri/report` 信号（如本地 Unidbg 加载的是 `16.0.0` IPA 导致 `4.7=16.0.0/4.24=16000047` 与外层 `16.3.0` 不一致、冷启 `app_log` / `stats_collect` Sword 采集体、或 `x-argus`/`x-ladon`/`x-gorgon` 原生环境标记）；
+   - **生产落地推荐**：当前优先采用已 100% 实证跑通的 **路线 B（真机新容器 0 首聊挂机 ~4 分钟 → 交由本地 Unidbg 并发跑 24 小时）** 或 **路线 C（短信登录）**。

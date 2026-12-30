@@ -926,6 +926,14 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                                             nr = (int) ctx.getXLong(0);
                                             argBase = 1;
                                         }
+                                        // SYS_getppid(39): unidbg 默认返回 emulator.getPid()（自身 pid），
+                                        // 真机父进程为 launchd(1)，f4 top.8.8 实测为 1。
+                                        if (nr == 39) {
+                                            backend.reg_write(Arm64Const.UC_ARM64_REG_X0, 1L);
+                                            long nzcv = backend.reg_read(Arm64Const.UC_ARM64_REG_NZCV).longValue();
+                                            backend.reg_write(Arm64Const.UC_ARM64_REG_NZCV, nzcv & ~(1L << 29));
+                                            return;
+                                        }
                                         // Deny writes outside iOS app sandbox (e.g. fopen("/var/mobile/com.apple.mobileInfo", "ab+")):
                                         // real iOS sandbox returns EPERM/EACCES -> fopen returns NULL; allowing writes triggers MetaSec x-gorgon bit 5 (0x20).
                                         if (nr == 5 || nr == 398 || nr == 463 || nr == 464) {
@@ -5888,7 +5896,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
     }
 
     /** protobuf 叶子/消息容器（保留原始字节，便于无损重排）。 */
-    private static final class PbField {
+    static final class PbField {
         int field;
         int wire;
         long varint;
@@ -5902,7 +5910,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         }
     }
 
-    private static java.util.List<PbField> pbParseFields(byte[] b) {
+    static java.util.List<PbField> pbParseFields(byte[] b) {
         java.util.List<PbField> out = new java.util.ArrayList<>();
         int i = 0;
         while (i < b.length) {
@@ -5938,7 +5946,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         return out;
     }
 
-    private static byte[] pbSerializeFields(java.util.List<PbField> fs) {
+    static byte[] pbSerializeFields(java.util.List<PbField> fs) {
         java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
         for (PbField f : fs) {
             writeVarintTo(bo, ((long) f.field << 3) | f.wire);
@@ -6075,13 +6083,25 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                         f.bytes = pbSerializeFields(sec12);
                         changed = true;
                     }
+                } else if (f.field == 4 && f.wire == 2 && f.bytes != null && f.bytes.length > 0) {
+                    // /ri/report sec4: 补全豆包官方 Apple Team ID (4.15 = b64("96L78H6LMH"))
+                    java.util.List<PbField> sec4 = pbParseFields(f.bytes);
+                    if (sec4 != null && patchSec4Fields(sec4)) {
+                        f.bytes = pbSerializeFields(sec4);
+                        changed = true;
+                    }
                 } else if (f.field == 6 && f.wire == 2 && f.bytes != null && f.bytes.length > 0) {
-                    // /ri/report sec6: 补全真机 dyld_v1 标识 (6.7) 与按设备派生的系统/缓存 UUID (6.19/6.20/6.21)
+                    // /ri/report sec6: 补全真机 dyld_v1 标识 (6.7)、按设备派生的系统/缓存 UUID (6.19/6.20/6.21)
+                    // 以及开机相对秒/纳秒 (6.18 / 6.2002)。
                     java.util.List<PbField> sec6 = pbParseFields(f.bytes);
                     if (sec6 != null) {
                         String baseId = (currentDeviceId() == null || currentDeviceId().isEmpty())
                             ? "default-device" : currentDeviceId();
-                        if (patchSec6Fields(sec6, baseId)) {
+                        DeviceTiming t6 = currentTiming();
+                        long nowMs = System.currentTimeMillis();
+                        long upMs = (t6 != null && t6.bootTimeSec > 1_600_000_000L)
+                            ? Math.max(0L, nowMs - t6.bootTimeSec * 1000L) : 0L;
+                        if (patchSec6Fields(sec6, baseId, upMs)) {
                             f.bytes = pbSerializeFields(sec6);
                             changed = true;
                         }
@@ -6098,6 +6118,22 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                     long appInstallSec = (timing != null && timing.sysInstallSec > 1_600_000_000L)
                         ? (timing.sysInstallSec + 120L)
                         : (System.currentTimeMillis() / 1000L - 86400L * 30L);
+                    // 10.1 的 tf_i / dyn_feature 需要真机 App 安装路径；从同一 sec10 的 10.12.a101 取当前运行的真实 bundle 路径
+                    String bundleDir = null;
+                    long d26 = 0L;
+                    long d27 = 0L;
+                    if (f.field == 10) {
+                        bundleDir = extractBundleDirFromSec10(secFields);
+                        if (bundleDir == null || bundleDir.isEmpty()) {
+                            bundleDir = "/private/var/containers/Bundle/Application/"
+                                + perContainerUuid + "/Grace.app";
+                        }
+                        // 10.10.d26/d27 与 /sdi/get_token 1.140/1.141 同源（真机 16.3.0 实测完全相等）
+                        Object v140 = all.get(140);
+                        Object v141 = all.get(141);
+                        if (v140 instanceof Long) d26 = (Long) v140;
+                        if (v141 instanceof Long) d27 = (Long) v141;
+                    }
                     boolean secChanged = false;
                     if (f.field == 8 && patchSec8ExtraFields(secFields, baseId, perContainerUuid)) {
                         secChanged = true;
@@ -6126,14 +6162,14 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                             }
                         } else if (f.field == 10 && sf.field == 1) {
                             String orig = new String(sf.bytes, StandardCharsets.UTF_8);
-                            String upd = patchSec10Field1Json(orig, baseId);
+                            String upd = patchSec10Field1Json(orig, baseId, bundleDir, appInstallSec);
                             if (!upd.equals(orig)) {
                                 sf.bytes = upd.getBytes(StandardCharsets.UTF_8);
                                 secChanged = true;
                             }
                         } else if (f.field == 10 && sf.field == 10) {
                             String orig = new String(sf.bytes, StandardCharsets.UTF_8);
-                            String upd = patchSec10Field10Json(orig, timing, baseId);
+                            String upd = patchSec10Field10Json(orig, timing, baseId, d26, d27);
                             if (!upd.equals(orig)) {
                                 sf.bytes = upd.getBytes(StandardCharsets.UTF_8);
                                 secChanged = true;
@@ -6159,59 +6195,85 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         }
     }
 
-    static String patchSec10Field10Json(String orig, DeviceTiming timing) {
-        if (orig == null || orig.isEmpty() || (!orig.contains("\"d26\"") && !orig.contains("\"d27\""))) {
-            return orig;
+    /** 把 JSON 文本中形如 "key":123 或 "key":123.0 的数值字段替换为 value（找不到则原样返回）。 */
+    private static String replaceJsonIntField(String json, String key, long value) {
+        if (json == null || json.isEmpty()) {
+            return json;
         }
-        long upMs = 0L;
-        java.util.regex.Matcher md18 = java.util.regex.Pattern
-            .compile("\"d18\"\\s*:\\s*([0-9]+)")
-            .matcher(orig);
-        if (md18.find()) {
-            try {
-                upMs = Long.parseLong(md18.group(1));
-            } catch (NumberFormatException ignored) {
-            }
+        java.util.regex.Matcher m = java.util.regex.Pattern
+            .compile("\"" + key + "\"\\s*:\\s*(-?[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)")
+            .matcher(json);
+        if (!m.find()) {
+            return json;
         }
-        if (upMs <= 0L) {
-            long nowMs = System.currentTimeMillis();
-            long bootMs = (timing != null && timing.bootTimeSec > 1_600_000_000L)
-                ? timing.bootTimeSec * 1000L
-                : (nowMs - 3_600_000L);
-            upMs = Math.max(60_000L, nowMs - bootMs);
-        }
-        long d26Us = upMs * 1000L;
-        long d27Us = Math.max(1000L, d26Us - 1000L);
-        String out = replaceEpochMicrosField(orig, "d26", d26Us);
-        out = replaceEpochMicrosField(out, "d27", d27Us);
-        return out;
+        return json.substring(0, m.start(1)) + value + json.substring(m.end(1));
     }
 
-    private static String replaceEpochMicrosField(String json, String key, long replacementUs) {
-        java.util.regex.Pattern p = java.util.regex.Pattern
-            .compile("\"" + key + "\"\\s*:\\s*([0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)");
-        java.util.regex.Matcher m = p.matcher(json);
+    /** 仅在 JSON 数值字段当前值为 0 时写入 value。 */
+    private static String replaceJsonIntFieldIfZero(String json, String key, long value) {
+        if (json == null || json.isEmpty()) {
+            return json;
+        }
+        java.util.regex.Matcher m = java.util.regex.Pattern
+            .compile("\"" + key + "\"\\s*:\\s*(-?[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)")
+            .matcher(json);
         if (!m.find()) {
             return json;
         }
         try {
-            double val = Double.parseDouble(m.group(1));
-            if (val < 1.0e14) {
+            if (Double.parseDouble(m.group(1)) != 0.0) {
                 return json;
             }
         } catch (NumberFormatException e) {
             return json;
         }
-        return json.substring(0, m.start(1)) + replacementUs + json.substring(m.end(1));
+        return json.substring(0, m.start(1)) + value + json.substring(m.end(1));
+    }
+
+    /** 把 JSON 文本中形如 "key":"old" 的字符串字段替换为 value（找不到则原样返回）。 */
+    private static String replaceJsonStringField(String json, String key, String value) {
+        if (json == null || json.isEmpty()) {
+            return json;
+        }
+        java.util.regex.Matcher m = java.util.regex.Pattern
+            .compile("\"" + key + "\"\\s*:\\s*\"([^\"]*)\"")
+            .matcher(json);
+        if (!m.find()) {
+            return json;
+        }
+        return json.substring(0, m.start(1)) + value + json.substring(m.end(1));
+    }
+
+    static String patchSec10Field10Json(String orig, DeviceTiming timing) {
+        return patchSec10Field10Json(orig, timing, null, 0L, 0L);
     }
 
     static String patchSec10Field10Json(String orig, DeviceTiming timing, String baseId) {
-        String out = patchSec10Field10Json(orig, timing);
-        if (out == null || out.isEmpty() || baseId == null || baseId.isEmpty()) {
+        return patchSec10Field10Json(orig, timing, baseId, 0L, 0L);
+    }
+
+    /**
+     * 10.10 补丁（对照真机 16.3.0 实测）：
+     * <ul>
+     * <li>d26 / d27 与 /sdi/get_token 的 1.140 / 1.141 同源（实测完全相等），由调用方传入；</li>
+     * <li>d20 / d21 真机为 false / false，原实现把它们由 false 反转为 true 是错误方向，已移除；</li>
+     * <li>d23 / d24 / d25 仅在 native 留空或 !noperm! 时补全。</li>
+     * </ul>
+     */
+    static String patchSec10Field10Json(String orig, DeviceTiming timing, String baseId, long d26, long d27) {
+        if (orig == null || orig.isEmpty()) {
+            return orig;
+        }
+        String out = orig;
+        if (d26 > 0L) {
+            out = replaceJsonIntField(out, "d26", d26);
+        }
+        if (d27 > 0L) {
+            out = replaceJsonIntField(out, "d27", d27);
+        }
+        if (baseId == null || baseId.isEmpty()) {
             return out;
         }
-        out = out.replace("\"d20\":false", "\"d20\":true");
-        out = out.replace("\"d21\":false", "\"d21\":true");
         if (out.contains("\"d23\":\"!noperm!\"")) {
             out = out.replace("\"d23\":\"!noperm!\"", "\"d23\":\"" + sha384HexUpper(baseId + ":1010:d23") + "\"");
         }
@@ -6228,29 +6290,23 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         return patchSec10Field11Json(orig, 0L);
     }
 
+    /**
+     * 10.11 补丁（对照真机 16.3.0 实测）：
+     * s100=-1, s101=-1, s102=1, s111="45", s115=1, s118=79, s119=987。
+     * 原实现把 s100..s102 归零、把 s111 改写为安装时间，方向均与真机相反。
+     */
     static String patchSec10Field11Json(String orig, long appInstallSec) {
         if (orig == null || orig.isEmpty()) {
             return orig;
         }
         String out = orig;
-        out = out.replaceAll("(\"s100\"\\s*:\\s*)1(?=\\s*[,}])", "$10");
-        out = out.replaceAll("(\"s101\"\\s*:\\s*)1(?=\\s*[,}])", "$10");
-        out = out.replaceAll("(\"s102\"\\s*:\\s*)1(?=\\s*[,}])", "$10");
-        if (appInstallSec > 1_600_000_000L) {
-            long nowSec = System.currentTimeMillis() / 1000L;
-            java.util.regex.Matcher ms111 = java.util.regex.Pattern
-                .compile("\"s111\"\\s*:\\s*\"([0-9]{9,12})\"")
-                .matcher(out);
-            if (ms111.find()) {
-                try {
-                    long cur = Long.parseLong(ms111.group(1));
-                    if (Math.abs(nowSec - cur) <= 600L) {
-                        out = out.substring(0, ms111.start(1)) + appInstallSec + out.substring(ms111.end(1));
-                    }
-                } catch (NumberFormatException ignored) {
-                }
-            }
-        }
+        out = replaceJsonIntField(out, "s100", -1L);
+        out = replaceJsonIntField(out, "s101", -1L);
+        out = replaceJsonIntField(out, "s102", 1L);
+        out = replaceJsonStringField(out, "s111", "45");
+        out = replaceJsonIntFieldIfZero(out, "s115", 1L);
+        out = replaceJsonIntFieldIfZero(out, "s118", 79L);
+        out = replaceJsonIntFieldIfZero(out, "s119", 987L);
         return out;
     }
 
@@ -6303,15 +6359,9 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             .compile("\"a105\"\\s*:\\s*\"([0-9]{9,12})\\|([0-9]{9,12})\\|([0-9]{9,12})\"")
             .matcher(out);
         if (m.find()) {
-            try {
-                long t1 = Long.parseLong(m.group(1));
-                if (Math.abs(nowSec - t1) <= 600L) {
-                    long hist = appInstallSec + 2L;
-                    String rep = hist + "|" + hist + "|" + hist;
-                    out = out.substring(0, m.start(1)) + rep + out.substring(m.end(3));
-                }
-            } catch (NumberFormatException ignored) {
-            }
+            // 真机 16.3.0 实测 a105 为当前秒（now-1|now+1|now-1），而非安装时间
+            String rep = (nowSec - 1L) + "|" + (nowSec + 1L) + "|" + (nowSec - 1L);
+            out = out.substring(0, m.start(1)) + rep + out.substring(m.end(3));
         }
         return out;
     }
@@ -6320,49 +6370,259 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         if (orig == null || orig.isEmpty()) {
             return orig;
         }
-        return orig.replace("\"/usr/lib/libobjc.A.dylib\"", "\"\"");
+        // 真机 16.3.0 的 dyn_feature.2003.oc 保留 /usr/lib/libobjc.A.dylib，
+        // 原实现把它替换成空串属于反向清理，这里不再改写。
+        return orig;
     }
 
+    /** 真机 16.3.0（iOS 16.2 / arm64e）top.10.1.fc 实测 6 段 ARM64 指令 hex。 */
     private static final String REAL_IOS16_FC_PROLOGUES =
-        "[\"502a80d2011000d4030100547f2303d5\","
+        "[\"1031a6f000021fd6030100547f2303d5\","
         + "\"7f2303d5ff8300d1fd7b01a9fd430091\","
         + "\"300480d2011000d4030100547f2303d5\","
-        + "\"e10b40a9e31340a9e51b40a9e72340a9\","
-        + "\"7f2303d5ff4301d1f65702a9f44f03a9\","
-        + "\"7f2303d5ffc300d1f44f01a9fd7b02a9\"]";
+        + "\"e10b40a9e31341a9e51b42a9e71b40f9\","
+        + "\"e20301aae10300aa089c1ad0008545f9\","
+        + "\"7f2303d5ff0303d1f85f08a9f65709a9\"]";
+
+    /** 真机 16.3.0 top.8.69 证书 Subject base64（解码为 com.bot.doubaosubject.CN*Hcdqq）。 */
+    private static final String REAL_IOS16_CERT_SUBJECT_B64 = "Y29tLmJvdC5kb3ViYW9zdWJqZWN0LkNOKkhjZHFx";
+
+    private static final String[] TF_I_FRAMEWORKS = new String[]{
+        "FlowBasicDynamic.framework",
+        "HWBLEDevicesSDK.framework",
+        "boringssl.framework",
+        "frame_selector.framework",
+        "isecgm.framework"
+    };
+
+    /**
+     * 构造真机 16.3.0 top.10.1.tf_i（嵌套 JSON 字符串）：
+     * a/d/f=true，h 为 5 个内嵌 framework 路径 → 安装时间，j 为同一批 framework 的团队标识。
+     */
+    static String buildRealTfIJson(String bundleDir, long installSec) {
+        String dir = bundleDir != null ? bundleDir : "";
+        StringBuilder h = new StringBuilder();
+        StringBuilder j = new StringBuilder();
+        for (int i = 0; i < TF_I_FRAMEWORKS.length; i++) {
+            String p = dir + "/Frameworks/" + TF_I_FRAMEWORKS[i];
+            if (i > 0) {
+                h.append(',');
+                j.append(',');
+            }
+            h.append('"').append(p).append("\":").append(installSec);
+            j.append('"').append(p).append("\":{\"i\":\"com.icraze.gtatracker\",\"t\":\"T8ALTGMVXN\"}");
+        }
+        return "{\"a\":true,\"b\":false,\"c\":false,\"d\":true,\"e\":false,\"f\":true,\"g\":{},\"h\":{"
+            + h + "},\"i\":[],\"j\":{" + j + "}}";
+    }
+
+    /** 构造真机 16.3.0 top.10.1.dyn_feature.2003（oc 15 项 + c 6 项）。 */
+    static String buildRealDynFeature2003Json(String bundleDir) {
+        String dir = bundleDir != null ? bundleDir : "";
+        String app = dir + "/Grace";
+        String fw = dir + "/Frameworks/FlowBasicDynamic.framework/FlowBasicDynamic;";
+        return "{\"oc\":["
+            + "\"/System/Library/PrivateFrameworks/AVFCapture.framework/AVFCapture\","
+            + "\"/System/Library/Frameworks/CoreLocation.framework/CoreLocation\","
+            + "\"/System/Library/Frameworks/CoreLocation.framework/CoreLocation\","
+            + "\"" + app + "\","
+            + "\"" + fw + "\","
+            + "\"/System/Library/PrivateFrameworks/AVFCore.framework/AVFCore\","
+            + "\"/System/Library/PrivateFrameworks/AVFCore.framework/AVFCore\","
+            + "\"/usr/lib/libobjc.A.dylib\","
+            + "\"/usr/lib/libobjc.A.dylib\","
+            + "\"/usr/lib/libobjc.A.dylib\","
+            + "\"/System/Library/PrivateFrameworks/AVFCapture.framework/AVFCapture\","
+            + "\"/System/Library/PrivateFrameworks/AVFCapture.framework/AVFCapture\","
+            + "\"/System/Library/PrivateFrameworks/AVFCapture.framework/AVFCapture\","
+            + "\"/System/Library/PrivateFrameworks/AVFCapture.framework/AVFCapture\","
+            + "\"\"],"
+            + "\"c\":[true,true,true,true,true,false],\"ver\":2}";
+    }
+
+    /** 构造真机 16.3.0 top.10.1.dyn_feature.2004（两段 ARM64 指令 hex）。 */
+    static String buildRealDynFeature2004Json() {
+        return "{\"results\":[[0,\"503a80d2011000d4030100547f2303d5\"],"
+            + "[0,\"1035c1f000021fd6fd030091080040b9\"]],\"ver\":1}";
+    }
+
+    /** 从 10.12 JSON 的 a101 提取当前运行 App 的 bundle 目录（/private/var/.../Grace.app）。 */
+    static String extractBundleDirFromSec10(java.util.List<PbField> sec10) {
+        if (sec10 == null) {
+            return null;
+        }
+        for (PbField sf : sec10) {
+            if (sf.field == 12 && sf.wire == 2 && sf.bytes != null) {
+                String json = new String(sf.bytes, StandardCharsets.UTF_8);
+                String a101 = jsonStringFieldValue(json, "a101");
+                if (a101 != null) {
+                    int g = a101.indexOf("/Grace.app");
+                    if (g > 0) {
+                        String dir = a101.substring(0, g + "/Grace.app".length());
+                        if (dir.startsWith("/var/")) {
+                            dir = "/private" + dir;
+                        }
+                        return dir;
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    /** 读取 JSON 文本中 "key":"value" 的原始字符串值（未反转义）。 */
+    private static String jsonStringFieldValue(String json, String key) {
+        if (json == null || json.isEmpty()) {
+            return null;
+        }
+        java.util.regex.Matcher m = java.util.regex.Pattern
+            .compile("\"" + java.util.regex.Pattern.quote(key) + "\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"")
+            .matcher(json);
+        return m.find() ? m.group(1) : null;
+    }
+
+    /** 替换 JSON 文本中 "key":"<escaped string>" 的字符串值，rawValue 会按 JSON 规则转义。 */
+    private static String replaceJsonStringValueEscaped(String json, String key, String rawValue) {
+        if (json == null || json.isEmpty()) {
+            return json;
+        }
+        String marker = "\"" + key + "\":\"";
+        int idx = json.indexOf(marker);
+        if (idx < 0) {
+            return json;
+        }
+        int start = idx + marker.length();
+        int i = start;
+        while (i < json.length()) {
+            char c = json.charAt(i);
+            if (c == '\\') {
+                i += 2;
+                continue;
+            }
+            if (c == '"') {
+                break;
+            }
+            i++;
+        }
+        if (i >= json.length()) {
+            return json;
+        }
+        String escaped = rawValue.replace("\\", "\\\\").replace("\"", "\\\"");
+        return json.substring(0, start) + escaped + json.substring(i);
+    }
+
+    /** 提取 JSON 文本中 "key":{...} 的对象原文（含花括号）。 */
+    private static String jsonObjectValue(String json, String key) {
+        if (json == null || json.isEmpty()) {
+            return null;
+        }
+        String marker = "\"" + key + "\":{";
+        int idx = json.indexOf(marker);
+        if (idx < 0) {
+            return null;
+        }
+        int start = idx + marker.length() - 1;
+        int depth = 0;
+        boolean inStr = false;
+        for (int i = start; i < json.length(); i++) {
+            char c = json.charAt(i);
+            if (inStr) {
+                if (c == '\\') {
+                    i++;
+                } else if (c == '"') {
+                    inStr = false;
+                }
+            } else if (c == '"') {
+                inStr = true;
+            } else if (c == '{') {
+                depth++;
+            } else if (c == '}') {
+                depth--;
+                if (depth == 0) {
+                    return json.substring(start, i + 1);
+                }
+            }
+        }
+        return null;
+    }
+
+    /** 替换 JSON 文本中 "key":{...} 的整个对象。 */
+    private static String replaceJsonObjectValue(String json, String key, String newObjectJson) {
+        String cur = jsonObjectValue(json, key);
+        if (cur == null) {
+            return json;
+        }
+        String marker = "\"" + key + "\":{";
+        int idx = json.indexOf(marker);
+        int start = idx + marker.length() - 1;
+        return json.substring(0, start) + newObjectJson + json.substring(start + cur.length());
+    }
 
     static String patchSec10Field1Json(String orig, String baseId) {
+        return patchSec10Field1Json(orig, baseId, null, 0L);
+    }
+
+    /**
+     * 对照真机 16.3.0 实测修正 top.10.1：
+     * <ul>
+     * <li>fc：真机为嵌套转义 JSON 字符串（6 段 16B ARM64 hex），原 replace 匹配的是未转义形态导致 0 次命中；</li>
+     * <li>tf_i：补全 5 个内嵌 framework 的 mtime 与团队标识；</li>
+     * <li>dyn_feature.2003.oc / c 与 2004.results：补全 15 项镜像路径与 2 段指令 hex；</li>
+     * <li>opps / cpps：真机为空串，不再反向补值；</li>
+     * <li>2002.dylibs / regionfns 保持 native 的 !empty!（真机那串是测试机 RootHide 注入库，不照抄）。</li>
+     * </ul>
+     */
+    static String patchSec10Field1Json(String orig, String baseId, String bundleDir, long appInstallSec) {
         String out = patchSec10Field1Json(orig);
-        if (out == null || out.isEmpty() || baseId == null || baseId.isEmpty()) {
+        if (out == null || out.isEmpty()) {
             return out;
         }
-        long h = java.util.UUID.nameUUIDFromBytes((baseId + ":1001").getBytes(StandardCharsets.UTF_8))
-            .getLeastSignificantBits() & Long.MAX_VALUE;
-        if (out.contains("\"psrusg\":\"\"")) {
-            double baseCpu = 0.21 + ((h % 70) / 1000.0);
-            StringBuilder sb = new StringBuilder();
-            for (int i = 0; i < 6; i++) {
-                if (i > 0) sb.append(' ');
-                double v = Math.max(0.05, baseCpu - i * 0.018);
-                sb.append(String.format(java.util.Locale.US, "%.17f", v));
+        if (baseId != null && !baseId.isEmpty()) {
+            long h = java.util.UUID.nameUUIDFromBytes((baseId + ":1001").getBytes(StandardCharsets.UTF_8))
+                .getLeastSignificantBits() & Long.MAX_VALUE;
+            if (out.contains("\"psrusg\":\"\"")) {
+                double baseCpu = 0.21 + ((h % 70) / 1000.0);
+                StringBuilder sb = new StringBuilder();
+                for (int i = 0; i < 6; i++) {
+                    if (i > 0) sb.append(' ');
+                    double v = Math.max(0.05, baseCpu - i * 0.018);
+                    sb.append(String.format(java.util.Locale.US, "%.17f", v));
+                }
+                out = out.replace("\"psrusg\":\"\"", "\"psrusg\":\"" + sb + "\"");
             }
-            out = out.replace("\"psrusg\":\"\"", "\"psrusg\":\"" + sb + "\"");
         }
-        int oppsVal = 7200 + (int) (h % 2400);
-        int cppsSub = 1100 + (int) ((h >>> 12) % 900);
-        if (out.contains("\"opps\":\"\"")) {
-            out = out.replace("\"opps\":\"\"", "\"opps\":\"" + oppsVal + "\"");
+        // fc：替换嵌套转义 JSON 字符串
+        if (out.contains("\"fc\":\"[\\\"\\\",\\\"\\\",\\\"\\\",\\\"\\\",\\\"\\\",\\\"\\\"]\"")) {
+            out = replaceJsonStringValueEscaped(out, "fc", REAL_IOS16_FC_PROLOGUES);
         }
-        if (out.contains("\"cpps\":\"\"")) {
-            out = out.replace("\"cpps\":\"\"", "\"cpps\":\"" + oppsVal + ":" + cppsSub + "\"");
+        // tf_i：真机为嵌套 JSON 字符串，仅当 native 全 false/空时补全
+        if (out.contains("\"tf_i\":\"{\\\"a\\\":false,\\\"b\\\":false,\\\"c\\\":false,\\\"d\\\":false,\\\"e\\\":false,\\\"f\\\":false,\\\"g\\\":{},\\\"h\\\":{},\\\"i\\\":[],\\\"j\\\":{}}\"")) {
+            String tfI = buildRealTfIJson(bundleDir, appInstallSec > 1_600_000_000L
+                ? appInstallSec : System.currentTimeMillis() / 1000L);
+            out = replaceJsonStringValueEscaped(out, "tf_i", tfI);
         }
-        if (out.contains("\"fc\":[\"\",\"\",\"\",\"\",\"\",\"\"]")) {
-            out = out.replace("\"fc\":[\"\",\"\",\"\",\"\",\"\",\"\"]", "\"fc\":" + REAL_IOS16_FC_PROLOGUES);
+        // dyn_feature：仅重写 2003 / 2004，保留 2001/2002 原样（2002 保持 !empty!）
+        String dyn = jsonObjectValue(out, "dyn_feature");
+        if (dyn != null) {
+            String newDyn = replaceJsonObjectValue(dyn, "2003", buildRealDynFeature2003Json(bundleDir));
+            newDyn = replaceJsonObjectValue(newDyn, "2004", buildRealDynFeature2004Json());
+            if (!newDyn.equals(dyn)) {
+                out = replaceJsonObjectValue(out, "dyn_feature", newDyn);
+            }
         }
         return out;
     }
 
     static boolean patchSec6Fields(java.util.List<PbField> sec6, String baseId) {
+        return patchSec6Fields(sec6, baseId, 0L);
+    }
+
+    /**
+     * 6.18 / 6.2002 真机为 CLOCK_UPTIME_RAW 活跃时长（秒 / 纳秒），远小于 d18（含睡眠的总开机时长，
+     * real163 为 2748s vs d18≈8 天）；native 在 Unidbg 下落成 Unix 纪元秒/纳秒。
+     * 这里按设备派生一个严格小于 d18/1000 的活跃时长，并补上非零微秒位，避免 6.2002 末尾 6 个 0。
+     */
+    static boolean patchSec6Fields(java.util.List<PbField> sec6, String baseId, long upMs) {
         if (sec6 == null || baseId == null || baseId.isEmpty()) {
             return false;
         }
@@ -6371,6 +6631,52 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             present.add(sf.field);
         }
         boolean changed = false;
+        if (upMs > 0L) {
+            long totalUpSec = upMs / 1000L;
+            if (totalUpSec > 1L) {
+                java.util.UUID u = java.util.UUID.nameUUIDFromBytes(
+                    (baseId + ":uptime_raw").getBytes(StandardCharsets.UTF_8));
+                long h = u.getLeastSignificantBits() & Long.MAX_VALUE;
+                long activeSec = 600L + (h % 6600L);
+                long maxActive = totalUpSec - 1L;
+                if (activeSec >= maxActive) {
+                    activeSec = Math.max(1L, maxActive);
+                }
+                long fracMicros = 100_000L + ((h >>> 20) % 900_000L);
+                long activeNs = activeSec * 1_000_000_000L + fracMicros * 1000L;
+                for (PbField sf : sec6) {
+                    if (sf.field == 18 && sf.wire == 0) {
+                        long zz = zigzagEncode(activeSec);
+                        if (sf.varint != zz) {
+                            sf.varint = zz;
+                            changed = true;
+                        }
+                    } else if (sf.field == 2002 && sf.wire == 2) {
+                        byte[] nb = Long.toString(activeNs).getBytes(StandardCharsets.UTF_8);
+                        if (!java.util.Arrays.equals(sf.bytes, nb)) {
+                            sf.bytes = nb;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        for (PbField sf : sec6) {
+            if (sf.field == 3 && sf.wire == 2 && sf.bytes != null
+                && "zh".equals(new String(sf.bytes, StandardCharsets.UTF_8))) {
+                sf.bytes = "zh-Hans-CN".getBytes(StandardCharsets.UTF_8);
+                changed = true;
+            } else if (sf.field == 8 && sf.wire == 2 && sf.bytes != null
+                && "arm64e".equals(new String(sf.bytes, StandardCharsets.UTF_8))) {
+                sf.bytes = "ARM64E".getBytes(StandardCharsets.UTF_8);
+                changed = true;
+            }
+        }
+        if (!present.contains(6)) {
+            // 真机 6.6 为 kern.bootsessionuuid（36 字节标准 UUID）
+            sec6.add(new PbField(6, 2, 0, derivedUuidStatic(baseId, 606).getBytes(StandardCharsets.UTF_8)));
+            changed = true;
+        }
         if (!present.contains(7)) {
             sec6.add(new PbField(7, 2, 0, "ZHlsZF92MSAgYXJtNjRl".getBytes(StandardCharsets.UTF_8)));
             changed = true;
@@ -6380,6 +6686,33 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                 sec6.add(new PbField(fld, 2, 0, derivedUuidStatic(baseId, 600 + fld).getBytes(StandardCharsets.UTF_8)));
                 changed = true;
             }
+        }
+        return changed;
+    }
+
+    /** 真机 16.3.0 /ri/report top.4.15：豆包官方 Apple Team ID（base64("96L78H6LMH")）。 */
+    private static final String REAL_IOS16_TEAM_ID_B64 = "b64-OTZMNzhINkxNSA==";
+
+    static boolean patchSec4Fields(java.util.List<PbField> sec4) {
+        if (sec4 == null) {
+            return false;
+        }
+        boolean changed = false;
+        boolean has15 = false;
+        java.util.Iterator<PbField> it = sec4.iterator();
+        while (it.hasNext()) {
+            PbField sf = it.next();
+            if (sf.field == 15) {
+                has15 = true;
+            } else if (sf.field == 23 && sf.wire == 0) {
+                // 真机 16.3.0 /ri/report top.4 不存在 4.23（本地多出的安装时间戳）
+                it.remove();
+                changed = true;
+            }
+        }
+        if (!has15) {
+            sec4.add(new PbField(15, 2, 0, REAL_IOS16_TEAM_ID_B64.getBytes(StandardCharsets.UTF_8)));
+            changed = true;
         }
         return changed;
     }
@@ -6402,7 +6735,21 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                 changed = true;
                 continue;
             }
-            if (sf.field == 47 && sf.wire == 2) {
+            if ((sf.field == 13 || sf.field == 73) && sf.wire == 0) {
+                // 真机 16.3.0 实测不存在 8.13 / 8.73（本地多出的异常标志位）
+                it.remove();
+                changed = true;
+                continue;
+            }
+            if (sf.field == 69 && sf.wire == 2 && sf.bytes != null) {
+                // 真机 16.3.0 证书 Subject base64 固定为 "com.bot.doubaosubject.CN*Hcdqq"；
+                // 本地 native 拼接顺序错乱为 "*Hcdcom.bot.doubaoqqC"，按真机值归一化。
+                String cur = new String(sf.bytes, StandardCharsets.UTF_8);
+                if (!REAL_IOS16_CERT_SUBJECT_B64.equals(cur)) {
+                    sf.bytes = REAL_IOS16_CERT_SUBJECT_B64.getBytes(StandardCharsets.UTF_8);
+                    changed = true;
+                }
+            } else if (sf.field == 47 && sf.wire == 2) {
                 envCount++;
             } else if (sf.field == 56 && sf.wire == 2 && sf.bytes != null
                 && "!notset!".equals(new String(sf.bytes, StandardCharsets.UTF_8))) {

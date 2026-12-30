@@ -164,22 +164,36 @@ class DeviceTimingTest {
     }
 
     @Test
-    void sec10PatchNormalizesD26D27AndS100ToS102() throws Exception {
-        String s10 = "{\"d14\":1797988212,\"d18\":449331550,\"d26\":1.798437537204e+15,\"d27\":1.798437537203e+15,\"d28\":\"no_switch\"}";
-        String fixed10 = GraceIpaEngine.patchSec10Field10Json(s10, null);
-        assertTrue(fixed10.contains("\"d26\":449331550000"), "d26 应由 epoch 微秒对齐为 d18 同源相对微秒: " + fixed10);
-        assertTrue(fixed10.contains("\"d27\":449331549000"), "d27 应由 epoch 微秒对齐为 d26-1000us: " + fixed10);
-        assertFalse(fixed10.contains("e+15"), "不应再残留 epoch 科学计数法微秒: " + fixed10);
+    void sec10PatchAlignsD26D27WithGetTokenAndKeepsRealS100ToS102() throws Exception {
+        // 真机 16.3.0：d26/d27 与 /sdi/get_token 1.140/1.141 同源（实测 83671304 / 48546387）
+        String s10 = "{\"d14\":1797988212,\"d18\":691597356,\"d26\":302255165000,\"d27\":302255164000,\"d28\":\"no_switch\"}";
+        String fixed10 = GraceIpaEngine.patchSec10Field10Json(s10, null, "dev-test-123", 83671304L, 48546387L);
+        assertTrue(fixed10.contains("\"d26\":83671304"), "d26 应与 1.140 同源: " + fixed10);
+        assertTrue(fixed10.contains("\"d27\":48546387"), "d27 应与 1.141 同源: " + fixed10);
 
-        String alreadyRelative = "{\"d18\":449331550,\"d26\":449331550123,\"d27\":449331549123}";
-        assertEquals(alreadyRelative, GraceIpaEngine.patchSec10Field10Json(alreadyRelative, null),
-            "已是相对微秒的 d26/d27 不应被改写");
+        // 本地 native 原文 d26/d27 可能带 .0 小数或科学计数法（epoch 微秒），替换后不应残留
+        String s10dec = "{\"d18\":691597356,\"d26\":1798628782812000.0,\"d27\":1798628782811000.0}";
+        String fixed10dec = GraceIpaEngine.patchSec10Field10Json(s10dec, null, "dev-test-123", 83671304L, 48546387L);
+        assertTrue(fixed10dec.contains("\"d26\":83671304,"), fixed10dec);
+        assertTrue(fixed10dec.contains("\"d27\":48546387}"), fixed10dec);
+        assertFalse(fixed10dec.contains(".0"), "不应残留 .0 小数: " + fixed10dec);
 
-        String s11 = "{\"s0\":\"99745130\",\"s100\":1,\"s101\":1,\"s102\":1,\"s103\":0,\"s105\":0,\"s107\":\"6A61C5FC-0134-3F95-BA92-891DA4906538\"}";
+        String s10sci = "{\"d18\":691597356,\"d26\":1.798633210044e+15,\"d27\":1.798633210043e+15}";
+        String fixed10sci = GraceIpaEngine.patchSec10Field10Json(s10sci, null, "dev-test-123", 83671304L, 48546387L);
+        assertTrue(fixed10sci.contains("\"d26\":83671304,"), fixed10sci);
+        assertTrue(fixed10sci.contains("\"d27\":48546387}"), fixed10sci);
+        assertFalse(fixed10sci.contains("e+15"), "不应残留科学计数法后缀: " + fixed10sci);
+
+        String untouched = "{\"d18\":449331550,\"d26\":449331550123,\"d27\":449331549123}";
+        assertEquals(untouched, GraceIpaEngine.patchSec10Field10Json(untouched, null),
+            "未传 1.140/1.141 时不应改写 d26/d27");
+
+        // 真机 16.3.0 实测 s100=-1, s101=-1, s102=1, s111="45"
+        String s11 = "{\"s0\":\"99745130\",\"s100\":0,\"s101\":0,\"s102\":0,\"s103\":0,\"s105\":0,\"s107\":\"6A61C5FC-0134-3F95-BA92-891DA4906538\"}";
         String fixed11 = GraceIpaEngine.patchSec10Field11Json(s11);
-        assertTrue(fixed11.contains("\"s100\":0"), "s100 应归一化为 0: " + fixed11);
-        assertTrue(fixed11.contains("\"s101\":0"), "s101 应归一化为 0: " + fixed11);
-        assertTrue(fixed11.contains("\"s102\":0"), "s102 应归一化为 0: " + fixed11);
+        assertTrue(fixed11.contains("\"s100\":-1"), "s100 应为 -1: " + fixed11);
+        assertTrue(fixed11.contains("\"s101\":-1"), "s101 应为 -1: " + fixed11);
+        assertTrue(fixed11.contains("\"s102\":1"), "s102 应为 1: " + fixed11);
         assertTrue(fixed11.contains("\"s107\":\"6A61C5FC-0134-3F95-BA92-891DA4906538\""), "s107 不应受影响");
     }
 
@@ -197,30 +211,42 @@ class DeviceTimingTest {
 
         String s11 = "{\"s100\":1,\"s111\":\"" + nowSec + "\",\"s112\":0}";
         String fixed11 = GraceIpaEngine.patchSec10Field11Json(s11, histInstallSec);
-        assertTrue(fixed11.contains("\"s100\":0"), "s100 应归一化为 0");
-        assertTrue(fixed11.contains("\"s111\":\"" + histInstallSec + "\""), "s111 应由当前秒归一化为历史安装时间: " + fixed11);
+        assertTrue(fixed11.contains("\"s100\":-1"), "s100 应为 -1");
+        assertTrue(fixed11.contains("\"s111\":\"45\""), "s111 真机为 \"45\": " + fixed11);
 
         String s12 = "{\"a103\":\"1796297688|1796297688|1796297688\",\"a104\":\"1796297689|1796297689|1796297689\",\"a105\":\""
             + nowSec + "|" + nowSec + "|" + nowSec + "\"}";
         String fixed12 = GraceIpaEngine.patchSec10Field12Json(s12, histInstallSec);
         assertTrue(fixed12.contains("\"a103\":\"" + histInstallSec + "|" + histInstallSec + "|" + histInstallSec + "\""), fixed12);
-        assertTrue(fixed12.contains("\"a105\":\"" + (histInstallSec + 2L) + "|" + (histInstallSec + 2L) + "|" + (histInstallSec + 2L) + "\""), fixed12);
+        assertTrue(fixed12.contains("\"a105\":\"" + (nowSec - 1L) + "|" + (nowSec + 1L) + "|" + (nowSec - 1L) + "\""),
+            "a105 真机为当前秒: " + fixed12);
 
         String s101 = "{\"2003\":{\"oc\":[\"\",\"/usr/lib/libobjc.A.dylib\",\"\"]}}";
         String fixed101 = GraceIpaEngine.patchSec10Field1Json(s101);
-        assertFalse(fixed101.contains("/usr/lib/libobjc.A.dylib"), "不应暴露 unidbg override libobjc 路径: " + fixed101);
+        assertTrue(fixed101.contains("/usr/lib/libobjc.A.dylib"), "真机 oc 保留 libobjc 路径: " + fixed101);
 
-        String s101Full = "{\"psrusg\":\"\",\"opps\":\"\",\"cpps\":\"\",\"fc\":[\"\",\"\",\"\",\"\",\"\",\"\"]}";
-        String fixed101Full = GraceIpaEngine.patchSec10Field1Json(s101Full, "dev-test-123");
+        String s101Full = "{\"psrusg\":\"\",\"opps\":\"\",\"cpps\":\"\",\"fc\":\"[\\\"\\\",\\\"\\\",\\\"\\\",\\\"\\\",\\\"\\\",\\\"\\\"]\","
+            + "\"tf_i\":\"{\\\"a\\\":false,\\\"b\\\":false,\\\"c\\\":false,\\\"d\\\":false,\\\"e\\\":false,\\\"f\\\":false,\\\"g\\\":{},\\\"h\\\":{},\\\"i\\\":[],\\\"j\\\":{}}\","
+            + "\"dyn_feature\":{\"cfg_crc\":\"288b38e2\",\"2001\":{\"files\":[false,false],\"ver\":1},"
+            + "\"2002\":{\"dylibs\":\"!empty!\",\"regionfns\":\"!empty!\",\"ver\":1},"
+            + "\"2003\":{\"oc\":[\"\",\"\",\"\",\"\",\"\",\"\",\"\",\"\",\"\",\"\",\"\",\"\",\"\",\"\",\"\"],\"c\":[false,false,false,false,false,false],\"ver\":2},"
+            + "\"2004\":{\"results\":[[0,\"\"],[0,\"\"]] ,\"ver\":1}}}";
+        String fixed101Full = GraceIpaEngine.patchSec10Field1Json(s101Full, "dev-test-123",
+            "/private/var/containers/Bundle/Application/UUID/Grace.app", histInstallSec);
         assertFalse(fixed101Full.contains("\"psrusg\":\"\""), fixed101Full);
-        assertFalse(fixed101Full.contains("\"opps\":\"\""), fixed101Full);
-        assertFalse(fixed101Full.contains("\"cpps\":\"\""), fixed101Full);
-        assertTrue(fixed101Full.contains("502a80d2011000d4030100547f2303d5"), fixed101Full);
+        assertTrue(fixed101Full.contains("\"opps\":\"\""), "opps 真机为空串，不得反向补值: " + fixed101Full);
+        assertTrue(fixed101Full.contains("\"cpps\":\"\""), "cpps 真机为空串，不得反向补值: " + fixed101Full);
+        assertTrue(fixed101Full.contains("1031a6f000021fd6030100547f2303d5"), "fc 应替换为真机 6 段 hex: " + fixed101Full);
+        assertTrue(fixed101Full.contains("FlowBasicDynamic.framework"), fixed101Full);
+        assertTrue(fixed101Full.contains("\\\"a\\\":true"), "tf_i 应补全为真机形态: " + fixed101Full);
+        assertTrue(fixed101Full.contains("/usr/lib/libobjc.A.dylib"), "2003.oc 应包含 libobjc: " + fixed101Full);
+        assertTrue(fixed101Full.contains("503a80d2011000d4030100547f2303d5"), fixed101Full);
+        assertTrue(fixed101Full.contains("\"dylibs\":\"!empty!\""), "2002 保持 !empty!: " + fixed101Full);
 
         String s1010Full = "{\"d18\":449331550,\"d20\":false,\"d21\":false,\"d23\":\"!noperm!\",\"d24\":\"!noperm!\",\"d25\":\"\"}";
         String fixed1010Full = GraceIpaEngine.patchSec10Field10Json(s1010Full, null, "dev-test-123");
-        assertTrue(fixed1010Full.contains("\"d20\":true"), fixed1010Full);
-        assertTrue(fixed1010Full.contains("\"d21\":true"), fixed1010Full);
+        assertTrue(fixed1010Full.contains("\"d20\":false"), "d20 真机为 false，不得反转: " + fixed1010Full);
+        assertTrue(fixed1010Full.contains("\"d21\":false"), "d21 真机为 false，不得反转: " + fixed1010Full);
         assertFalse(fixed1010Full.contains("!noperm!"), fixed1010Full);
         assertFalse(fixed1010Full.contains("\"d25\":\"\""), fixed1010Full);
 
@@ -302,5 +328,97 @@ class DeviceTimingTest {
         assertFalse(GraceIpaEngine.shouldRunSeededMsWarmup(false, "/tmp/seed", "false"));
         assertTrue(GraceIpaEngine.shouldRunSeededMsWarmup(false, "/tmp/seed", null));
         assertTrue(GraceIpaEngine.shouldRunSeededMsWarmup(false, "/tmp/seed", "true"));
+    }
+
+    @Test
+    void sec6UptimeFieldsUseBootRelativeTimeAndSec8RemovesExtraFlags() {
+        // 真机 16.3.0：6.18 为 CLOCK_UPTIME_RAW 活跃秒（sint64 ZigZag），6.2002 为活跃纳秒字符串；
+        // 6.3=zh-Hans-CN, 6.6=kern.bootsessionuuid, 6.8=ARM64E
+        java.util.List<GraceIpaEngine.PbField> sec6 = new java.util.ArrayList<>();
+        sec6.add(new GraceIpaEngine.PbField(3, 2, 0, "zh".getBytes(StandardCharsets.UTF_8)));
+        sec6.add(new GraceIpaEngine.PbField(8, 2, 0, "arm64e".getBytes(StandardCharsets.UTF_8)));
+        sec6.add(new GraceIpaEngine.PbField(18, 0, 3597257574L, null)); // zigzag(Unix 纪元秒)
+        sec6.add(new GraceIpaEngine.PbField(2002, 2, 0,
+            "1798628787511000000".getBytes(StandardCharsets.UTF_8)));
+        assertTrue(GraceIpaEngine.patchSec6Fields(sec6, "dev-test-123", 691_597_356L)); // d18≈8 天
+        boolean found3 = false;
+        boolean found6 = false;
+        boolean found8 = false;
+        boolean found18 = false;
+        boolean found2002 = false;
+        long activeSec = -1L;
+        String activeNsStr = null;
+        for (GraceIpaEngine.PbField f : sec6) {
+            if (f.field == 3) {
+                found3 = true;
+                assertEquals("zh-Hans-CN", new String(f.bytes, StandardCharsets.UTF_8));
+            } else if (f.field == 6) {
+                found6 = true;
+                assertEquals(36, f.bytes.length, "6.6 应为 36 字节标准 UUID");
+            } else if (f.field == 8) {
+                found8 = true;
+                assertEquals("ARM64E", new String(f.bytes, StandardCharsets.UTF_8));
+            } else if (f.field == 18) {
+                found18 = true;
+                activeSec = f.varint >>> 1;
+            } else if (f.field == 2002) {
+                found2002 = true;
+                activeNsStr = new String(f.bytes, StandardCharsets.UTF_8);
+            }
+        }
+        assertTrue(found3 && found6 && found8 && found18 && found2002);
+        assertTrue(activeSec > 0L && activeSec < 691_597L, "6.18 应严格小于 d18/1000: " + activeSec);
+        assertNotNull(activeNsStr);
+        assertFalse(activeNsStr.endsWith("000000"), "6.2002 末尾不应为 6 个 0: " + activeNsStr);
+        assertEquals(activeSec, Long.parseLong(activeNsStr) / 1_000_000_000L,
+            "6.2002 秒位应与 6.18 一致: " + activeNsStr);
+
+        // 真机 16.3.0 top.4.15 为豆包官方 Team ID base64；4.23 不存在
+        java.util.List<GraceIpaEngine.PbField> sec4 = new java.util.ArrayList<>();
+        assertTrue(GraceIpaEngine.patchSec4Fields(sec4));
+        assertEquals(1, sec4.size());
+        assertEquals(15, sec4.get(0).field);
+        assertEquals("b64-OTZMNzhINkxNSA==", new String(sec4.get(0).bytes, StandardCharsets.UTF_8));
+        assertFalse(GraceIpaEngine.patchSec4Fields(sec4), "已有 4.15 时不应重复写入");
+
+        java.util.List<GraceIpaEngine.PbField> sec4With23 = new java.util.ArrayList<>();
+        sec4With23.add(new GraceIpaEngine.PbField(23, 0, 3597068616L, null));
+        assertTrue(GraceIpaEngine.patchSec4Fields(sec4With23));
+        boolean has4_23 = false;
+        boolean has4_15 = false;
+        for (GraceIpaEngine.PbField f : sec4With23) {
+            if (f.field == 23) {
+                has4_23 = true;
+            } else if (f.field == 15) {
+                has4_15 = true;
+            }
+        }
+        assertFalse(has4_23, "真机 16.3.0 无 4.23，应被移除");
+        assertTrue(has4_15, "应补齐 4.15");
+
+        // 真机 16.3.0 无 8.13 / 8.73；8.69 证书 Subject 顺序归一化
+        java.util.List<GraceIpaEngine.PbField> sec8 = new java.util.ArrayList<>();
+        sec8.add(new GraceIpaEngine.PbField(13, 0, 512L, null));
+        sec8.add(new GraceIpaEngine.PbField(73, 0, 2L, null));
+        sec8.add(new GraceIpaEngine.PbField(69, 2, 0,
+            "KkhjZGNvbS5ib3QuZG91YmFvcXFD".getBytes(StandardCharsets.UTF_8)));
+        assertTrue(GraceIpaEngine.patchSec8ExtraFields(sec8, "dev-test-123", "UUID"));
+        boolean has13 = false;
+        boolean has73 = false;
+        boolean has69 = false;
+        for (GraceIpaEngine.PbField f : sec8) {
+            if (f.field == 13) {
+                has13 = true;
+            } else if (f.field == 73) {
+                has73 = true;
+            } else if (f.field == 69) {
+                has69 = true;
+                assertEquals("Y29tLmJvdC5kb3ViYW9zdWJqZWN0LkNOKkhjZHFx",
+                    new String(f.bytes, StandardCharsets.UTF_8), "8.69 应为真机证书 Subject base64");
+            }
+        }
+        assertFalse(has13, "8.13 应被移除");
+        assertFalse(has73, "8.73 应被移除");
+        assertTrue(has69);
     }
 }
