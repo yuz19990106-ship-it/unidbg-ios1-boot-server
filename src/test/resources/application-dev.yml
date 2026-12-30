@@ -7,4 +7,4 @@ application:
     verbose: false
     async: false
     preload: true
-    ipa-path: ${UNIDBG_IPA_PATH:research/豆包-16.0.0.ipa}
+    ipa-path: ${UNIDBG_IPA_PATH:research/豆包-16.3.0.ipa}

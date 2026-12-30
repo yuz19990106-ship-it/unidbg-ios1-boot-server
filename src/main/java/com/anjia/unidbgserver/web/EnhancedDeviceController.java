@@ -9,6 +9,7 @@ import com.anjia.unidbgserver.service.DoubaoV16RequestSupport;
 import com.anjia.unidbgserver.service.OutboundHttpClientService;
 import com.anjia.unidbgserver.service.TTEncryptServiceWorker;
 import com.anjia.unidbgserver.service.GorgonServiceWorker;
+import com.anjia.unidbgserver.service.GraceBinaryProfile;
 import com.anjia.unidbgserver.service.GraceIpaEngine;
 import com.anjia.unidbgserver.service.SwordCodec;
 import org.springframework.http.HttpStatus;
@@ -981,14 +982,19 @@ public class EnhancedDeviceController {
             : (fp != null && fp.getInstallId() != null && fp.getInstallId() > 0
                 ? String.valueOf(fp.getInstallId()) : null);
         String uaDevice = "ipad".equals(devicePlatform) ? "iPad" : "iPhone";
-        String userAgent = "Grace 16.0.0 rv:16000047 (" + uaDevice + "; iOS " + effOsVersion + "; zh_CN) Cronet";
+        GraceBinaryProfile prof = graceIpaEngine != null ? graceIpaEngine.getBinaryProfile() : null;
+        if (prof == null) {
+            prof = GraceBinaryProfile.V16_0_0;
+        }
+        String userAgent = "Grace " + prof.appVersion + " rv:" + prof.bundleVersion
+            + " (" + uaDevice + "; iOS " + effOsVersion + "; zh_CN) Cronet";
 
         // HAR #43/#46 实测 aid 为整型 482431（字符串类型会导致上游 parameters invalid）
         obj.put("aid", 482431);
         overrides.add("aid=482431");
         putOverride(obj, overrides, "app_name", "nova_ai");
-        putOverride(obj, overrides, "app_version", "16.0.0.47");
-        putOverride(obj, overrides, "version_code", "16.0.0.47");
+        putOverride(obj, overrides, "app_version", prof.appVersionFull);
+        putOverride(obj, overrides, "version_code", prof.appVersionFull);
         putOverride(obj, overrides, "channel", "App Store");
         putOverride(obj, overrides, "package", "com.bot.doubao");
         putOverride(obj, overrides, "device_brand", "Apple");

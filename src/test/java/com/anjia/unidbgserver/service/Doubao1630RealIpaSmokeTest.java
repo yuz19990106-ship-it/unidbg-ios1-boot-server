@@ -36,7 +36,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  */
 class Doubao1630RealIpaSmokeTest {
 
-    private static final String DEFAULT_IPA = "research/豆包-16.0.0.ipa";
+    private static final String DEFAULT_IPA = "research/豆包-16.3.0.ipa";
     private static final String DEFAULT_HAR = "data/captured/api-normal.doubao.com_2026_12_09_13_09_33.har";
 
     @Test

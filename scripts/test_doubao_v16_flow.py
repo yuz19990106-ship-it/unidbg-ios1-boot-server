@@ -2289,6 +2289,125 @@ class DouBaoV16FlowTest(unittest.TestCase):
         suffixes = {full_chain._unique_file_suffix() for _ in range(20)}
         self.assertEqual(len(suffixes), 20)
 
+    def test_1630_app_log_header_and_interaction_13_events(self):
+        import doubao_device_manager as dm
+
+        dm.apply_app_profile("16.3.0")
+        try:
+            flow = DouBaoFullFlow(allow_static_stats_collect_frame=False)
+            flow.device.device_id = "4201660379041920"
+            flow.device.install_id = "4201660379046016"
+            flow.device.device_token = "AAA_TOK"
+            flow.device.klink_egdi = "AAL_EGDI"
+
+            captured = []
+
+            def fake_call_api(**kwargs):
+                captured.append(kwargs)
+                resp = MagicMock()
+                resp.status_code = 200
+                resp.content = b"{}"
+                resp.json.return_value = {"message": "success", "uid": 2231335541552896, "server_time": 1798612558}
+                return resp
+
+            with patch.object(flow.device, "call_api", side_effect=fake_call_api):
+                ok = flow.step_interaction_app_log_batch(
+                    conversation_id="38462282470267138",
+                    question="讲个笑话让我开心一下",
+                    request_from=2,
+                )
+            self.assertTrue(ok)
+            self.assertEqual(len(captured), 1)
+            body = captured[0]["body"]
+            hdr = body["header"]
+            self.assertEqual(hdr["app_version"], "16.3.0.45")
+            self.assertEqual(hdr["app_version_minor"], "16030045")
+            self.assertEqual(hdr["request_from"], 2)
+            self.assertEqual(hdr["custom"]["app_version_minor"], "16.3.0")
+            self.assertEqual(hdr["custom"]["update_version_code"], 16030045)
+            self.assertEqual(hdr["custom"]["dora_link_state"], "0")
+            self.assertEqual(hdr["custom"]["if_subscribed"], "0")
+            self.assertEqual(hdr["custom"]["subs_status"], "free")
+
+            evts = body["event_v3"]
+            names = {e["event"] for e in evts}
+            expected_13 = {
+                "click_onboarding_card",
+                "flow_chat_prequery_send",
+                "flow_im_message_sent_start",
+                "flow_query_resource_start",
+                "flow_trace_message",
+                "message",
+                "message_send_by_user",
+                "message_send_by_user_shown",
+                "message_sent_start_to_sdk",
+                "mode_menu_report_result",
+                "mode_menu_send_audit",
+                "permission_utils_first_send_cache_status",
+                "send_message",
+            }
+            self.assertEqual(names, expected_13)
+            msg_evt = [e for e in evts if e["event"] == "message"][0]
+            self.assertEqual(msg_evt["params"]["event_type"], "send_start")
+        finally:
+            dm.reset_app_profile()
+
+    def test_run_full_flow_interaction_before_chat_runs_prior_to_first_chat(self):
+        from doubao_chat_complete import SSEResult
+
+        flow = DouBaoFullFlow(allow_static_stats_collect_frame=False)
+        flow.device.device_id = "1316542028213068"
+        flow.device.install_id = "1316542028217164"
+        order = []
+
+        flow.step_stats_collect_fetch_config = lambda: True
+        flow.step1_device_register = lambda: True
+        flow._sync_device_timing = lambda force=False: True
+        flow.step_log_settings_and_alert = lambda: True
+        flow.step_dtrait_generate_and_bind = lambda: "enc_dtrait"
+        flow._send_monitor_collect_batch = lambda **kwargs: True
+        flow.step_app_log_batch1 = lambda: True
+        flow.step_mssdk_report_and_token = lambda **kwargs: {"ok": True}
+        flow._step_pitaya_distribute = lambda: True
+        flow.step2_settings_and_risk_config = lambda: True
+        flow.step3_alice_launch_modules = lambda: True
+        flow.step_post_launch_app_log_batch = lambda: True
+        flow._step_pre_chat_reporting = lambda: True
+        flow._stats_collect_delay_sec = 0
+        flow.step_stats_collect_second = lambda d: True
+        flow._step_security_config_sync = lambda **kwargs: True
+        flow._send_location_info = lambda **kwargs: True
+        flow.step4_preload_user_and_creativity = lambda: True
+
+        def fake_inter(**kwargs):
+            order.append(("interaction_app_log", kwargs.get("request_from")))
+            return True
+
+        def fake_chat(**kwargs):
+            order.append(("chat", kwargs.get("message")))
+            r = SSEResult()
+            r.finished = True
+            r.text = "9"
+            return r
+
+        flow.step_interaction_app_log_batch = fake_inter
+        flow.step5_chat_lifecycle = fake_chat
+
+        with patch("doubao_full_flow.time.sleep", return_value=None), \
+             patch("doubao_full_flow.DouBaoChat.report_dtrait_sinr", return_value=True):
+            ok = flow.run_full_flow(
+                message="4+5等于几？只回答数字",
+                interaction_before_chat=True,
+                interaction_app_log=True,
+                interaction_wait_seconds=5.0,
+            )
+
+        self.assertTrue(ok)
+        self.assertEqual(order, [("interaction_app_log", 2), ("chat", "4+5等于几？只回答数字")])
+        self.assertTrue(flow.step_results.get("app_log_interaction_rf2_before_chat"))
+        self.assertTrue(flow.step_results.get("first_chat_ok"))
+        self.assertNotIn("app_log_interaction_rf2", flow.step_results)
+
 
 if __name__ == "__main__":
     unittest.main()

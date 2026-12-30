@@ -116,6 +116,12 @@ def main() -> int:
                     help="配合 --cold2-cycle：冷启 #1 最小总停留秒数（默认 75s）")
     ap.add_argument("--cold2-wait-seconds", type=float, default=11.0,
                     help="配合 --cold2-cycle：冷启 #2 落盘后补等秒数（默认 11s）")
+    ap.add_argument("--interaction-app-log", action="store_true",
+                    help="首聊遇 710022002 后补发 16.3.0 交互 13 项 event_v3 (request_from=2) 批次并等待复测对话")
+    ap.add_argument("--interaction-before-chat", action="store_true",
+                    help="在首次 /chat/completion 之前先发送 16.3.0 交互 13 项 event_v3 (request_from=2) 批次并等待 --interaction-wait")
+    ap.add_argument("--interaction-wait", type=float, default=15.0,
+                    help="配合 --interaction-app-log / --interaction-before-chat：发送 request_from=2 后等待秒数（默认 15s）")
     args = ap.parse_args()
 
     flow = DouBaoFullFlow(
@@ -272,6 +278,9 @@ def main() -> int:
                 cold2_cycle=args.cold2_cycle,
                 cold1_min_seconds=args.cold1_min_seconds,
                 cold2_wait_seconds=args.cold2_wait_seconds,
+                interaction_app_log=args.interaction_app_log,
+                interaction_before_chat=args.interaction_before_chat,
+                interaction_wait_seconds=args.interaction_wait,
             )
             step_results = dict(getattr(flow, "step_results", {}) or {})
             report["flow_steps"] = step_results

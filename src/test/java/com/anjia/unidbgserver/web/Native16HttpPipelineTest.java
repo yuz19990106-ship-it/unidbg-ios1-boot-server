@@ -108,7 +108,9 @@ class Native16HttpPipelineTest {
         assertNotNull(engineDiag);
         assertEquals(Boolean.TRUE, engineDiag.get("emulatorLoaded"));
         assertEquals("com.bot.doubao", engineDiag.get("bundleIdentifier"));
-        assertEquals("16000047", engineDiag.get("bundleVersion"));
+        String bv = String.valueOf(engineDiag.get("bundleVersion"));
+        assertTrue("16030045".equals(bv) || "16000047".equals(bv),
+            "bundleVersion 应为 16030045 或 16000047，实际=" + bv);
         assertTrue(((Number) engineDiag.get("nativeSuccessCount")).longValue() >= 4L);
     }
 }

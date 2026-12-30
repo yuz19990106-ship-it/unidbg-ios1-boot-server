@@ -53,6 +53,19 @@ APP_LOG_APP_VERSION = "16.0.0.47"
 APP_LOG_VERSION_MINOR = "16000047"
 DEFAULT_IDFA = "00000000-0000-0000-0000-000000000000"
 
+
+def current_app_log_app_version() -> str:
+    """动态返回当前 profile 对应的 app_log app_version（16.0.0.47 / 16.3.0.45）。"""
+    ver = str(V16_BUILD_META.get("app_version") or "16.0.0")
+    build = str(V16_BUILD_META.get("build_number") or "16000047")
+    tail = build[-2:] if len(build) >= 2 else "47"
+    return f"{ver}.{tail}"
+
+
+def current_app_log_version_minor() -> str:
+    """动态返回当前 profile 对应的 app_log app_version_minor（16000047 / 16030045）。"""
+    return str(V16_BUILD_META.get("update_version_code") or APP_LOG_VERSION_MINOR)
+
 # stats_collect 的请求体并不是 JSON：真机发送 gzip(base64(BDInstall dtrait 二进制帧))。
 # 在本工程尚未实现原生 dtrait 帧生成前，用 HAR #43 导出的帧作为引导（服务端只校验帧格式，
 # 不校验帧内设备身份，返回的 response.data 是加密的 GF 采集配置）。
@@ -343,7 +356,7 @@ class DouBaoFullFlow:
             "os_version": self.device.os_version,
             "app_region": "CNY",
             "timezone": 8,
-            "app_version": APP_LOG_APP_VERSION,
+            "app_version": current_app_log_app_version(),
             "device_model": self.device.device_type,
             "appName": V16_BUILD_META["app_name"],
             "custom": self.app_log_custom(
@@ -574,6 +587,11 @@ class DouBaoFullFlow:
             "dora_g_FW_version": "none",
             "dora_e_proprietary_protocol": "none",
         }
+        if str(V16_BUILD_META.get("app_version") or "").startswith("16.3"):
+            custom["dora_link_state"] = "0"
+            custom["dora_product_id"] = "none"
+            custom["dora_product_name"] = "none"
+            custom["dora_fw_version"] = "none"
         if with_country:
             custom["country"] = "CN"
         return custom
@@ -598,12 +616,12 @@ class DouBaoFullFlow:
             "os_version": self.device.os_version,
             "app_region": "CNY",
             "timezone": 8,
-            "app_version": APP_LOG_APP_VERSION,
+            "app_version": current_app_log_app_version(),
             "device_model": self.device.device_type,
             "appName": V16_BUILD_META["app_name"],
             "custom": self.app_log_custom(open_method, network_quality, with_country=request_from is not None),
             "klink_egdi": self.device.klink_egdi,
-            "app_version_minor": APP_LOG_VERSION_MINOR,
+            "app_version_minor": current_app_log_version_minor(),
             "device_token": self.device.device_token,
             "access": "WIFI",
             "local_tz_name": "Asia/Shanghai",
@@ -887,6 +905,321 @@ class DouBaoFullFlow:
         ]
         return self.send_app_log_batch(events=events, include_launch=False, request_from=7, request_tag="s=1")
 
+    def step_interaction_app_log_batch(
+        self,
+        conversation_id: str = "",
+        bot_id: str = "7234781073513644036",
+        question: str = "讲个笑话让我开心一下",
+        request_from: int = 2,
+    ) -> bool:
+        """发送真机 16.3.0 交互后 60 秒定时批量 app_log（request_from=2，含 13 项共同交互 event_v3）。"""
+        now = time.time()
+        open_method = str(self.device.device_info.get("open_method") or "app_icon")
+        user_is_login = int(self.device.user_is_login or 0)
+        is_tourist_str = "0" if user_is_login else "1"
+        conv_id = str(conversation_id or getattr(self.device, "conversation_id", "") or "0")
+        local_msg_id = str(uuid.uuid4()).upper()
+        c_trace_id = secrets.token_hex(16)
+        trace_id = secrets.token_hex(16)
+        span_id = secrets.token_hex(8)
+        parent_id = secrets.token_hex(8)
+        reco_req_id = time.strftime("%Y%m%d%H%M%S", time.localtime(now)) + secrets.token_hex(10).upper()
+        app_ver_minor = current_app_log_version_minor()
+        fg_ms = round(max(1000.0, (time.monotonic() - self._launch_monotonic) * 1000.0), 4)
+        base_dora = {
+            "dora_current_connect_devices": "",
+            "dora_device_track_mode": "currentConnected",
+            "dora_track_mode_specific_devices": "",
+            "is_dora_platform": 0,
+            "input_device": "other",
+            "output_device": "builtin",
+            "bluetooth_device_name": "",
+        }
+        start_ms = int(now * 1000)
+
+        events = [
+            self._build_event_v3(
+                "message_send_by_user",
+                {
+                    **base_dora,
+                    "agent_mode": "2",
+                    "conversation_id": conv_id,
+                    "bot_type": 1,
+                    "local_message_id": local_msg_id,
+                    "bot_id": bot_id,
+                    "chat_type": "default",
+                    "send_start_time": round(now * 1000.0, 3),
+                    "enter_method": "first_met",
+                    "c_trace_id": c_trace_id,
+                },
+                now=now,
+                open_method=open_method,
+            ),
+            self._build_event_v3(
+                "flow_query_resource_start",
+                {**base_dora},
+                now=now + 0.003,
+                open_method=open_method,
+            ),
+            self._build_event_v3(
+                "flow_trace_message",
+                {
+                    **base_dora,
+                    "conversation_id": conv_id,
+                    "trace_span_start_timestamp": int((now + 0.004) * 1_000_000),
+                    "scene": "onboarding_first_met",
+                    "trace_span_id": span_id,
+                    "enter_method": "first_met",
+                    "trace_id": trace_id,
+                    "local_message_id": local_msg_id,
+                    "trace_parent_id": parent_id,
+                    "trace_span_scene": "message",
+                    "trace_span_name": "message_send_by_user",
+                },
+                now=now + 0.004,
+                open_method=open_method,
+            ),
+            self._build_event_v3(
+                "permission_utils_first_send_cache_status",
+                {
+                    "is_legacy_prefetch_enabled": 1,
+                    "is_cache_empty": 0,
+                    "permission_count": 8,
+                },
+                now=now + 0.020,
+                open_method=open_method,
+            ),
+            self._build_event_v3(
+                "flow_chat_prequery_send",
+                {
+                    "app_version": app_ver_minor,
+                    "duration_from_foreground": fg_ms,
+                    "is_from_omni": "1",
+                    "conversation_kind": "existing",
+                    "event_time_ms": start_ms,
+                    "platform": "ios",
+                    "send_path": "completion",
+                    "carry_state": "no_attempt",
+                    "uk": f"0_{uuid.uuid4()}",
+                },
+                now=now + 0.032,
+                open_method=open_method,
+            ),
+            self._build_event_v3(
+                "flow_im_message_sent_start",
+                {
+                    "is_retry": "0",
+                    "is_pocket_map": 0,
+                    "agent_mode": "2",
+                    "conversation_id": conv_id,
+                    "general_task_source_type": "1",
+                    "message_receive_sdk_latency_opt": "1",
+                    "bot_type": 1,
+                    "need_deep_think": "0",
+                    "conversation_type": 3,
+                    "local_message_id": local_msg_id,
+                    "bot_id": bot_id,
+                    "message_receive_sdk_latency_opt_v2": "1",
+                    "retry_count": "0",
+                    "event_timestamp_ms": start_ms + 31,
+                    "business_to_sdk_duration": 25,
+                    "duration_from_foreground": fg_ms,
+                    "content_type": 1,
+                    "pre_network_duration": 31,
+                    "send_prepare_duration": 6,
+                    "request_type": 0,
+                    "thread_id": "",
+                    "model_item_key": "0",
+                    "c_trace_id": c_trace_id,
+                    "is_async_task": "0",
+                    "send_mode": "normal",
+                    "is_from_omni": "1",
+                    "scene": "onboarding_first_met",
+                },
+                now=now + 0.032,
+                open_method=open_method,
+            ),
+            self._build_event_v3(
+                "send_message",
+                {
+                    **base_dora,
+                    "is_audio": 0,
+                    "item_id": bot_id,
+                    "current_page_status": "normal",
+                    "current_page": "chat",
+                    "connector_list": "",
+                    "prompt_type": "multi_one_line",
+                    "content_source_entrance": "",
+                    "model_item_key": "0",
+                    "additional_model": "[]",
+                    "collect_id": "",
+                    "is_input_sug_fill": 0,
+                    "send_behavior": "normal",
+                    "mention_plugin_list": "[]",
+                    "connector_cnt": 0,
+                    "mention_skill_list": "[]",
+                    "message_type": "text",
+                    "is_action_bar": 0,
+                    "template_rec_req_id": reco_req_id,
+                    "tag_code": "[21014,10001,10012,10041,10031]",
+                    "is_mentioned": "0",
+                    "is_tourist_mode": is_tourist_str,
+                    "menu_id": "0",
+                    "bot_id": bot_id,
+                    "cited_from_user_type": "no_cite",
+                    "content_source": "",
+                    "enter_method": "first_met",
+                    "scene": "onboarding_first_met",
+                    "is_deep_thinking_switch_on": "0",
+                    "chat_type": "default",
+                    "if_edu_intention": "-1",
+                    "agent_mode": "2",
+                    "c_trace_id": c_trace_id,
+                    "device_cnt": 0,
+                    "mention_ext": "{}",
+                    "is_immersive_background": 0,
+                    "reco_request_id": reco_req_id,
+                    "prompt_from": "first_met",
+                    "conversation_id": conv_id,
+                    "reasoning_effort": "3",
+                    "is_call_bot": "0",
+                    "original_content_source": "other",
+                    "is_general_agent_add_thread": "0",
+                    "collection_id": "",
+                    "device_list": "",
+                    "group_type": "private",
+                    "is_internet_switch_on": "0",
+                    "is_first_message_after_mode_switch": 0,
+                    "previous_page": "login_home",
+                    "onboarding_item_id": "621292874500610",
+                    "item_type": "103",
+                },
+                now=now + 0.040,
+                open_method=open_method,
+            ),
+            self._build_event_v3(
+                "mode_menu_send_audit",
+                {
+                    **base_dora,
+                    "send_stage": "dispatched",
+                    "is_mismatch": 0,
+                    "ui_mode_id": "1",
+                    "override_reason": "none",
+                    "logical_message_id": local_msg_id,
+                    "scope": "global",
+                    "req_agent_mode": 2,
+                    "req_agent_mode_name": "chat",
+                    "req_mode_id": "1",
+                    "ui_agent_mode": 2,
+                    "ui_model_item_key": "0",
+                    "selection_source": "default",
+                    "req_model_item_key": "0",
+                    "ui_agent_mode_name": "chat",
+                    "send_type": "normal",
+                    "mismatch_fields": "",
+                },
+                now=now + 0.048,
+                open_method=open_method,
+            ),
+            self._build_event_v3(
+                "message_sent_start_to_sdk",
+                {
+                    **base_dora,
+                    "conversation_id": conv_id,
+                    "content_type": 1,
+                    "scene": "onboarding_first_met",
+                    "is_local_conversation": 0,
+                    "duration": 25,
+                    "enter_method": "first_met",
+                    "query_type": "normal",
+                    "start_time_mill_sec": start_ms,
+                    "local_message_id": local_msg_id,
+                    "send_pre_duration": 0,
+                    "call_sdk_duration": 0.71,
+                    "request_config_duration": 23.24,
+                    "chat_type": "default",
+                    "agent_mode": "2",
+                    "bot_id": bot_id,
+                    "c_trace_id": c_trace_id,
+                },
+                now=now + 0.088,
+                open_method=open_method,
+            ),
+            self._build_event_v3(
+                "message",
+                {
+                    **base_dora,
+                    "is_retry": 0,
+                    "event_type": "send_start",
+                    "local_message_id": local_msg_id,
+                    "is_streamming_message": 0,
+                    "message_id": "",
+                    "reply_message_id": "",
+                },
+                now=now + 0.139,
+                open_method=open_method,
+            ),
+            self._build_event_v3(
+                "click_onboarding_card",
+                {
+                    **base_dora,
+                    "conversation_id": conv_id,
+                    "onboarding_type": "first_met",
+                    "item_type": "103",
+                    "previous_page": "login_home",
+                    "is_tourist_mode": is_tourist_str,
+                    "is_call_bot": "0",
+                    "is_immersive_background": 0,
+                    "onboarding_question": question,
+                    "item_id": "621292874500610",
+                    "reco_request_id": reco_req_id,
+                    "template_rec_extra": "",
+                    "onboarding_request_id": reco_req_id,
+                    "click_clear_context": "true",
+                },
+                now=now + 0.158,
+                open_method=open_method,
+            ),
+            self._build_event_v3(
+                "message_send_by_user_shown",
+                {
+                    **base_dora,
+                    "agent_mode": "2",
+                    "conversation_id": conv_id,
+                    "duration": 161.68,
+                    "bot_type": 1,
+                    "local_message_id": local_msg_id,
+                    "bot_id": bot_id,
+                    "chat_type": "default",
+                    "content_type": 1,
+                    "enter_method": "first_met",
+                    "c_trace_id": c_trace_id,
+                },
+                now=now + 0.162,
+                open_method=open_method,
+            ),
+            self._build_event_v3(
+                "mode_menu_report_result",
+                {
+                    **base_dora,
+                    "source": "send_message",
+                    "channel": "thinkmode_memory_report",
+                    "latency_ms": 180,
+                    "error_code": 0,
+                    "scope": "global",
+                    "result": "success",
+                },
+                now=now + 0.250,
+                open_method=open_method,
+            ),
+        ]
+        return self.send_app_log_batch(
+            events=events,
+            include_launch=False,
+            request_from=request_from,
+            request_tag="s=1",
+        )
+
     def _stats_collect_headers(self) -> Dict[str, str]:
         """stats_collect 请求头：x-tt-request-tag + bd-ticket-guard-*（path 对齐 stats_collect）。"""
         stats_headers: Dict[str, str] = {"x-tt-request-tag": "t=0;n=0;s=1"}
@@ -1160,8 +1493,8 @@ class DouBaoFullFlow:
         inner_header: Dict[str, Any] = {
             "aid": int(V16_BUILD_META["aid"]),
             "app_name": V16_BUILD_META["app_name"],
-            "app_version": APP_LOG_APP_VERSION,
-            "version_code": APP_LOG_APP_VERSION,
+            "app_version": current_app_log_app_version(),
+            "version_code": current_app_log_app_version(),
             "channel": V16_BUILD_META["channel"],
             "display_name": "豆包",
             "package": "com.bot.doubao",
@@ -1632,7 +1965,7 @@ class DouBaoFullFlow:
                     "vid": self.app_log_vendor_id(),
                     "device_token": self.device.device_token,
                     "is_upgrade_user": "0",
-                    "version_code": APP_LOG_APP_VERSION,
+                    "version_code": current_app_log_app_version(),
                     "device_id": self.device.device_id,
                     "timezone": "8",
                     "os_version": self.device.os_version,
@@ -1884,7 +2217,7 @@ class DouBaoFullFlow:
                 "fast": {"bridge": "3.16.0", "version": "2.16.0"},
                 "sdk_version": "2.16.0",
                 "model_selector": {"coreml": "1"},
-                "app_version": APP_LOG_APP_VERSION,
+                "app_version": current_app_log_app_version(),
                 "update": "all",
                 "native": {"operation": "1.0.0"},
                 "local_lib_info": {},
@@ -2296,16 +2629,19 @@ class DouBaoFullFlow:
         cold2_cycle: bool = False,
         cold1_min_seconds: float = 75.0,
         cold2_wait_seconds: float = 11.0,
+        interaction_app_log: bool = False,
+        interaction_before_chat: bool = False,
+        interaction_wait_seconds: float = 15.0,
     ) -> bool:
         """运行完整端到端流程（唯一编排入口，真机 16.3.0 冷启动时序）。
 
         stats_collect #1(fetch_config) → device_register(含 get_client_cert/get_sec_ts/account/info/v2)
         → log_settings/app_alert_check → dtrait → app_log #1 → mssdk /sdi/get_token + /ri/report
         → settings/risk + alice/*/launch → app_log #2 → (等待 delay_sec) stats_collect #2
-        → preload → chat/completion（可选 cold2_cycle 在首问 710022002 后执行冷启 #2 并复测对话）。
+        → preload → chat/completion（可选 interaction_before_chat 前置或 interaction_app_log 遇 710022002 补发）。
         """
         print("=" * 80)
-        print("豆包 16.0.0 全链路流程：首次打开 -> 对话结束")
+        print(f"豆包 {V16_BUILD_META.get('app_version', '16.0.0')} 全链路流程：首次打开 -> 对话结束")
         print("=" * 80)
         self.step_results = {}
         cold1_started_at = time.time()
@@ -2429,6 +2765,17 @@ class DouBaoFullFlow:
         # j. 用户配置预热 + 会话闭环
         self.step_results["preload_user_and_creativity"] = bool(self.step4_preload_user_and_creativity())
         time.sleep(0.5)
+        if interaction_before_chat:
+            print("\n  📨 [16.3.0 app_log] 对话前前置发送交互 13 项 event_v3 批量上报 (request_from=2)...")
+            ok_pre_inter = self.step_interaction_app_log_batch(
+                conversation_id="",
+                question=message,
+                request_from=2,
+            )
+            self.step_results["app_log_interaction_rf2_before_chat"] = bool(ok_pre_inter)
+            if interaction_wait_seconds > 0:
+                print(f"  ⏳ [16.3.0 app_log] 前置上报完成，等待 {interaction_wait_seconds:.1f}s 后发起首聊...")
+                time.sleep(interaction_wait_seconds)
         result = self.step5_chat_lifecycle(
             message=message,
             close_after=close_after,
@@ -2436,6 +2783,31 @@ class DouBaoFullFlow:
             retry_chat_delay=retry_chat_delay,
             skip_dtrait_sinr=early_sinr_ok,
         )
+        self.step_results["first_chat_ok"] = result.error is None
+        if interaction_app_log and result.error and "710022002" in str(result.error):
+            conv_id = str(
+                getattr(result, "conversation_id", "")
+                or getattr(getattr(self, "last_chat", None), "conversation_id", "")
+                or getattr(self.device, "conversation_id", "")
+                or ""
+            )
+            print("\n  📨 [16.3.0 app_log] 首聊触发 710022002，发送交互后 13 项 event_v3 批量上报 (request_from=2)...")
+            ok_inter = self.step_interaction_app_log_batch(
+                conversation_id=conv_id,
+                question=message,
+                request_from=2,
+            )
+            self.step_results["app_log_interaction_rf2"] = bool(ok_inter)
+            if interaction_wait_seconds > 0:
+                print(f"  ⏳ [16.3.0 app_log] 等待 {interaction_wait_seconds:.1f}s 服务端异步放行后复测对话...")
+                time.sleep(interaction_wait_seconds)
+            result = self.step5_chat_lifecycle(
+                message=message,
+                close_after=close_after,
+                sinr_wait_seconds=0.0,
+                retry_chat_delay=0.0,
+                skip_dtrait_sinr=True,
+            )
         if cold2_cycle and result.error and "710022002" in str(result.error):
             ok_c2 = self.step_cold2_restart_cycle(
                 cold1_started_at=cold1_started_at,

@@ -378,6 +378,10 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
     private volatile long lastLoadTimeMs = -1L;
     private volatile String loadedBundleId;
     private volatile String loadedBundleVersion;
+    private volatile GraceBinaryProfile binaryProfile = GraceBinaryProfile.V16_3_0;
+    private volatile MachOChainedFixupsIndex machOIndex;
+    private volatile long resolvedBadgerSecTsV2Slot;
+    private volatile long resolvedBadgerSecTsSlot;
 
     private final boolean msHttpCaptureMode;
     private final boolean msSkipSeed;
@@ -434,7 +438,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             return;
         }
         long t0 = System.currentTimeMillis();
-        log.info("[UNIDBG-TRACE][Engine#{}][PRELOAD-START] Warming up 16.0.0 IPA runtime and MSManagerML...", engineId);
+        log.info("[UNIDBG-TRACE][Engine#{}][PRELOAD-START] Warming up Grace IPA runtime and MSManagerML...", engineId);
         try {
             executeOnEmulatorThread("Engine.preloadWarmup", () -> {
                 Emulator<DarwinFileIO> emu = ensureEmulatorLoaded();
@@ -478,9 +482,10 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
 
     /** Phase-2 种子进程预热：在 /api/unified/ready 返回 200 前排空前 2 次 mssdk 签名的 1044 冷启瞬态。 */
     private void runSeededMsPreloadWarmup(Emulator<DarwinFileIO> emu, ObjC objc, ObjcObject mgr) {
+        GraceBinaryProfile prof = activeBinaryProfile();
         String warmupUrl = "https://mssdk.bytedance.com/sdi/get_token?lc_id=183875662&platform=iOS"
             + "&device_platform=ios&sdk_ver=v04.10.05-ml-iOS&sdk_ver_code=67765505"
-            + "&app_ver=16.0.0&version_code=16000047&aid=482431";
+            + "&app_ver=" + prof.appVersion + "&version_code=" + prof.bundleVersion + "&aid=482431";
         try {
             installIdentityGetterOverrides(emu, objc);
             NSString urlStr = objc.newString(warmupUrl);
@@ -524,6 +529,68 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
 
     public String getLoadedBundleVersion() {
         return loadedBundleVersion;
+    }
+
+    public GraceBinaryProfile getBinaryProfile() {
+        return activeBinaryProfile();
+    }
+
+    private GraceBinaryProfile activeBinaryProfile() {
+        GraceBinaryProfile p = this.binaryProfile;
+        return p != null ? p : GraceBinaryProfile.V16_3_0;
+    }
+
+    private String activeBundleVersion() {
+        String v = this.loadedBundleVersion;
+        if (v != null && !v.isEmpty()) {
+            return v;
+        }
+        return activeBinaryProfile().bundleVersion;
+    }
+
+    private String activeFsTopDir() {
+        return System.getProperty("unidbg.fsTopDir", activeBundleVersion());
+    }
+
+    private long graceSlide() {
+        return graceBase() - 0x100000000L;
+    }
+
+    private long resolveFixupZeroSlot(String symbolName, long fallback160) {
+        MachOChainedFixupsIndex idx = this.machOIndex;
+        if (idx != null) {
+            long addr = idx.getFirstZeroAddendSlot(symbolName);
+            if (addr != 0L) {
+                return addr + graceSlide();
+            }
+        }
+        return (activeBinaryProfile() == GraceBinaryProfile.V16_0_0 && fallback160 != 0L)
+            ? fallback160 + graceSlide()
+            : 0L;
+    }
+
+    private java.util.List<Long> resolveFixupAllZeroSlots(String symbolName, long... fallback160) {
+        MachOChainedFixupsIndex idx = this.machOIndex;
+        long slide = graceSlide();
+        if (idx != null) {
+            java.util.List<Long> raw = idx.getAllZeroAddendSlots(symbolName);
+            if (!raw.isEmpty()) {
+                java.util.List<Long> out = new java.util.ArrayList<>(raw.size());
+                for (Long a : raw) {
+                    out.add(a + slide);
+                }
+                return out;
+            }
+        }
+        java.util.List<Long> fb = new java.util.ArrayList<>();
+        if (activeBinaryProfile() == GraceBinaryProfile.V16_0_0 && fallback160 != null) {
+            for (long a : fallback160) {
+                if (a != 0L) {
+                    fb.add(a + slide);
+                }
+            }
+        }
+        return fb;
     }
 
     public boolean isIpaAvailable() {
@@ -1220,7 +1287,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                                                 byte[] cdhash = new byte[20];
                                                 try {
                                                     byte[] dig = java.security.MessageDigest.getInstance("SHA-256")
-                                                        .digest("com.bot.doubao:16000047".getBytes(StandardCharsets.UTF_8));
+                                                        .digest(("com.bot.doubao:" + activeBundleVersion()).getBytes(StandardCharsets.UTF_8));
                                                     System.arraycopy(dig, 0, cdhash, 0, 20);
                                                 } catch (Throwable ignored) {
                                                     for (int ci = 0; ci < 20; ci++) cdhash[ci] = (byte) (0x10 + ci);
@@ -1743,6 +1810,19 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
 
             emulator = loadedIpa.getEmulator();
             graceModule = loadedIpa.getExecutable();
+            loadedBundleId = loadedIpa.getBundleIdentifier();
+            loadedBundleVersion = loadedIpa.getBundleVersion();
+            binaryProfile = GraceBinaryProfile.forBundleVersion(loadedBundleVersion);
+            resolvedBadgerSecTsV2Slot = binaryProfile.badgerSecTsV2SlotAddr;
+            resolvedBadgerSecTsSlot = binaryProfile.badgerSecTsSlotAddr;
+            try {
+                machOIndex = MachOChainedFixupsIndex.loadForIpa(ipaFile, loadedBundleVersion);
+            } catch (Throwable idxEx) {
+                log.warn("[UNIDBG-TRACE][Engine#{}][MACH-O-INDEX] parse failed: {}", engineId, idxEx.toString());
+            }
+            log.info("[UNIDBG-TRACE][Engine#{}][PROFILE] bundleId={} bundleVersion={} profile={} fixupSymbols={}",
+                engineId, loadedBundleId, loadedBundleVersion, binaryProfile.appVersion,
+                machOIndex != null ? machOIndex.getIndexedSymbolCount() : -1);
 
             seedMsAppContainerFiles();
             seedCarrierBundlesDirs();
@@ -1800,8 +1880,6 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
 
             long costMs = System.currentTimeMillis() - t0;
             lastLoadTimeMs = costMs;
-            loadedBundleId = loadedIpa.getBundleIdentifier();
-            loadedBundleVersion = loadedIpa.getBundleVersion();
             int loadedModuleCount = emulator.getMemory().getLoadedModules().size();
             // Grace 主二进制持久化稀疏缓存 + IOResolver 双路径映射（MetaSec 取 Code Signature Entitlements）
             installGraceBinaryResolver(emulator);
@@ -1990,15 +2068,23 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
     }
 
     private void installUnresolvedImportStubs(Emulator<DarwinFileIO> emu) {
-        // slot 地址来自 __DATA_CONST __got（chained fixups 解码：ordinal 15505 = _bd_log_write_OC）
-        patchBdLogWriteOcSlot(emu, 0x11dd1f6f8L);
+        // 所有槽位均由 MachOChainedFixupsIndex 按符号名动态定位（兼容 16.0.0 与 16.3.0）
+        long bdLogSlot = resolveFixupZeroSlot("_bd_log_write_OC", 0x11dd1f6f8L);
+        if (bdLogSlot != 0L) {
+            patchBdLogWriteOcSlot(emu, bdLogSlot);
+        }
         // Security.framework 的 SecKey* 在 unidbg 的 iOS 7.1 stub 里没有导出；
-        // _SecKeyCreateWithData(0x11dd27500) / _SecKeyEncrypt(0x11dd27510) / _SecKeyGetBlockSize(0x11dd27518)
+        // _SecKeyCreateWithData / _SecKeyEncrypt / _SecKeyGetBlockSize
         // 由 installSecurityCompatShims 统一安装完整 RSA 兼容桩，此处不再重复注册浪费 SvcMemory。
-        patchSecKeySlot(emu, 0x11dd27508L, "_SecKeyDecrypt");
-        patchSecKeySlot(emu, 0x11dd27568L, "_SecRandomCopyBytes");
+        long decSlot = resolveFixupZeroSlot("_SecKeyDecrypt", 0x11dd27508L);
+        if (decSlot != 0L) {
+            patchSecKeySlot(emu, decSlot, "_SecKeyDecrypt");
+        }
+        long rngSlot = resolveFixupZeroSlot("_SecRandomCopyBytes", 0x11dd27568L);
+        if (rngSlot != 0L) {
+            patchSecKeySlot(emu, rngSlot, "_SecRandomCopyBytes");
+        }
         // iOS 7.1 libSystem（unidbg 内置）不导出 _fstatat / _faccessat / _unlinkat，
-        // MetaSec setDeviceID / getReportRaw 路径通过 GOT 0x11dd28680 与 __data 表 0x120b3b580 调 _fstatat，
         // 未绑定时直接 br 0 崩溃并锁死 __cxa_guard_acquire。用 ARM64 尾调用桩转给真实 _stat / _lstat。
         installPosixAtShims(emu);
     }
@@ -2035,7 +2121,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                 tramp.setLong(0x20, statAddr);
                 tramp.setLong(0x28, lstatAddr);
                 int patched = 0;
-                for (long slotAddr : new long[]{0x11dd28680L, 0x120b3b580L}) {
+                for (long slotAddr : resolveFixupAllZeroSlots("_fstatat", 0x11dd28680L, 0x120b3b580L)) {
                     UnidbgPointer slot = UnidbgPointer.pointer(emu, slotAddr);
                     if (slot != null && slot.getLong(0) == 0L) {
                         slot.setLong(0, tramp.peer);
@@ -2051,7 +2137,8 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             }
             Symbol accessSym = libsys.findSymbolByName("_access");
             if (accessSym != null) {
-                UnidbgPointer slot = UnidbgPointer.pointer(emu, 0x11dd28508L);
+                long faccessatSlot = resolveFixupZeroSlot("_faccessat", 0x11dd28508L);
+                UnidbgPointer slot = faccessatSlot != 0L ? UnidbgPointer.pointer(emu, faccessatSlot) : null;
                 if (slot != null && slot.getLong(0) == 0L) {
                     UnidbgPointer tramp = emu.getSvcMemory().allocate(24, "posix_faccessat_tramp");
                     tramp.setInt(0x00, 0xaa0103e0); // mov x0, x1
@@ -2065,7 +2152,8 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             }
             Symbol unlinkSym = libsys.findSymbolByName("_unlink");
             if (unlinkSym != null) {
-                UnidbgPointer slot = UnidbgPointer.pointer(emu, 0x11dd292d8L);
+                long unlinkatSlot = resolveFixupZeroSlot("_unlinkat", 0x11dd292d8L);
+                UnidbgPointer slot = unlinkatSlot != 0L ? UnidbgPointer.pointer(emu, unlinkatSlot) : null;
                 if (slot != null && slot.getLong(0) == 0L) {
                     UnidbgPointer tramp = emu.getSvcMemory().allocate(24, "posix_unlinkat_tramp");
                     tramp.setInt(0x00, 0xaa0103e0); // mov x0, x1
@@ -2207,43 +2295,51 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         // SecKeyCreateWithData 在 iOS 7.1 版实现里解析不了这套公钥数据，返回 nil，
         // 调用方随后带着 nil key 走异常分支。这里直接返回一个真实的 CFData 对象当 key 句柄：
         // 后续 SecKeyGetBlockSize / SecKeyEncrypt 都由本层接管，句柄内容不会被读取。
-        patchSecuritySlot(emu, "SecKeyCreateWithData", 0x11dd27500L, new Arm64Svc("SecKeyCreateWithData_stub") {
-            @Override
-            public long handle(Emulator<?> e) {
-                long data = e.getContext().getLongArg(0);
-                long handle = resolveSecurityKeyHandle(
-                    securityPublicKeyDerByDataPtr,
-                    securityPublicKeyDerByHandle,
-                    data,
-                    securityKeyHandlePeer,
-                    securityKeyHandlePeer2,
-                    securityPublicKeyDer
-                );
-                recordStubCall(e, "SecKeyCreateWithData",
-                    e.getContext().getLRPointer() != null ? e.getContext().getLRPointer().peer : 0L, "compat_stub");
-                if (securityCreateKeyCalls.incrementAndGet() <= 5) {
-                    byte[] bound = securityPublicKeyDerByHandle.get(handle);
-                    log.info("[UNIDBG-TRACE][Engine#{}][SEC-STUB] SecKeyCreateWithData(data=0x{}) -> key=0x{} (derLen={})",
-                        engineId, Long.toHexString(data), Long.toHexString(handle),
-                        bound != null ? bound.length : -1);
+        long createKeySlot = resolveFixupZeroSlot("_SecKeyCreateWithData", 0x11dd27500L);
+        if (createKeySlot != 0L) {
+            patchSecuritySlot(emu, "SecKeyCreateWithData", createKeySlot, new Arm64Svc("SecKeyCreateWithData_stub") {
+                @Override
+                public long handle(Emulator<?> e) {
+                    long data = e.getContext().getLongArg(0);
+                    long handle = resolveSecurityKeyHandle(
+                        securityPublicKeyDerByDataPtr,
+                        securityPublicKeyDerByHandle,
+                        data,
+                        securityKeyHandlePeer,
+                        securityKeyHandlePeer2,
+                        securityPublicKeyDer
+                    );
+                    recordStubCall(e, "SecKeyCreateWithData",
+                        e.getContext().getLRPointer() != null ? e.getContext().getLRPointer().peer : 0L, "compat_stub");
+                    if (securityCreateKeyCalls.incrementAndGet() <= 5) {
+                        byte[] bound = securityPublicKeyDerByHandle.get(handle);
+                        log.info("[UNIDBG-TRACE][Engine#{}][SEC-STUB] SecKeyCreateWithData(data=0x{}) -> key=0x{} (derLen={})",
+                            engineId, Long.toHexString(data), Long.toHexString(handle),
+                            bound != null ? bound.length : -1);
+                    }
+                    return handle;
                 }
-                return handle;
-            }
-        });
-        patchSecuritySlot(emu, "SecKeyGetBlockSize", 0x11dd27518L, new Arm64Svc("SecKeyGetBlockSize_stub") {
-            @Override
-            public long handle(Emulator<?> e) {
-                long key = e.getContext().getLongArg(0);
-                recordStubCall(e, "SecKeyGetBlockSize",
-                    e.getContext().getLRPointer() != null ? e.getContext().getLRPointer().peer : 0L, "compat_stub");
-                if (securityGetBlockSizeCalls.incrementAndGet() <= 3) {
-                    log.info("[UNIDBG-TRACE][Engine#{}][SEC-STUB] SecKeyGetBlockSize(key=0x{}) -> 256",
-                        engineId, Long.toHexString(key));
+            });
+        }
+        long blockSizeSlot = resolveFixupZeroSlot("_SecKeyGetBlockSize", 0x11dd27518L);
+        if (blockSizeSlot != 0L) {
+            patchSecuritySlot(emu, "SecKeyGetBlockSize", blockSizeSlot, new Arm64Svc("SecKeyGetBlockSize_stub") {
+                @Override
+                public long handle(Emulator<?> e) {
+                    long key = e.getContext().getLongArg(0);
+                    recordStubCall(e, "SecKeyGetBlockSize",
+                        e.getContext().getLRPointer() != null ? e.getContext().getLRPointer().peer : 0L, "compat_stub");
+                    if (securityGetBlockSizeCalls.incrementAndGet() <= 3) {
+                        log.info("[UNIDBG-TRACE][Engine#{}][SEC-STUB] SecKeyGetBlockSize(key=0x{}) -> 256",
+                            engineId, Long.toHexString(key));
+                    }
+                    return 256L;
                 }
-                return 256L;
-            }
-        });
-        patchSecuritySlot(emu, "SecKeyEncrypt", 0x11dd27510L, new Arm64Svc("SecKeyEncrypt_stub") {
+            });
+        }
+        long encryptSlot = resolveFixupZeroSlot("_SecKeyEncrypt", 0x11dd27510L);
+        if (encryptSlot != 0L) {
+            patchSecuritySlot(emu, "SecKeyEncrypt", encryptSlot, new Arm64Svc("SecKeyEncrypt_stub") {
             @Override
             public long handle(Emulator<?> e) {
                 EditableArm64RegisterContext ctx = e.getContext();
@@ -2316,6 +2412,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                 }
             }
         });
+        }
         log.info("[UNIDBG-TRACE][Engine#{}][SEC-STUB] Security compat installed (pubKey={})", engineId,
             securityPublicKeyDer != null ? (securityPublicKeyDer.length + "B DER") : "absent");
     }
@@ -2352,43 +2449,47 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
      * 只补系统 API，不写入 keychain 内容。
      */
     private void installTicketGuardSecurityShims(Emulator<DarwinFileIO> emu, ObjC objc) {
-        // _kSec* CFString 常量槽（地址来自 __DATA_CONST chained-fixup bind 表解码）。
-        long[][] kSecSlots = new long[][]{
-            {0x11dd275d0L, 0}, // _kSecAttrAccessControl
-            {0x11dd275e8L, 0}, // _kSecAttrAccessibleAfterFirstUnlock
-            {0x11dd275f0L, 0}, // _kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-            {0x11dd27628L, 0}, // _kSecAttrApplicationTag
-            {0x11dd27690L, 0}, // _kSecAttrIsPermanent
-            {0x11dd27698L, 0}, // _kSecAttrKeyClass
-            {0x11dd276a0L, 0}, // _kSecAttrKeyClassPrivate
-            {0x11dd276a8L, 0}, // _kSecAttrKeyClassPublic
-            {0x11dd276b0L, 0}, // _kSecAttrKeySizeInBits
-            {0x11dd276b8L, 0}, // _kSecAttrKeyType
-            {0x11dd276c0L, 0}, // _kSecAttrKeyTypeEC
-            {0x11dd276c8L, 0}, // _kSecAttrKeyTypeECSECPrimeRandom
-            {0x11dd276d0L, 0}, // _kSecAttrKeyTypeRSA
-            {0x11dd27808L, 0}, // _kSecAttrTokenID
-            {0x11dd27810L, 0}, // _kSecAttrTokenIDSecureEnclave
-            {0x11dd27818L, 0}, // _kSecClass
-            {0x11dd27820L, 0}, // _kSecClassGenericPassword
-            {0x11dd27828L, 0}, // _kSecClassIdentity
-            {0x11dd27830L, 0}, // _kSecClassInternetPassword
-            {0x11dd27838L, 0}, // _kSecClassKey
-            {0x11dd27850L, 0}, // _kSecKeyAlgorithmECDHKeyExchangeStandard
-            {0x11dd27858L, 0}, // _kSecKeyAlgorithmECDSASignatureMessageX962SHA1
-            {0x11dd27860L, 0}, // _kSecKeyAlgorithmECDSASignatureMessageX962SHA224
-            {0x11dd27868L, 0}, // _kSecKeyAlgorithmECDSASignatureMessageX962SHA256
-            {0x11dd27870L, 0}, // _kSecKeyAlgorithmECDSASignatureMessageX962SHA384
-            {0x11dd27878L, 0}, // _kSecKeyAlgorithmECDSASignatureMessageX962SHA512
-            {0x11dd27880L, 0}, // _kSecKeyAlgorithmECIESEncryptionCofactorX963SHA256AESGCM
-            {0x11dd278e0L, 0}, // _kSecPrivateKeyAttrs
-            {0x11dd1f938L, 0}, // _kTTNetServerConfigChangeNotification
-            {0x11dd21578L, 0}, // _UIApplicationDidBecomeActiveNotification
-            {0x11dd21598L, 0}, // _UIApplicationDidFinishLaunchingNotification
-            {0x11dd21658L, 0}, // _UIApplicationWillEnterForegroundNotification
+        // _kSec* 与 Notification 常量槽：由 MachOChainedFixupsIndex 按符号名动态定位（兼容 16.0.0 与 16.3.0）。
+        String[] kSecSymbols = new String[]{
+            "_kSecAttrAccessControl",
+            "_kSecAttrAccessibleAfterFirstUnlock",
+            "_kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly",
+            "_kSecAttrApplicationTag",
+            "_kSecAttrIsPermanent",
+            "_kSecAttrKeyClass",
+            "_kSecAttrKeyClassPrivate",
+            "_kSecAttrKeyClassPublic",
+            "_kSecAttrKeySizeInBits",
+            "_kSecAttrKeyType",
+            "_kSecAttrKeyTypeEC",
+            "_kSecAttrKeyTypeECSECPrimeRandom",
+            "_kSecAttrKeyTypeRSA",
+            "_kSecAttrTokenID",
+            "_kSecAttrTokenIDSecureEnclave",
+            "_kSecClass",
+            "_kSecClassGenericPassword",
+            "_kSecClassIdentity",
+            "_kSecClassInternetPassword",
+            "_kSecClassKey",
+            "_kSecKeyAlgorithmECDHKeyExchangeStandard",
+            "_kSecKeyAlgorithmECDSASignatureMessageX962SHA1",
+            "_kSecKeyAlgorithmECDSASignatureMessageX962SHA224",
+            "_kSecKeyAlgorithmECDSASignatureMessageX962SHA256",
+            "_kSecKeyAlgorithmECDSASignatureMessageX962SHA384",
+            "_kSecKeyAlgorithmECDSASignatureMessageX962SHA512",
+            "_kSecKeyAlgorithmECIESEncryptionCofactorX963SHA256AESGCM",
+            "_kSecPrivateKeyAttrs",
+            "_kTTNetServerConfigChangeNotification",
+            "_UIApplicationDidBecomeActiveNotification",
+            "_UIApplicationDidFinishLaunchingNotification",
+            "_UIApplicationWillEnterForegroundNotification",
         };
-        for (long[] slot : kSecSlots) {
-            patchKSecConstantSlot(emu, objc, slot[0]);
+        int kSecPatched = 0;
+        for (String sym : kSecSymbols) {
+            for (long slotAddr : resolveFixupAllZeroSlots(sym)) {
+                patchKSecConstantSlot(emu, objc, slotAddr, sym);
+                kSecPatched++;
+            }
         }
 
         // Pre-allocate P-256 ECDSA key/pub/sig & SecAccessControl ObjC objects outside Arm64Svc.handle
@@ -2514,82 +2615,101 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                         return 0L;
                     }
                 }).peer;
-                for (long slotAddr = 0x11dd27400L; slotAddr < 0x11dd27600L; slotAddr += 8L) {
+                for (long slotAddr : resolveFixupAllZeroSlots(symName)) {
                     UnidbgPointer slot = UnidbgPointer.pointer(emu, slotAddr);
-                    if (slot != null && slot.getLong(0) == targetAddr) {
+                    if (slot != null && (slot.getLong(0) == targetAddr || slot.getLong(0) == 0L)) {
                         slot.setLong(0, stubPeer);
                     }
                 }
             }
         }
 
-        overwriteGotSlot(emu, 0x11dd27450L, "_SecAccessControlCreateWithFlags", new Arm64Svc("badger_sec_ac") {
+        overwriteGotSlots(emu, "_SecAccessControlCreateWithFlags", new Arm64Svc("badger_sec_ac") {
             @Override public long handle(Emulator<?> e) { return acPeer; }
         });
-        overwriteGotSlot(emu, 0x11dd274b8L, "_SecItemDelete", new Arm64Svc("badger_sec_item_delete") {
+        overwriteGotSlots(emu, "_SecItemDelete", new Arm64Svc("badger_sec_item_delete") {
             @Override public long handle(Emulator<?> e) { return 0L; }
         });
-        overwriteGotSlot(emu, 0x11dd274f0L, "_SecKeyCreateRandomKey", new Arm64Svc("badger_sec_random_key") {
+        overwriteGotSlots(emu, "_SecKeyCreateRandomKey", new Arm64Svc("badger_sec_random_key") {
             @Override public long handle(Emulator<?> e) { return fakePrivKeyPeer; }
         });
-        overwriteGotSlot(emu, 0x11dd274d8L, "_SecKeyCopyPublicKey", new Arm64Svc("badger_sec_copy_pub") {
+        overwriteGotSlots(emu, "_SecKeyCopyPublicKey", new Arm64Svc("badger_sec_copy_pub") {
             @Override public long handle(Emulator<?> e) { return fakePubKeyPeer; }
         });
-        overwriteGotSlot(emu, 0x11dd274c8L, "_SecKeyCopyExternalRepresentation", new Arm64Svc("badger_sec_copy_ext") {
+        overwriteGotSlots(emu, "_SecKeyCopyExternalRepresentation", new Arm64Svc("badger_sec_copy_ext") {
             @Override public long handle(Emulator<?> e) { return pubKeyDataPeer; }
         });
-        overwriteGotSlot(emu, 0x11dd274f8L, "_SecKeyCreateSignature", new Arm64Svc("badger_sec_sign") {
+        overwriteGotSlots(emu, "_SecKeyCreateSignature", new Arm64Svc("badger_sec_sign") {
             @Override public long handle(Emulator<?> e) { return sigDataPeer; }
         });
-        patchTicketGuardSecuritySlot(emu, 0x11dd274d0L); // _SecKeyCopyKeyExchangeResult
-        patchTicketGuardSecuritySlot(emu, 0x11dd27540L); // _SecKeyVerifySignature
+        for (long slotAddr : resolveFixupAllZeroSlots("_SecKeyCopyKeyExchangeResult", 0x11dd274d0L)) {
+            patchTicketGuardSecuritySlot(emu, slotAddr, "_SecKeyCopyKeyExchangeResult");
+        }
+        for (long slotAddr : resolveFixupAllZeroSlots("_SecKeyVerifySignature", 0x11dd27540L)) {
+            patchTicketGuardSecuritySlot(emu, slotAddr, "_SecKeyVerifySignature");
+        }
 
         // Patch Badger fid=1005 chained-fixup addend slots (+0x102a330 & +0x23453c) for
-        // SecKeyCreateRandomKey & SecKeyCopyPublicKey (left 0 in iOS 7.1 Security -> 0 - 0x102a330 crash at 0x10052500c).
-        if (sec != null) {
+        // SecKeyCreateRandomKey & SecKeyCopyPublicKey dynamically from MachOChainedFixupsIndex.
+        if (sec != null && machOIndex != null) {
             Symbol cleanSym1 = sec.findSymbolByName("_SecKeyGetTypeID", false);
             Symbol cleanSym2 = sec.findSymbolByName("_SecCertificateGetTypeID", false);
             long cleanAddr1 = cleanSym1 != null ? cleanSym1.getAddress() : sec.base + 0x1000L;
             long cleanAddr2 = cleanSym2 != null ? cleanSym2.getAddress() : cleanAddr1;
-            UnidbgPointer p1 = UnidbgPointer.pointer(emu, 0x11cd9b6b0L);
-            UnidbgPointer p2 = UnidbgPointer.pointer(emu, 0x11cd9b6b8L);
-            UnidbgPointer p3 = UnidbgPointer.pointer(emu, 0x120b31050L);
-            UnidbgPointer p4 = UnidbgPointer.pointer(emu, 0x120b31058L);
-            if (p1 != null) p1.setLong(0, cleanAddr1 + 0x102a330L);
-            if (p2 != null) p2.setLong(0, cleanAddr2 + 0x102a330L);
-            if (p3 != null) p3.setLong(0, cleanAddr1 + 0x23453cL);
-            if (p4 != null) p4.setLong(0, cleanAddr2 + 0x23453cL);
-            log.info("[UNIDBG-TRACE][Engine#{}][SEC-STUB] patched fid=1005 SecKey addend slots -> 0x{} / 0x{}",
-                engineId, Long.toHexString(cleanAddr1), Long.toHexString(cleanAddr2));
+            long slide = graceSlide();
+            int addendPatched = 0;
+            for (MachOChainedFixupsIndex.BindSlot bs : machOIndex.getNonZeroAddendSlots("_SecKeyCreateRandomKey")) {
+                UnidbgPointer p = UnidbgPointer.pointer(emu, bs.vmAddr + slide);
+                if (p != null) {
+                    p.setLong(0, cleanAddr1 + bs.addend);
+                    addendPatched++;
+                }
+            }
+            for (MachOChainedFixupsIndex.BindSlot bs : machOIndex.getNonZeroAddendSlots("_SecKeyCopyPublicKey")) {
+                UnidbgPointer p = UnidbgPointer.pointer(emu, bs.vmAddr + slide);
+                if (p != null) {
+                    p.setLong(0, cleanAddr2 + bs.addend);
+                    addendPatched++;
+                }
+            }
+            log.info("[UNIDBG-TRACE][Engine#{}][SEC-STUB] patched {} fid=1005 SecKey addend slots -> 0x{} / 0x{}",
+                engineId, addendPatched, Long.toHexString(cleanAddr1), Long.toHexString(cleanAddr2));
         }
 
         log.info("[UNIDBG-TRACE][Engine#{}][SEC-STUB] TicketGuard + Badger P-256 Security shims installed (kSec={})",
-            engineId, kSecSlots.length);
+            engineId, kSecPatched);
     }
 
-    private void overwriteGotSlot(Emulator<DarwinFileIO> emu, long slotAddress, String name, Arm64Svc svc) {
-        try {
-            UnidbgPointer slot = UnidbgPointer.pointer(emu, slotAddress);
-            if (slot == null) return;
-            long peer = emu.getSvcMemory().registerSvc(svc).peer;
-            slot.setLong(0, peer);
-            log.debug("[UNIDBG-TRACE][Engine#{}][SEC-STUB] overwrote GOT 0x{} ({}) -> 0x{}",
-                engineId, Long.toHexString(slotAddress), name, Long.toHexString(peer));
-        } catch (Throwable ex) {
-            log.warn("[UNIDBG-TRACE][Engine#{}][SEC-STUB] overwrite GOT 0x{} ({}) failed: {}",
-                engineId, Long.toHexString(slotAddress), name, ex.getMessage());
+    private void overwriteGotSlots(Emulator<DarwinFileIO> emu, String symbolName, Arm64Svc svc) {
+        java.util.List<Long> slots = resolveFixupAllZeroSlots(symbolName);
+        if (slots.isEmpty()) {
+            return;
+        }
+        long peer = emu.getSvcMemory().registerSvc(svc).peer;
+        for (long slotAddress : slots) {
+            try {
+                UnidbgPointer slot = UnidbgPointer.pointer(emu, slotAddress);
+                if (slot != null) {
+                    slot.setLong(0, peer);
+                    log.debug("[UNIDBG-TRACE][Engine#{}][SEC-STUB] overwrote GOT 0x{} ({}) -> 0x{}",
+                        engineId, Long.toHexString(slotAddress), symbolName, Long.toHexString(peer));
+                }
+            } catch (Throwable ex) {
+                log.warn("[UNIDBG-TRACE][Engine#{}][SEC-STUB] overwrite GOT 0x{} ({}) failed: {}",
+                    engineId, Long.toHexString(slotAddress), symbolName, ex.getMessage());
+            }
         }
     }
 
     /** 把 _kSec* / Notification 空槽绑定成指针指向真实 CFString 常量的全局变量（`NSString * const` 二级解引用语义）。 */
-    private void patchKSecConstantSlot(Emulator<DarwinFileIO> emu, ObjC objc, long slotAddress) {
+    private void patchKSecConstantSlot(Emulator<DarwinFileIO> emu, ObjC objc, long slotAddress, String symbolName) {
         try {
             UnidbgPointer slot = UnidbgPointer.pointer(emu, slotAddress);
             if (slot == null || slot.getLong(0) != 0L) {
                 return;
             }
-            String name = kSecSlotName(slotAddress);
-            NSString cfStr = objc.newString(name == null ? "kSec" : name);
+            String name = symbolName != null ? symbolName : "kSec";
+            NSString cfStr = objc.newString(name);
             if (cfStr == null) {
                 return;
             }
@@ -2611,13 +2731,13 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         }
     }
 
-    private void patchTicketGuardSecuritySlot(Emulator<DarwinFileIO> emu, long slotAddress) {
+    private void patchTicketGuardSecuritySlot(Emulator<DarwinFileIO> emu, long slotAddress, String symbolName) {
         try {
             UnidbgPointer slot = UnidbgPointer.pointer(emu, slotAddress);
             if (slot == null || slot.getLong(0) != 0L) {
                 return;
             }
-            final String name = kSecSlotName(slotAddress);
+            final String name = symbolName;
             long peer = emu.getSvcMemory().registerSvc(new Arm64Svc("ticketguard_security_stub") {
                 @Override
                 public long handle(Emulator<?> e) {
@@ -2636,56 +2756,6 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             log.warn("[UNIDBG-TRACE][Engine#{}][SEC-STUB] failed to patch TicketGuard Security slot 0x{}: {}",
                 engineId, Long.toHexString(slotAddress), ex.getMessage());
         }
-    }
-
-    /** 槽地址 → _kSec* / Security 符号名（仅用于日志）。 */
-    private static final Map<Long, String> SEC_SLOT_NAMES = buildSecSlotNames();    private static Map<Long, String> buildSecSlotNames() {
-        Map<Long, String> m = new java.util.HashMap<>();
-        m.put(0x11dd27450L, "_SecAccessControlCreateWithFlags");
-        m.put(0x11dd274b8L, "_SecItemDelete");
-        m.put(0x11dd274c8L, "_SecKeyCopyExternalRepresentation");
-        m.put(0x11dd274d0L, "_SecKeyCopyKeyExchangeResult");
-        m.put(0x11dd274d8L, "_SecKeyCopyPublicKey");
-        m.put(0x11dd274f0L, "_SecKeyCreateRandomKey");
-        m.put(0x11dd274f8L, "_SecKeyCreateSignature");
-        m.put(0x11dd27540L, "_SecKeyVerifySignature");
-        m.put(0x11dd275d0L, "kSecAttrAccessControl");
-        m.put(0x11dd275e8L, "kSecAttrAccessibleAfterFirstUnlock");
-        m.put(0x11dd275f0L, "kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly");
-        m.put(0x11dd27628L, "_kSecAttrApplicationTag");
-        m.put(0x11dd27690L, "_kSecAttrIsPermanent");
-        m.put(0x11dd27698L, "_kSecAttrKeyClass");
-        m.put(0x11dd276a0L, "_kSecAttrKeyClassPrivate");
-        m.put(0x11dd276a8L, "_kSecAttrKeyClassPublic");
-        m.put(0x11dd276b0L, "_kSecAttrKeySizeInBits");
-        m.put(0x11dd276b8L, "_kSecAttrKeyType");
-        m.put(0x11dd276c0L, "_kSecAttrKeyTypeEC");
-        m.put(0x11dd276c8L, "_kSecAttrKeyTypeECSECPrimeRandom");
-        m.put(0x11dd276d0L, "_kSecAttrKeyTypeRSA");
-        m.put(0x11dd27808L, "_kSecAttrTokenID");
-        m.put(0x11dd27810L, "_kSecAttrTokenIDSecureEnclave");
-        m.put(0x11dd27818L, "_kSecClass");
-        m.put(0x11dd27820L, "_kSecClassGenericPassword");
-        m.put(0x11dd27828L, "_kSecClassIdentity");
-        m.put(0x11dd27830L, "_kSecClassInternetPassword");
-        m.put(0x11dd27838L, "_kSecClassKey");
-        m.put(0x11dd27850L, "kSecKeyAlgorithmECDHKeyExchangeStandard");
-        m.put(0x11dd27858L, "kSecKeyAlgorithmECDSASignatureMessageX962SHA1");
-        m.put(0x11dd27860L, "kSecKeyAlgorithmECDSASignatureMessageX962SHA224");
-        m.put(0x11dd27868L, "kSecKeyAlgorithmECDSASignatureMessageX962SHA256");
-        m.put(0x11dd27870L, "kSecKeyAlgorithmECDSASignatureMessageX962SHA384");
-        m.put(0x11dd27878L, "kSecKeyAlgorithmECDSASignatureMessageX962SHA512");
-        m.put(0x11dd27880L, "kSecKeyAlgorithmECIESEncryptionCofactorX963SHA256AESGCM");
-        m.put(0x11dd278e0L, "_kSecPrivateKeyAttrs");
-        m.put(0x11dd1f938L, "kTTNetServerConfigChangeNotification");
-        m.put(0x11dd21578L, "UIApplicationDidBecomeActiveNotification");
-        m.put(0x11dd21598L, "UIApplicationDidFinishLaunchingNotification");
-        m.put(0x11dd21658L, "UIApplicationWillEnterForegroundNotification");
-        return m;
-    }
-
-    private static String kSecSlotName(long addr) {
-        return SEC_SLOT_NAMES.get(addr);
     }
 
     /**
@@ -2716,13 +2786,82 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         ObjcClass constDict = ensureConstantDictionaryClass(emu, objc);
         long dictIsa = constDict == null ? 0L : UnidbgPointer.nativeValue(constDict.getPointer());
         if (dictIsa != 0L) {
-            patchConstantIsaRangeToClass(emu, 0x11dc632b8L, 0x11dcb3060L, 40, dictIsa, "NSConstantDictionary");
+            MachOChainedFixupsIndex.SectionRange dictSec =
+                machOIndex != null ? machOIndex.getSection("__DATA_CONST", "__objc_dictobj") : null;
+            long slide = graceSlide();
+            long dictStart = dictSec != null ? (dictSec.vmAddr + slide)
+                : (activeBinaryProfile() == GraceBinaryProfile.V16_0_0 ? 0x11dc632b8L + slide : 0L);
+            long dictEnd = dictSec != null ? (dictSec.endVmAddr() + slide)
+                : (activeBinaryProfile() == GraceBinaryProfile.V16_0_0 ? 0x11dcb3060L + slide : 0L);
+            if (dictStart != 0L && dictEnd > dictStart) {
+                patchConstantIsaRangeToClass(emu, dictStart, dictEnd, 40, dictIsa, "NSConstantDictionary");
+            }
         }
 
-        // 暂不扫描/填充 arraydata 的零槽：其 bind ordinal 不在已加载内存中保留，
-        // 将所有零值当作 kCFBooleanTrue 会静默破坏 false/空集合常量的语义。
+        // 按 chained-fixups 精确符号补齐 ___NSArray0__struct / ___NSDictionary0__struct / ___kCFBooleanTrue / ___kCFBooleanFalse，
+        // 避免 iOS 7.1 CoreFoundation 缺失现代静态常量符号导致 NSConstantDictionary 出现 nil 值抛 NSInvalidArgumentException。
+        patchFoundationConstantObjectSlots(emu, objc);
+
         log.info("[UNIDBG-TRACE][Engine#{}][CONST-SHIM] NSConstantDictionary class installed at 0x{}",
             engineId, Long.toHexString(dictIsa));
+    }
+
+    private void patchFoundationConstantObjectSlots(Emulator<DarwinFileIO> emu, ObjC objc) {
+        if (machOIndex == null) {
+            return;
+        }
+        try {
+            Module cfMod = emu.getMemory().findModule("CoreFoundation");
+            Symbol cfRetain = cfMod != null ? cfMod.findSymbolByName("_CFRetain", false) : null;
+            ObjcClass nsArrayCls = objc.lookUpClass("NSArray");
+            ObjcClass nsDictCls = objc.lookUpClass("NSDictionary");
+            ObjcClass nsNumCls = objc.lookUpClass("NSNumber");
+
+            ObjcObject emptyArr = nsArrayCls != null ? nsArrayCls.callObjc("array") : null;
+            ObjcObject emptyDict = nsDictCls != null ? nsDictCls.callObjc("dictionary") : null;
+            ObjcObject boolTrue = nsNumCls != null ? nsNumCls.callObjc("numberWithBool:", 1L) : null;
+            ObjcObject boolFalse = nsNumCls != null ? nsNumCls.callObjc("numberWithBool:", 0L) : null;
+
+            long emptyArrPeer = emptyArr != null ? UnidbgPointer.nativeValue(emptyArr.getPointer()) : 0L;
+            long emptyDictPeer = emptyDict != null ? UnidbgPointer.nativeValue(emptyDict.getPointer()) : 0L;
+            long boolTruePeer = boolTrue != null ? UnidbgPointer.nativeValue(boolTrue.getPointer()) : 0L;
+            long boolFalsePeer = boolFalse != null ? UnidbgPointer.nativeValue(boolFalse.getPointer()) : 0L;
+            if (cfRetain != null) {
+                for (long p : new long[]{emptyArrPeer, emptyDictPeer, boolTruePeer, boolFalsePeer}) {
+                    if (p != 0L) {
+                        for (int i = 0; i < 16; i++) {
+                            cfRetain.call(emu, p);
+                        }
+                    }
+                }
+            }
+            int arrCnt = patchZeroSlotsWithPeer(emu, "___NSArray0__struct", emptyArrPeer);
+            int dictCnt = patchZeroSlotsWithPeer(emu, "___NSDictionary0__struct", emptyDictPeer);
+            int trueCnt = patchZeroSlotsWithPeer(emu, "___kCFBooleanTrue", boolTruePeer);
+            int falseCnt = patchZeroSlotsWithPeer(emu, "___kCFBooleanFalse", boolFalsePeer);
+            if (arrCnt + dictCnt + trueCnt + falseCnt > 0) {
+                log.info("[UNIDBG-TRACE][Engine#{}][CONST-SHIM] patched constant singleton slots: NSArray0={} NSDict0={} CFBoolTrue={} CFBoolFalse={}",
+                    engineId, arrCnt, dictCnt, trueCnt, falseCnt);
+            }
+        } catch (Throwable t) {
+            log.warn("[UNIDBG-TRACE][Engine#{}][CONST-SHIM] patchFoundationConstantObjectSlots failed: {}",
+                engineId, t.getMessage());
+        }
+    }
+
+    private int patchZeroSlotsWithPeer(Emulator<DarwinFileIO> emu, String symbolName, long peer) {
+        if (peer == 0L) {
+            return 0;
+        }
+        int patched = 0;
+        for (long slotAddr : resolveFixupAllZeroSlots(symbolName)) {
+            UnidbgPointer slot = UnidbgPointer.pointer(emu, slotAddr);
+            if (slot != null && slot.getLong(0) == 0L) {
+                slot.setLong(0, peer);
+                patched++;
+            }
+        }
+        return patched;
     }
 
     /**
@@ -3589,7 +3728,28 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
     private final Map<String, AtomicLong> sysctlNameHits = new ConcurrentHashMap<>();
     /** DYLD 画像：_dyld_image_count / _dyld_get_image_name 调用统计（诊断 8.67 只露出 8 个 dylib）。 */
     private final AtomicLong dyldCountCalls = new AtomicLong();
-    /** dyld_get_image_name 路径字符串缓存：避免每次调用都耗尽 SvcMemory（从不 free）。 */
+    /** 只读 C 字符串池（普通堆内存，不消耗 64KB 可执行 SvcMemory）：用于 dyld_get_image_name 与 dladdr 路径缓存。 */
+    private volatile com.github.unidbg.memory.MemoryBlock roStrPoolBlock;
+    private volatile int roStrPoolOffset;
+    private final Object roStrPoolLock = new Object();
+
+    private long allocReadOnlyCString(Emulator<?> emu, String text) {
+        byte[] bytes = (text + "\0").getBytes(StandardCharsets.UTF_8);
+        synchronized (roStrPoolLock) {
+            if (roStrPoolBlock == null || roStrPoolOffset + bytes.length > 65536) {
+                roStrPoolBlock = emu.getMemory().malloc(Math.max(65536, bytes.length + 16), true);
+                permanentNativeBlocks.add(roStrPoolBlock);
+                roStrPoolOffset = 0;
+            }
+            int off = roStrPoolOffset;
+            UnidbgPointer ptr = roStrPoolBlock.getPointer();
+            ptr.write(off, bytes, 0, bytes.length);
+            roStrPoolOffset = (off + bytes.length + 7) & ~7;
+            return ptr.peer + off;
+        }
+    }
+
+    /** dyld_get_image_name 路径字符串缓存：使用普通堆字符串池，避免消耗 64KB SvcMemory。 */
     private final Map<String, Long> dyldPathCache = new ConcurrentHashMap<>();
     private final AtomicLong dyldNameCalls = new AtomicLong();
     private final java.util.Set<Integer> dyldNameIndexes =
@@ -3614,10 +3774,11 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             }
             File cacheDir = new File(System.getProperty("unidbg.graceCacheDir",
                 new File(System.getProperty("user.home"), ".unidbg-cache").getAbsolutePath()));
-            File cache = new File(cacheDir, "Grace-16000047.sparse");
+            String verTag = activeBundleVersion();
+            File cache = new File(cacheDir, "Grace-" + verTag + ".sparse");
             // 优先使用完整解压文件（存在即用，零拷贝）——稀疏文件只有头+签名段，
             // 若 SDK 做页哈希/整体校验会失败（8.14 仍 !noperm!），故用完整副本。
-            File full = new File(cacheDir, "Grace-16000047.full");
+            File full = new File(cacheDir, "Grace-" + verTag + ".full");
             if (full.isFile() && full.length() > 0) {
                 log.info("[UNIDBG-TRACE][Engine#{}][CODESIG] using full Grace cache {} ({}B)",
                     engineId, full.getAbsolutePath(), full.length());
@@ -3678,7 +3839,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             if (!cacheDir.exists() && !cacheDir.mkdirs()) {
                 return null;
             }
-            File tmp = new File(cacheDir, "Grace-16000047.sparse.tmp");
+            File tmp = new File(cacheDir, "Grace-" + verTag + ".sparse.tmp");
             try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(tmp, "rw")) {
                 raf.setLength(totalSize);
                 raf.seek(0);
@@ -3868,7 +4029,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
     /** 把 /private/var/containers/.../Grace.app 的目录结构与关键文件镜像到 /var/containers/... 侧。 */
     private void mirrorBundleToVarSide() {
         try {
-            String rel = System.getProperty("unidbg.fsTopDir", "16000047");
+            String rel = activeFsTopDir();
             File priv = new File(workDir, rel + "/private/var/containers/Bundle/Application");
             File varSide = new File(workDir, rel + "/var/containers/Bundle/Application");
             File[] apps = priv.isDirectory() ? priv.listFiles(File::isDirectory) : null;
@@ -4006,7 +4167,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
     /** 按已加载模块的映射后路径在虚拟 FS 里创建空存根，保证 access()/fstatat() 能通过。 */
     private void seedLoadedModulePaths(Emulator<DarwinFileIO> emu) {
         try {
-            String rel = System.getProperty("unidbg.fsTopDir", "16000047");
+            String rel = activeFsTopDir();
             File root = new File(workDir, rel);
             int seeded = 0;
             for (Module m : emu.getMemory().getLoadedModules()) {
@@ -4893,10 +5054,10 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                 log.info("[UNIDBG-TRACE][Engine#{}][UIKIT-SHIM] NSProcessInfo iOS 16.1.1 shims installed", engineId);
             }
 
-            // _NXGetLocalArchInfo (GOT @ 0x11dd27d30): unidbg 默认返回 NULL，导致 MetaSec 后台线程
-            // 0x11344a2b4 读取 info->description ([x0, #0x18]) 时触发 Read addr=0x18 崩溃。
+            // _NXGetLocalArchInfo (GOT 动态解析): unidbg 默认返回 NULL，导致读取 info->description 时崩溃。
             // 构造真实 iPhone 12 (A14 arm64e) NXArchInfo 结构体并覆写 GOT 槽。
-            UnidbgPointer nxArchGot = UnidbgPointer.pointer(emu, 0x11dd27d30L);
+            long nxArchSlot = resolveFixupZeroSlot("_NXGetLocalArchInfo", 0x11dd27d30L);
+            UnidbgPointer nxArchGot = nxArchSlot != 0L ? UnidbgPointer.pointer(emu, nxArchSlot) : null;
             if (nxArchGot != null) {
                 com.github.unidbg.memory.MemoryBlock archNameBlk = emu.getMemory().malloc(16, true);
                 archNameBlk.getPointer().setString(0, "arm64e");
@@ -4915,13 +5076,14 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                 nxStub.setInt(4, 0xd65f03c0); // ret
                 nxStub.setLong(8, infoPeer);
                 nxArchGot.setLong(0, nxStub.peer);
-                log.info("[UNIDBG-TRACE][Engine#{}][SYM-STUB] patched _NXGetLocalArchInfo GOT 0x11dd27d30 -> 0x{} (arm64e)",
-                    engineId, Long.toHexString(nxStub.peer));
+                log.info("[UNIDBG-TRACE][Engine#{}][SYM-STUB] patched _NXGetLocalArchInfo GOT 0x{} -> 0x{} (arm64e)",
+                    engineId, Long.toHexString(nxArchSlot), Long.toHexString(nxStub.peer));
             }
-            // _res_9_ninit (GOT @ 0x11dd29c30): 离线 unidbg 下尝试通过 dnsinfo XPC 联系 mDNSResponder，
-            // 会永久死锁在 semaphore_wait_trap (-36)，直接卡死 MetaSec /ri/report 与 /sdi/get_token 两条后台采集线程。
+            // _res_9_ninit (GOT 动态解析): 离线 unidbg 下尝试通过 dnsinfo XPC 联系 mDNSResponder，
+            // 会永久死锁在 semaphore_wait_trap (-36)，直接卡死后台采集线程。
             // 填充真实可用 DNS 服务器（223.5.5.5:53）到 struct __res_9_state（nscount@+0x10, nsaddr_list[0]@+0x18）并返回 0。
-            UnidbgPointer resNinitGot = UnidbgPointer.pointer(emu, 0x11dd29c30L);
+            long resNinitSlot = resolveFixupZeroSlot("_res_9_ninit", 0x11dd29c30L);
+            UnidbgPointer resNinitGot = resNinitSlot != 0L ? UnidbgPointer.pointer(emu, resNinitSlot) : null;
             if (resNinitGot != null) {
                 UnidbgPointer resStub = emu.getSvcMemory().registerSvc(new com.github.unidbg.arm.Arm64Svc("res_9_ninit") {
                     @Override
@@ -4941,8 +5103,8 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                     }
                 });
                 resNinitGot.setLong(0, resStub.peer);
-                log.info("[UNIDBG-TRACE][Engine#{}][SYM-STUB] patched _res_9_ninit GOT 0x11dd29c30 -> 0x{} (DNS 223.5.5.5)",
-                    engineId, Long.toHexString(resStub.peer));
+                log.info("[UNIDBG-TRACE][Engine#{}][SYM-STUB] patched _res_9_ninit GOT 0x{} -> 0x{} (DNS 223.5.5.5)",
+                    engineId, Long.toHexString(resNinitSlot), Long.toHexString(resStub.peer));
             }
         } catch (Throwable e) {
             log.warn("[UNIDBG-TRACE][Engine#{}][UIKIT-SHIM-WARN] {}", engineId, e.toString());
@@ -5015,23 +5177,34 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             com.github.unidbg.memory.MemoryBlock defTypes = emu.getMemory().malloc(16, true);
             defTypes.getPointer().setString(0, "@32@0:8@16@24");
             long objectForKeySel = UnidbgPointer.nativeValue(objc.registerName("objectForKey:"));
+            long msgSendAddr = objcMsgSend != null ? objcMsgSend.getAddress() : 0L;
+            UnidbgPointer sharedObjWithDefault = msgSendAddr != 0L
+                ? buildBtdDictObjectStub(emu, msgSendAddr, objectForKeySel, true) : null;
+            UnidbgPointer sharedObjNoDefault = msgSendAddr != 0L
+                ? buildBtdDictObjectStub(emu, msgSendAddr, objectForKeySel, false) : null;
+            Map<String, UnidbgPointer> sharedNumberStubs = msgSendAddr != 0L
+                ? buildBtdNumberForKeyStubs(emu, msgSendAddr, msgSendAddr, objectForKeySel)
+                : java.util.Collections.emptyMap();
             int registered = 0;
-            for (String className : new String[]{"NSDictionary", "__NSCFDictionary", "__NSDictionaryM",
-                "__NSDictionaryI", "NSMutableDictionary"}) {
+            for (String className : new String[]{"NSDictionary", "NSConstantDictionary", "__NSCFDictionary",
+                "__NSDictionaryM", "__NSDictionaryI", "NSMutableDictionary"}) {
                 ObjcClass dictCls = objc.lookUpClass(className);
                 if (dictCls == null) {
                     continue;
                 }
-                UnidbgPointer classObjectForKeyImp = objc.getMethodImplementation(dictCls, "objectForKey:");
-                if (classObjectForKeyImp == null) {
-                    log.warn("[UNIDBG-TRACE][Engine#{}][BTD-SHIM] -[{} objectForKey:] not resolvable, skip btd getters",
-                        engineId, className);
-                    continue;
+                UnidbgPointer objWithDefault = sharedObjWithDefault;
+                UnidbgPointer objNoDefault = sharedObjNoDefault;
+                Map<String, UnidbgPointer> numberStubs = sharedNumberStubs;
+                if (objWithDefault == null || objNoDefault == null) {
+                    UnidbgPointer classObjectForKeyImp = objc.getMethodImplementation(dictCls, "objectForKey:");
+                    if (classObjectForKeyImp == null) {
+                        log.warn("[UNIDBG-TRACE][Engine#{}][BTD-SHIM] -[{} objectForKey:] not resolvable, skip btd getters",
+                            engineId, className);
+                        continue;
+                    }
+                    objWithDefault = buildBtdDictObjectStub(emu, classObjectForKeyImp.peer, objectForKeySel, true);
+                    objNoDefault = buildBtdDictObjectStub(emu, classObjectForKeyImp.peer, objectForKeySel, false);
                 }
-                UnidbgPointer objWithDefault = buildBtdDictObjectStub(emu, classObjectForKeyImp.peer, objectForKeySel, true);
-                UnidbgPointer objNoDefault = buildBtdDictObjectStub(emu, classObjectForKeyImp.peer, objectForKeySel, false);
-                Map<String, UnidbgPointer> numberStubs = objcMsgSend == null ? java.util.Collections.emptyMap()
-                    : buildBtdNumberForKeyStubs(emu, objcMsgSend.getAddress(), classObjectForKeyImp.peer, objectForKeySel);
                 for (String sName : new String[]{
                     "btd_dictionaryValueForKey:",
                     "btd_stringValueForKey:",
@@ -7033,7 +7206,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         }
         try {
             long base = graceBase();
-            final long target = base + 0x133f5604L;
+            final long target = base + activeBinaryProfile().msF4EntryOffset;
             final java.io.File dir = dumpEnabled
                 ? new java.io.File(System.getenv().getOrDefault("UNIDBG_MS_DUMP_F4_DIR", "/tmp/ms_f4_dumps"))
                 : null;
@@ -7855,7 +8028,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             return;
         }
         try {
-            String rel = System.getProperty("unidbg.fsTopDir", "16000047");
+            String rel = activeFsTopDir();
             // 真机 iOS 必存在只读 /Applications 目录；缺失会导致 fid=1003 access("/Applications", R_OK) 失败并触发 1003.7="1"
             File appsDir = new File(workDir, rel + "/Applications");
             if (!appsDir.exists()) {
@@ -7969,7 +8142,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
      */
     private void seedSystemBaselineFiles() {
         try {
-            String rel = System.getProperty("unidbg.fsTopDir", "16000047");
+            String rel = activeFsTopDir();
             File root = new File(workDir, rel);
             String hosts = "127.0.0.1\tlocalhost\n::1\tlocalhost\n";
             String plist = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
@@ -8425,23 +8598,13 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                         // 系统框架 -> /System/Library/Frameworks/<Fw>.framework/<Fw>，Grace -> /private/var/containers/...）
                         // 注意：SvcMemory.allocate 从不 free，必须按路径字符串缓存，避免每次调用都耗尽 SvcMemory
                         final String fp2 = mapDyldImagePath(mods.get(idx).getPath(), mods.get(idx).name);
-                        return dyldPathCache.computeIfAbsent(fp2, p -> {
-                            byte[] pb = (p + "\0").getBytes(StandardCharsets.UTF_8);
-                            UnidbgPointer pm = e.getSvcMemory().allocate(pb.length + 1, "dyld_path");
-                            pm.write(0, pb, 0, pb.length);
-                            return pm.peer;
-                        });
+                        return dyldPathCache.computeIfAbsent(fp2, p -> allocReadOnlyCString(e, p));
                     }
                     // 再查额外系统框架注入列表
                     int extraIdx = idx - totalReal;
                     if (extraIdx >= 0 && extraIdx < extraSysPaths.size()) {
                         String sysPath = extraSysPaths.get(extraIdx);
-                        return dyldPathCache.computeIfAbsent(sysPath, p -> {
-                            byte[] pb = (p + "\0").getBytes(StandardCharsets.UTF_8);
-                            UnidbgPointer pm = e.getSvcMemory().allocate(pb.length + 1, "dyld_syspath");
-                            pm.write(0, pb, 0, pb.length);
-                            return pm.peer;
-                        });
+                        return dyldPathCache.computeIfAbsent(sysPath, p -> allocReadOnlyCString(e, p));
                     }
                     return 0L;
                 }
@@ -8534,11 +8697,9 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                     if (known != null) {
                         return known;
                     }
-                    byte[] bytes = (path + "\0").getBytes(StandardCharsets.UTF_8);
-                    UnidbgPointer pm = emu.getSvcMemory().allocate(bytes.length, "dladdr_path");
-                    pm.write(0, bytes, 0, bytes.length);
-                    dladdrPathPeers.put(path, pm.peer);
-                    return pm.peer;
+                    long peer = allocReadOnlyCString(emu, path);
+                    dladdrPathPeers.put(path, peer);
+                    return peer;
                 }
 
                 @Override
@@ -8699,7 +8860,8 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             }
             if (ttNetCls != null && nsArrayCls != null) {
                 long ttNetClsPeer = UnidbgPointer.nativeValue(ttNetCls.getPointer());
-                UnidbgPointer classRefSlot = UnidbgPointer.pointer(emu, 0x11f69b170L);
+                long ttNetClassRefAddr = resolveFixupZeroSlot("_OBJC_CLASS_$_TTNetworkManager", 0x11f69b170L);
+                UnidbgPointer classRefSlot = ttNetClassRefAddr != 0L ? UnidbgPointer.pointer(emu, ttNetClassRefAddr) : null;
                 if (classRefSlot != null && classRefSlot.getLong(0) == 0L) {
                     classRefSlot.setLong(0, ttNetClsPeer);
                 }
@@ -8785,8 +8947,10 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             }
             final long accelArrPeer = accelArrBlk.getPointer().peer;
             final long gyroArrPeer = gyroArrBlk.getPointer().peer;
+            GraceBinaryProfile prof = activeBinaryProfile();
+            long slide = graceSlide();
             IHookZz hz = HookZz.getInstance(emu);
-            hz.replace(0x101040150L, new ReplaceCallback() {
+            hz.replace(prof.badgerFid32MotionAddr + slide, new ReplaceCallback() {
                 @Override
                 public HookStatus onCall(Emulator<?> e, long originFunction) {
                     long outStruct = ((EditableArm64RegisterContext) e.getContext()).getXLong(8); // indirect return struct pointer in x8
@@ -8801,16 +8965,15 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                     return HookStatus.LR(e, 0L);
                 }
             });
-            // Note: 0x1010735d4 frees the struct populated by 0x101040150; make it no-op so static sample buffers stay valid
-            hz.replace(0x1010735d4L, new ReplaceCallback() {
+            // Free stub for the struct populated by fid=32 motion collector so static sample buffers stay valid
+            hz.replace(prof.badgerFid32FreeAddr + slide, new ReplaceCallback() {
                 @Override
                 public HookStatus onCall(Emulator<?> e, long originFunction) {
                     return HookStatus.LR(e, 0L);
                 }
             });
-            // 4. fid=1005 inline-hook detector (0x100fa2158): unidbg HookZz trampolines trip bits 1/10/11 -> 3075;
-            // real non-hooked iPhone13,2 captures return 1 consistently.
-            hz.replace(0x100fa2158L, new ReplaceCallback() {
+            // 4. fid=1005 inline-hook detector: real non-hooked iPhone13,2 captures return 1 consistently.
+            hz.replace(prof.badgerFid1005DetectorAddr + slide, new ReplaceCallback() {
                 @Override
                 public HookStatus onCall(Emulator<?> e, long originFunction) {
                     return HookStatus.LR(e, 1L);
@@ -8834,7 +8997,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                 }
             }
         }
-        return "16000047/var/mobile/Containers/Data/Application";
+        return activeBundleVersion() + "/var/mobile/Containers/Data/Application";
     }
 
     private static void copyDirectory(File src, File dst) throws java.io.IOException {
@@ -9433,7 +9596,8 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         }
         try {
             long base = graceBase();
-            long targetAddr = base + 0x134d5fbcL;
+            GraceBinaryProfile prof = activeBinaryProfile();
+            long targetAddr = base + prof.msHttpPostOffset;
             IHookZz hookZz = HookZz.getInstance(emu);
             // 0. unidbg UniThreadDispatcher 并发调度多个 BsdThread 时共用同一 TLS autorelease pool 槽位，
             //    跨线程交叉 pop 会造成重复释放崩溃（addr=0x20）。仅在 runThreads 期间跳过 pop 即可隔离。
@@ -9466,18 +9630,18 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                 });
             }
             // 1. 让 MS_NetworkReachability.ms_currentReachabilityStatus 返回 1 (WiFi 可达)，
-            //    避免离线 SCNetworkReachabilityGetFlags 失败导致 0x1133c2918 走 -106 断网短路。
-            hookZz.replace(base + 0x13430f0cL, new ReplaceCallback() {
+            //    避免离线 SCNetworkReachabilityGetFlags 失败导致断网短路。
+            hookZz.replace(base + prof.msReachabilityStatusOffset, new ReplaceCallback() {
                 @Override
                 public HookStatus onCall(Emulator<?> e, long originFunction) {
                     return HookStatus.LR(e, 1L);
                 }
             });
             // 1b. 推进 MetaSec 内部 MessageLoop 延迟任务队列的虚拟单调时钟：
-            //     Grace+0x15ebb59c (GOT 0x11dd22458) = std::chrono::steady_clock::now()；
-            //     Grace+0x1348c4bc = Event::TimedWait(event, delay_ms)，unidbg psynch_cvwait 不会推进时间，
-            //     会导致 MessagePump::Run (0x113462010) 忙等死循环而无法触发冷启动延迟上报。
-            long steadyNowTarget = readU64FromBackend(emu, base + 0x1dd22458L);
+            //     GOT(__ZNSt3__16chrono12steady_clock3nowEv) = std::chrono::steady_clock::now()；
+            //     Event::TimedWait(event, delay_ms) 在 unidbg psynch_cvwait 下不会推进时间。
+            long steadyNowGotSlot = resolveFixupZeroSlot("__ZNSt3__16chrono12steady_clock3nowEv", 0x11dd22458L);
+            long steadyNowTarget = steadyNowGotSlot != 0L ? readU64FromBackend(emu, steadyNowGotSlot) : 0L;
             if (steadyNowTarget > 0x10000L) {
                 hookZz.replace(steadyNowTarget, new ReplaceCallback() {
                     @Override
@@ -9497,7 +9661,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                 log.info("[UNIDBG-TRACE][Engine#{}][MS-HTTP-CAP] hooked steady_clock::now at 0x{}",
                     engineId, Long.toHexString(steadyNowTarget));
             }
-            hookZz.replace(base + 0x1348c4bcL, new ReplaceCallback() {
+            hookZz.replace(base + prof.msEventTimedWaitOffset, new ReplaceCallback() {
                 @Override
                 public HookStatus onCall(Emulator<?> e, long originFunction) {
                     if (!suppressAutoreleasePopForBgThreads) {
@@ -9589,8 +9753,8 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                     return HookStatus.LR(e, 400L);
                 }
             });
-            log.info("[UNIDBG-TRACE][Engine#{}][MS-HTTP-CAP] installed hook on Grace+0x134d5fbc (0x{})",
-                engineId, Long.toHexString(targetAddr));
+            log.info("[UNIDBG-TRACE][Engine#{}][MS-HTTP-CAP] installed hook on Grace+0x{} (0x{})",
+                engineId, Long.toHexString(prof.msHttpPostOffset), Long.toHexString(targetAddr));
         } catch (Throwable t) {
             log.warn("[UNIDBG-TRACE][Engine#{}][MS-HTTP-CAP] failed to install hook: {}", engineId, t.getMessage());
         }
@@ -9611,7 +9775,7 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
             dataBlk.getPointer().setByte(len, (byte) 0);
 
             com.github.unidbg.memory.MemoryBlock bufBlk = emu.getMemory().malloc(24, true);
-            bufBlk.getPointer().setLong(0x00, graceBase() + 0x1ce00c70L); // ByteBuf vtable (0x11ce00c70)
+            bufBlk.getPointer().setLong(0x00, graceBase() + activeBinaryProfile().msByteBufVtableOffset); // ByteBuf vtable
             bufBlk.getPointer().setInt(0x08, len + 1);                         // capacity
             bufBlk.getPointer().setInt(0x0c, len);                             // length
             bufBlk.getPointer().setLong(0x10, dataBlk.getPointer().peer);      // dataPtr
@@ -10649,6 +10813,8 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                     if (handlerCls == null) {
                         return new BadgerCollectResult(null, 0, "", false, "handler class not found: " + BADGER_HANDLER_CLASS);
                     }
+                    GraceBinaryProfile prof = activeBinaryProfile();
+                    long slide = graceSlide();
                     if (!badgerBootstrapped) {
                         objc.msgSend(emu, handlerCls, objc.registerName("p_b_init"));
                         String fConfig = System.getProperty("dtrait.fConfig", DEFAULT_BADGER_F_CONFIG);
@@ -10656,14 +10822,15 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                             com.github.unidbg.memory.MemoryBlock fcBlk = emu.getMemory().malloc(fConfig.length() + 16, true);
                             try {
                                 fcBlk.getPointer().setString(0, fConfig);
-                                emu.eFunc(0x100f969b8L, fcBlk.getPointer().peer);
+                                emu.eFunc(prof.badgerSetFConfigAddr + slide, fcBlk.getPointer().peer);
                             } finally {
                                 try { fcBlk.free(); } catch (Throwable ignored) {}
                             }
                         }
                         objc.msgSend(emu, handlerCls, objc.registerName("heB1Baq2esRZogpPcQ37V7xkc"));
                         badgerBootstrapped = true;
-                        log.info("[BADGER][Engine#{}] bootstrapped +p_b_init -> f_config -> +heB1Baq2esRZogpPcQ37V7xkc", engineId);
+                        log.info("[BADGER][Engine#{}] bootstrapped +p_b_init -> f_config(0x{}) -> +heB1Baq2esRZogpPcQ37V7xkc",
+                            engineId, Long.toHexString(prof.badgerSetFConfigAddr + slide));
                     }
                     ctx.callObjc("setBadgerScene:", 23L);
                     ctx.callObjc("setCollectMode:", 3L);
@@ -10679,24 +10846,28 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                     if (deviceId != null && !deviceId.isEmpty()) {
                         ctx.callObjc("setDeviceId:", objc.newString(deviceId));
                         ctx.callObjc("setChallengeOriginKey:", objc.newString(deviceId));
-                        // Sync device_id into Badger C++ global state (0x1219bccd0 = base+0x80 via sub_100fcb1e8)
+                        // Sync device_id into Badger C++ global state (base+0x80)
                         // so HKDF-SHA256 info = device_id + hw_machine + u32_le(sid) matches server-side decryption.
                         com.github.unidbg.memory.MemoryBlock didBlk = emu.getMemory().malloc(deviceId.length() + 16, true);
                         try {
                             didBlk.getPointer().setString(0, deviceId);
-                            emu.eFunc(0x100fcb1e8L, didBlk.getPointer().peer, 1L);
+                            emu.eFunc(prof.badgerSetDeviceIdAddr + slide, didBlk.getPointer().peer, 1L);
                         } finally {
                             try { didBlk.free(); } catch (Throwable ignored) {}
                         }
+                        if (resolvedBadgerSecTsSlot == 0L && deviceId.length() >= 8) {
+                            discoverBadgerSecTsSlotsInBss(emu, deviceId);
+                        }
                     } else {
-                        emu.eFunc(0x100fcb1e8L, 0L, 1L);
+                        emu.eFunc(prof.badgerSetDeviceIdAddr + slide, 0L, 1L);
                     }
-                    // Sync s_ts (base+0x100 = 0x1219bcd50, char[64]) & s_ts_v2 callback (base+0xf8 = 0x1219bcd48, int64_t(*)(void))
+                    // Sync s_ts (base+0x100, char[64]) & s_ts_v2 callback (base+0xf8, int64_t(*)(void))
                     // from upstream bd-ticket-guard-sec-ts / bd-ticket-guard-ts response headers;
                     // always zero-fill when omitted so stale values never leak across reused emulator requests.
-                    long slide = graceModule != null ? graceModule.base : 0L;
-                    UnidbgPointer stsV2FnSlot = UnidbgPointer.pointer(emu, 0x1219bcd48L + slide);
-                    UnidbgPointer stsPtr = UnidbgPointer.pointer(emu, 0x1219bcd50L + slide);
+                    long stsV2Addr = resolvedBadgerSecTsV2Slot != 0L ? (resolvedBadgerSecTsV2Slot + slide) : 0L;
+                    long stsAddr = resolvedBadgerSecTsSlot != 0L ? (resolvedBadgerSecTsSlot + slide) : 0L;
+                    UnidbgPointer stsV2FnSlot = stsV2Addr != 0L ? UnidbgPointer.pointer(emu, stsV2Addr) : null;
+                    UnidbgPointer stsPtr = stsAddr != 0L ? UnidbgPointer.pointer(emu, stsAddr) : null;
                     if (stsV2FnSlot != null && stsPtr != null) {
                         byte[] zero64 = new byte[64];
                         if (secTs != null && !secTs.isEmpty()) {
@@ -11513,16 +11684,11 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
      * generateOriginDtrait 见两者非空即直接复用，必须一并清空才会按新设备重算。
      */
     private void resetNativeDtraitCollectorCaches(Emulator<DarwinFileIO> emu) {
-        long[] slots = new long[]{
-            0x1219bf7c8L, 0x1219bf7c0L,
-            0x1219bf860L, 0x1219bf858L,
-            0x1219bf870L, 0x1219bf868L,
-            0x1219bf880L, 0x1219bf878L,
-            0x1219bf890L, 0x1219bf888L,
-            0x1219bf838L, 0x1219bf840L,
-        };
+        long[] slots = activeBinaryProfile().dtraitCollectorCacheSlots;
+        long slide = graceSlide();
         int cleared = 0;
-        for (long addr : slots) {
+        for (long rawAddr : slots) {
+            long addr = rawAddr + slide;
             try {
                 UnidbgPointer p = UnidbgPointer.pointer(emu, addr);
                 if (p != null) {
@@ -11536,6 +11702,58 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
         }
         log.info("[UNIDBG-TRACE][Engine#{}][DTRAIT] reset native dtrait collector caches ({}/{})",
             engineId, cleared, slots.length);
+    }
+
+    /** 运行期扫描 __DATA,__bss 定位 Badger 全局状态中刚写入的 device_id (base+0x80)，推导 s_ts_v2 (+0xf8) 与 s_ts (+0x100)。 */
+    private void discoverBadgerSecTsSlotsInBss(Emulator<DarwinFileIO> emu, String deviceId) {
+        if (machOIndex == null || deviceId == null || deviceId.length() < 8) {
+            return;
+        }
+        MachOChainedFixupsIndex.SectionRange bss = machOIndex.getSection("__DATA", "__bss");
+        if (bss == null || bss.size <= 0L) {
+            return;
+        }
+        byte[] needle = (deviceId + "\0").getBytes(StandardCharsets.UTF_8);
+        long slide = graceSlide();
+        long start = bss.vmAddr + slide;
+        long end = bss.endVmAddr() + slide;
+        final int chunkSize = 256 * 1024;
+        for (long addr = start; addr < end; addr += chunkSize) {
+            int len = (int) Math.min(chunkSize + needle.length, end - addr);
+            try {
+                byte[] buf = emu.getBackend().mem_read(addr, len);
+                int idx = indexOfBytes(buf, needle);
+                if (idx >= 0) {
+                    long didVm = (addr + idx) - slide;
+                    resolvedBadgerSecTsV2Slot = didVm + 0x78L;
+                    resolvedBadgerSecTsSlot = didVm + 0x80L;
+                    log.info("[BADGER][Engine#{}][BSS-DISCOVER] didAddr=0x{} -> s_ts_v2=0x{} s_ts=0x{}",
+                        engineId, Long.toHexString(didVm),
+                        Long.toHexString(resolvedBadgerSecTsV2Slot),
+                        Long.toHexString(resolvedBadgerSecTsSlot));
+                    return;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        log.warn("[BADGER][Engine#{}][BSS-DISCOVER] deviceId not found in __bss [0x{}..0x{}]",
+            engineId, Long.toHexString(start), Long.toHexString(end));
+    }
+
+    private static int indexOfBytes(byte[] haystack, byte[] needle) {
+        if (haystack == null || needle == null || needle.length == 0 || haystack.length < needle.length) {
+            return -1;
+        }
+        outer:
+        for (int i = 0; i <= haystack.length - needle.length; i++) {
+            for (int j = 0; j < needle.length; j++) {
+                if (haystack[i + j] != needle[j]) {
+                    continue outer;
+                }
+            }
+            return i;
+        }
+        return -1;
     }
 
     /** 设备切换时清理 GFManager 的 secDtrait 属性 + 原生采集器 dispatch_once 缓存（同一设备不重复清）。 */
@@ -12401,7 +12619,8 @@ public class GraceIpaEngine implements Closeable, DisposableBean {
                 emulatorExecutor.submit(() -> {
                     if (emulator != null) {
                         try {
-                            log.info("[UNIDBG-TRACE][Engine#{}][CLOSE] Closing Grace 16.0.0 emulator", engineId);
+                            log.info("[UNIDBG-TRACE][Engine#{}][CLOSE] Closing Grace {} emulator",
+                engineId, activeBinaryProfile().appVersion);
                             emulator.close();
                         } catch (IOException e) {
                             log.warn("[UNIDBG-TRACE][Engine#{}][CLOSE-WARN] {}", engineId, e.getMessage());

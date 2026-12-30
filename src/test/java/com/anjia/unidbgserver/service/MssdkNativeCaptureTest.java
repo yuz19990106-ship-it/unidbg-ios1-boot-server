@@ -17,11 +17,18 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  */
 class MssdkNativeCaptureTest {
 
-    private static final String DEFAULT_IPA = "research/豆包-16.0.0.ipa";
+    private static final String DEFAULT_IPA = "research/豆包-16.3.0.ipa";
+
+    private static File resolveIpaFile() {
+        String env = System.getenv("UNIDBG_IPA_PATH");
+        String path = System.getProperty("ipa.path",
+            (env != null && !env.isEmpty()) ? env : DEFAULT_IPA);
+        return new File(path);
+    }
 
     @Test
     void captureMetaSecHttpPostsLocally() throws Exception {
-        File ipaFile = new File(System.getProperty("ipa.path", DEFAULT_IPA));
+        File ipaFile = resolveIpaFile();
         Assumptions.assumeTrue(ipaFile.isFile(), "缺少本地 IPA: " + ipaFile.getAbsolutePath());
 
         UnidbgProperties props = new UnidbgProperties();
@@ -104,7 +111,7 @@ class MssdkNativeCaptureTest {
 
     @Test
     void captureWithLoopbackRelayAndFreshSeedInjectsResponseIntoX3() throws Exception {
-        File ipaFile = new File(System.getProperty("ipa.path", DEFAULT_IPA));
+        File ipaFile = resolveIpaFile();
         Assumptions.assumeTrue(ipaFile.isFile(), "缺少本地 IPA: " + ipaFile.getAbsolutePath());
 
         // 真机抓包 HAR #67 (/sdi/get_token 76B) 与 HAR #70 (/ri/report 56B) 真实 Protobuf 响应样本

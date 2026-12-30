@@ -1921,3 +1921,31 @@ BDTuringDeviceHelper, BDTuringNoCaptchaService, BDTuringLiveDetect, BDTuringSlid
 6. **单号突刺与并发防串话约束**：
    - `2547` 连续 5 轮 0 间隔串行突刺 **5/5 通过**（`4.18–5.14s/轮`，无频控）；
    - `4201` 同号 3 路同时并发虽 3/3 返回 `ok=True`，但因共用默认 `conversation_id` 导致 SSE 帧跨请求**串话**（回复混为 `6\n2`、`6\n2\n4`）。因此 `GuestPoolStore.acquire(--lease-sec)` 与 `release()` 已新增**单设备单飞租约锁**，生产高并发严格遵守「1 设备同时仅 1 路在途请求，靠多号池水平扩容」。
+
+### 6.11 2026-12-31 路线 A 突破：Unidbg 引擎升级 16.3.0 + 交互 `app_log` 13 项事件闭环（纯本地零真机 5/5 过 `710022002`）
+
+基于 `2301`、`2547`、`4201` 三组真机 16.3.0 Reqable 抓包时间轴与 21 份 `tc v16` 解密载荷的严格前后差集，锁定纯本地冷注册此前仍受 `710022002` 门控的 3 项协议与底包缺口，并在本仓端到端完成升级与实测闭环：
+
+1. **Unidbg 本地引擎升级至 `16.3.0 (16030045)`（兼容 `16.0.0`）**：
+   - 新增 `MachOChainedFixupsIndex.java`：自动解析 64 位 Mach-O 段表与 `LC_DYLD_CHAINED_FIXUPS`（含本地 3 KB 缓存，二次启动 1–4 ms），动态解析全部 60 个 GOT/系统符号/常量槽位；
+   - 新增 `GraceBinaryProfile.java`：集中声明 `16000047 (16.0.0)` 与 `16030045 (16.3.0)` 的少量非符号函数/BSS 偏移（MetaSec 整体 `+0x1665000`、dtrait BSS 整体 `+0x169b400`、Badger 派发表精确对齐；Sword 与 `FlowBasicDynamic` `tc` 64B 盐确认与 16.0.0 完全一致）；
+   - 修复 16.3.0 运行时三项适配问题：将动态库路径字符串迁至堆只读内存池并合并 `btd_*ValueForKey:` 桩解决 64 KB `SvcMemory` 耗尽、自动修补 `___NSArray0__struct` / `___NSDictionary0__struct` / `___kCFBoolean*` 零槽位、补齐 `NSConstantDictionary` 转发；
+   - 制作精简底包 `research/doubao-16.3.0-slim.ipa` 并切换默认配置至 `16.3.0`（保留 `16.0.0` 兼容）。
+2. **`16.3.0 app_log` 字段与 13 项交互 `event_v3`（`request_from=2`）对齐**：
+   - `scripts/doubao_full_flow.py` 随 `DOUBAO_APP_PROFILE` 动态输出 `app_version="16.3.0.45"`、`app_version_minor="16030045"` 及 `custom.dora_link_state` 等 16.3.0 字段；
+   - 新增 `step_interaction_app_log_batch()`，按真机三样本交集构造并发送 `request_from=2` 批次及全部 13 项 `event_v3`（`click_onboarding_card`、`flow_chat_prequery_send`、`flow_im_message_sent_start`、`flow_query_resource_start`、`flow_trace_message`、`message(event_type="send_start")`、`message_send_by_user`、`message_send_by_user_shown`、`message_sent_start_to_sdk`、`mode_menu_report_result`、`mode_menu_send_audit`、`permission_utils_first_send_cache_status`、`send_message`）；
+   - 支持 `--interaction-before-chat`（首聊前发送并等待 `--interaction-wait`）与 `--interaction-app-log`（首聊遇 `710022002` 后补发复测）。
+3. **纯本地零真机 5 设备实测矩阵（直连 + 4 组住宅代理出口）**：
+
+| 序号 | 设备 `device_id` | 出口模式 | 交互埋点时机 & 等待 | 是否首聊一次过 (`710022002`) | `/chat/completion` & `/share/save` 结果 | 报告 |
+| --- | --- | --- | --- | --- | --- | --- |
+| #0 | `2776693465156160` | 直连 | 遇 `710022002` 后补发 + `25s` | 补发后 PASS | PASS（出字 `2`，`share_url=xbpST05PJV9WiIQXb`） | `new-device-chain-20261231011159_649_f6f213.json` |
+| #1 | `4201660538181328` | 住宅代理 `auto`（`222.216.120.142`） | 前置 + `20s` | **无 `710022002`**（建会话成功） | 分享 PASS（`share_url=xrMe0jrM6dYN1tikW`）；SSE 中段因 50s 短效代理过期触发 `Response ended prematurely` | `new-device-chain-20261231012342_376_51310f.json` |
+| #2 | `3673894957629292` | 住宅代理 `auto`（`175.6.31.222` → `218.65.97.76`） | 前置 + `10s` | **首聊一次 PASS** | PASS（出字 `7`，`share_url=xHFztxL7m1RoKlRQf`） | `new-device-chain-20261231012544_656_42571d.json` |
+| #3 | `1316542028213068` | 住宅代理 `auto`（`150.139.247.170` → `117.68.1.238`） | 前置 + `5s` | **首聊一次 PASS** | PASS（出字 `9`，`share_url=x0nauMo6nznXW6Ybm`） | `new-device-chain-20261231012758_662_128a01.json` |
+| #4 | `2266520075636922` | 住宅代理 `auto`（`175.6.31.207` → `150.139.247.183`） | 前置 + `15s` | **首聊一次 PASS** | PASS（出字 `11`，`share_url=xxYLq3FxFdGE94bsj`） | `new-device-chain-20261231013007_581_c9ef98.json` |
+
+4. **结论**：
+   - **路线 A（纯本地零真机冷注册直聊）已正式跑通**：5/5（100%）新冷注册设备在 `16.3.0 Unidbg + 16.3.0 app_log 13 项交互事件 (request_from=2)` 组合下全部跳过 `710022002`；
+   - **前置化显著优于后置重试**：将 13 项交互 `app_log` 直接前置到首次 `/chat/completion` 之前并等待 **`5–10s`**，即可做到**首聊一次过**（无需先撞一次 `710022002`），同时避免过长等待撞上短效代理 50s TTL 断连。
+
