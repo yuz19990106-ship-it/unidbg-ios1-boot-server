@@ -45,7 +45,8 @@ if str(SCRIPT_DIR) not in sys.path:
 
 DEFAULT_POOL_DIR = REPO_ROOT / "data" / "guest_pool"
 DEFAULT_BUNDLE_ID = "com.bot.doubao"
-DEFAULT_WARMUP_SEC = 260          # ~4 分 20 秒（真机实测 ~4m13s 放行）
+DEFAULT_WARMUP_SEC = 10           # 前台首聊+保活 125s（全程 ~165s）结束后已即刻放行，无需再等 4 分钟
+DEFAULT_STAY_SEC = 125            # 首聊后前台保活秒数（越过 2 个 60s app_log 周期上报）
 DEFAULT_TTL_SEC = int(23.5 * 3600)  # 23.5 小时安全边际（实际放行窗 24 小时）
 DEFAULT_COOLDOWN_SEC = 180
 DEFAULT_MAX_PER_DEVICE_DAY = 4    # 单台物理真机每日安全造号上限（实测超 ~5-6 个触发物理机级风控）
@@ -926,13 +927,26 @@ class IosCraneDriver:
         ttnet = parse_ttnet_config(ttnet_txt)
         return ids, cookies, dtrait, ttnet
 
+    @staticmethod
+    def _pick_recommendation_chip(items: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        """从游客首页 OCR 结果中挑出一个位于中部（y_ratio 0.48~0.72）的推荐问气泡。"""
+        skip_words = ("嗨，我是豆包", "可以帮你的吗", "立即登录", "和学习提供帮助", "AI 生成")
+        for it in items:
+            text = str(it.get("text") or "").strip()
+            h = max(1.0, float(it.get("h") or 1792.0))
+            yr = float(it.get("cy") or 0.0) / h
+            if 0.48 <= yr <= 0.72 and len(text) >= 6 and not any(sw in text for sw in skip_words):
+                return it
+        return None
+
     def mint_one(
         self,
-        stay_sec: int = 25,
+        stay_sec: int = DEFAULT_STAY_SEC,
+        first_chat: bool = True,
         keep_container: bool = False,
         restore_container: str = "DEFAULT",
     ) -> Tuple[Dict[str, Any], str]:
-        """在真机上用全新 Crane 容器完成 0 首聊冷启、提取完整游客身份并清理容器。"""
+        """在真机上用全新 Crane 容器完成「二启建连 + 真机首聊 + 前台保活 >120s」并直提完整游客身份。"""
         cname = f"rb_{int(time.time())}_{random.randint(100, 999)}"
         self._log(f"创建干净容器 {cname} ...")
         cuuid = self.create_container(cname)
@@ -963,7 +977,7 @@ class IosCraneDriver:
             if not ids.get("device_id"):
                 raise RuntimeError("等待 30s 未检测到 ttinstall_ids.plist 落盘（device_register 可能失败）")
 
-            # 3) 点击「不登录直接使用」进入游客首页（绝不点任何首聊推荐问！）
+            # 3) 点击「不登录直接使用」进入游客首页
             guest_hit = self.tap_text(
                 ["不登录直接使用", "暂不登录", "游客体验", "先逛逛"],
                 min_y_ratio=0.0,
@@ -972,34 +986,62 @@ class IosCraneDriver:
                 interval_sec=2.0,
             )
             if guest_hit:
-                self._log(f"已点击 {guest_hit!r} 进入游客首页（0 首聊模式）")
+                self._log(f"已点击 {guest_hit!r} 进入游客首页")
             else:
                 self._log("未检测到登录引导按钮（可能已在游客首页）")
 
-            # 4) 首次冷启点「不登录直接使用」后 IM 通道常停在「连接中...」；
-            #    热重启豆包一次（同一容器第 2 次启动）让全量后台初始化与建连彻底跑完（0 首聊点击！）
-            time.sleep(5.0)
-            self._log("同容器二次拉起豆包（退出首次冷启「连接中...」态，跑完完整后台初始化）...")
+            # 4) 同容器热重启一次退出首次冷启「连接中...」态，确保 IM/SDK 建连就绪
+            time.sleep(4.0)
+            self._log("同容器二次拉起豆包（退出首次冷启「连接中...」态）...")
             self.kill_and_launch_app()
-            time.sleep(6.0)
+            time.sleep(8.0)
 
-            # 等待顶部「连接中」消失并至少驻留 stay_sec 秒（0 首聊点击）
-            self._log(f"二次启动游客首页纯挂机 {stay_sec}s（0 首聊点击），并监测「连接中」消失...")
-            stay_end = time.time() + max(10, int(stay_sec))
             connected_seen = False
-            while time.time() < stay_end:
-                if not connected_seen:
-                    try:
-                        items_now, _, _ = self.snapshot_ocr()
-                        top_texts = [str(it.get("text") or "") for it in items_now if float(it["cy"]) / max(1.0, float(it["h"])) < 0.25]
-                        if top_texts and not any("连接中" in t for t in top_texts):
-                            connected_seen = True
-                            self._log("✓ 顶部「连接中」已消失（游客首页建连就绪）")
-                    except Exception:
-                        pass
-                time.sleep(min(4.0, max(0.5, stay_end - time.time())))
+            home_items: List[Dict[str, Any]] = []
+            for _ in range(4):
+                try:
+                    home_items, tw, th = self.snapshot_ocr()
+                    top_texts = [str(it.get("text") or "") for it in home_items if float(it["cy"]) / max(1.0, float(it["h"])) < 0.25]
+                    if top_texts and not any("连接中" in t for t in top_texts):
+                        connected_seen = True
+                        self._log("✓ 顶部「连接中」已消失（游客首页建连就绪）")
+                        break
+                except Exception:
+                    pass
+                time.sleep(3.0)
 
-            # 终次抓取（确保拿到二次启动后的完整 Cookie 与 dtrait）
+            # 5) 2x2 对照实锤：真机首聊 + 前台保活 >120s（越过 2 个 60s app_log 上报周期）两者缺一不可
+            first_chat_tapped = None
+            if first_chat:
+                chip = self._pick_recommendation_chip(home_items)
+                if chip is None:
+                    home_items, tw, th = self.snapshot_ocr()
+                    chip = self._pick_recommendation_chip(home_items)
+                if chip is not None:
+                    meta_tmp = self.get_device_meta()
+                    w_px = float(meta_tmp.get("width") or 828)
+                    h_px = float(meta_tmp.get("height") or 1792)
+                    x_tap = float(chip["cx"]) * w_px / max(1.0, float(chip["w"]))
+                    y_tap = float(chip["cy"]) * h_px / max(1.0, float(chip["h"]))
+                    self.ensure_touch_daemon()
+                    code = self.tap_logical(x_tap, y_tap)
+                    first_chat_tapped = str(chip["text"])
+                    self._log(f"点击推荐问触发真机首聊: {first_chat_tapped!r} -> ({x_tap:.0f},{y_tap:.0f}) http={code}")
+                    time.sleep(14.0)
+                else:
+                    self._log("⚠️ 未在游客首页定位到推荐问气泡，继续保活流程")
+
+            # 6) 保持豆包前台存活 stay_sec 秒（严禁提前 killall，确保 60s/120s 周期上报完整发完）
+            self._log(f"保持豆包前台存活 {stay_sec}s（越过 60s/120s 周期上报，不强杀）...")
+            stay_end = time.time() + max(10, int(stay_sec))
+            while time.time() < stay_end:
+                time.sleep(min(30.0, max(1.0, stay_end - time.time())))
+                try:
+                    self.xxt_request("/device_info", timeout=5)
+                except Exception:
+                    pass
+
+            # 终次抓取（确保拿到首聊与保活后的完整 Cookie 与 dtrait）
             ids, cookies, dtrait, ttnet = self.harvest_container_identity(cuuid)
             meta = self.get_device_meta()
             now_ts = time.time()
@@ -1017,7 +1059,7 @@ class IosCraneDriver:
                     "stay_sec": stay_sec,
                     "connected_seen": connected_seen,
                     "relaunch_done": True,
-                    "zero_chat_tap": True,
+                    "first_chat_tapped": first_chat_tapped,
                 },
             )
             self._log(
@@ -1441,6 +1483,7 @@ def cmd_mint(args: argparse.Namespace, store: GuestPoolStore) -> int:
                 rotate_proxy()
             info, cname = drv.mint_one(
                 stay_sec=args.stay_sec,
+                first_chat=not args.no_first_chat,
                 keep_container=args.keep_container,
                 restore_container=args.restore_container,
             )
@@ -1560,8 +1603,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
         sp.add_argument("--ssh-port", type=int, default=22)
         sp.add_argument("--xxt-port", type=int, default=46952)
         sp.add_argument("--bundle-id", default=DEFAULT_BUNDLE_ID)
-        sp.add_argument("--stay-sec", type=int, default=25, help="进游客首页后纯挂机秒数（0 首聊）")
-        sp.add_argument("--warmup-sec", type=int, default=DEFAULT_WARMUP_SEC, help="服务端异步评估等待秒数（默认 260s）")
+        sp.add_argument("--stay-sec", type=int, default=DEFAULT_STAY_SEC, help="首聊后前台保活秒数（默认 125s，越过 2 个 60s 周期上报）")
+        sp.add_argument("--no-first-chat", action="store_true", help="跳过真机首聊点击（仅对照调试用；2x2 实测需首聊+保活）")
+        sp.add_argument("--warmup-sec", type=int, default=DEFAULT_WARMUP_SEC, help="造完后额外等待秒数（默认 10s，首聊+保活 125s 后已即刻放行）")
         sp.add_argument("--ttl-sec", type=int, default=DEFAULT_TTL_SEC, help="游客号有效期秒数（默认 23.5h）")
         sp.add_argument("--keep-container", action="store_true", help="保留临时 Crane 容器（调试用）")
         sp.add_argument("--restore-container", default="DEFAULT", help="造号结束后切回的容器 ID/名称")

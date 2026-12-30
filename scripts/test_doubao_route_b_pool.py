@@ -201,6 +201,17 @@ class RouteBPoolUnitTest(unittest.TestCase):
             # 超过 24h 后自动恢复配额
             self.assertEqual(store.pick_next_host(specs, max_per_day=2, now=t0 + 90000)["host"], "10.10.10.10")
 
+    def test_pick_recommendation_chip_skips_welcome_text(self):
+        items = [
+            {"text": "豆包〉", "cx": 426, "cy": 124, "w": 828, "h": 1792},
+            {"text": "嗨，我是豆包，可以帮你解答问题", "cx": 402, "cy": 757, "w": 828, "h": 1792},
+            {"text": "黄金首饰现在多少钱一克？", "cx": 214, "cy": 961, "w": 828, "h": 1792},
+            {"text": "〇对话", "cx": 96, "cy": 1525, "w": 828, "h": 1792},
+        ]
+        chip = rb.IosCraneDriver._pick_recommendation_chip(items)
+        self.assertIsNotNone(chip)
+        self.assertEqual(chip["text"], "黄金首饰现在多少钱一克？")
+
 
 if __name__ == "__main__":
     unittest.main()
