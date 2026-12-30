@@ -1774,3 +1774,98 @@ BDTuringDeviceHelper, BDTuringNoCaptchaService, BDTuringLiveDetect, BDTuringSlid
      - `real_10_2_cold12.jsonl` 全程 **0 次** `register.appattest.apple.com`；
      - 两份成功首聊请求的 `x-tt-e-t` 头均为 `MIGOEwdkZWZhdWx0AgUAoTaX0RMQZmFsbGJhY2tmNzY4ZDQ2YQQMPTc7sO+1...`，ASN.1 解码包含 `"default"` + `"fallbackf768d46a"`，直接复用 `get_domains/v5/` 下发的 `bk_t` fallback 票据（与我们 Case KEYHUB-T3 已验证通过的加密路径完全一致），并非必须经 `keyhub /handshake` 换取 `ticket_long`。
    - 静态定位 `x-medusa` / `x-helios` / `x-argus` / `x-gorgon` 在 `Grace` 内的头生成总控位于 `0x11347d874..0x11347df98`，分别调度 `0x1134ba6b0`（`VMP2_1`，内部经 `0x1134a0d5c` 压缩 + `0x1133c71bc` + `0x1134a0648` Base64）、`0x1134dafd8`（`VMP2_2`，内部经 `0x1134026b0` + `0x1133c8824` + `0x1134a1554` + `0x1134a0648`）、`0x11342f11c` 与 `0x1133cb050`。至此，可公开/协议层核对的差异项已全部排除。
+
+## 6. 2026-12-30 Reqable 全链路被动抓包 + 差异头补齐实测（路线 A 收口）
+
+> 抓包容器 `diag_reqable_chat_01`（`37204A6B-6553-4EF6-8835-B715508EB35C`），新签发 `device_id=2301704263199705` / `install_id=2301704263203801`，真机 16.3.0 / `16030045`。Reqable 后台被 iOS 挂起导致 `127.0.0.1:9000` 返回 `000`、日志停在 `11:41`，切前台唤醒后恢复 `200`。本轮共 411 条记录 / 127 条非静态 API / 531 个 `.reqable` body 文件。
+
+### 6.1 首聊瞬间无隐蔽旁路请求（排除假说）
+
+`12:58:52.816` → `12:59:11.026` 之间 **0 条额外请求**；点击首聊瞬间直接 `POST https://api0-normal-gl.doubao.com/chat/completion`（HTTP/2，`x-tt-logid: 20261230125911D0169960C6BC30F7B330`，`200 text/event-stream`），同毫秒仅一条异步 `keyhub/handshake`（尚未返回时 `/chat/completion` 已拿到 200），随后 `thinkmode_memory_report` 与 `mark_conv_read`。**彻底排除「首聊瞬间有未抓到的隐藏旁路校验接口」。**
+
+冷启段 2 次 `CONNECT register.appattest.apple.com`（`12:57:48.892`、`12:57:52.873`）在越狱设备上均以本地 `DCError 3` 失败。
+
+### 6.2 真机 vs 本地脚本的 4 处差异（本轮实锤）
+
+1. **BTG v3 双密钥**：`get_client_cert` 的 CSR 公钥与 `/chat/completion` 的 `bd-ticket-guard-ree-public-key` **不是同一把**（`SAME KEY = False`）；同时附带 `bd-ticket-guard-client-data`（`req_content: "ticket,path,timestamp"`）、`bd-ticket-guard-static-sign`、`bd-ticket-guard-sec-ts`。
+2. **缺失头与 Cookie**：真机多 `imsdk_is_auto: 0`、`x-tt-cmcdv2: pi=3`、`x-tt-sse-monitor: cap=gw-ts_v1,kind_v1;event-level_v1=50,50,500,200;parser-ver=doubao-v2;v=1`，以及 Keyhub v2 加密头 `x-tt-e-b: 1` / `x-tt-e-t` / `x-tt-e-p`；Cookie 共 6 项（HTTP/2 分 6 条 `cookie:` 头）：`odin_tt`、`odin_tt_v2`、`install_id`、`ttreq`、`passport_csrf_token`、`passport_csrf_token_default`。
+3. **16.3.0 基线与双份 Query**：`16.3.0 / 16030045`、`flow_build_branch=release/261214`、`flow_build_job_id=1026699840`、`flow_git_commit_id=cbebe980...`、`flow_im_arch=v2`；`/chat/completion`、`im/conversation/main`、`im/chain/single`、`dtrait/sinr` 的 47 个公共参数在 TTNet 层重复拼接 2 份（98 KV / 51 唯一键）。
+4. **额外协议通道**：`v2/bytesync/api/pipeline`（4 次）、`keyhub.zijieapi.com/handshake`（6 次）、`tnc0-aliec2`/`tnc3-bjlgy /get_domains/v5/`、`creativity/new_user_landing`、`alice/bot/action_cards` 等本地未调用。
+
+### 6.3 差异补齐后的实测结论（3 轮全新设备，全部仍 FAIL）
+
+`scripts/doubao_device_manager.py` 新增 `DOUBAO_APP_PROFILE=16.3.0` profile（`DouBaoDevice.__init__` 时生效）：`V16_3_BUILD_META` 覆盖构建基线、`V16_3_EXTRA_HEADERS` 附加 3 个新头、游客态 `/chat/completion` 改发全 6 Cookie、`build_url_with_params(duplicate=True)` 复现双份 Query。
+
+| 轮次 | `device_id` | 实测上线内容 | 结果 |
+|---|---|---|---|
+| #1 | `4483135345840746` | 3 新头已带，但 profile 未自动生效 → UA/Query 仍 16.0.0 | **FAIL** `710022002` |
+| #2 | `4008146323127132` | UA `Grace 16.3.0 rv:16030045`、6 Cookie 齐全、Query 16.3.0（45 KV） | **FAIL** `710022002` |
+| #3 | `2055413673234720` | 同上 + 双份 Query（90 KV / 45 唯一键） | **FAIL** `710022002` |
+
+**已补齐项（经 `DOUBAO_DUMP_REQ` 逐条核验上线内容）**：3 个 16.3.0 新头、全 6 Cookie、16.3.0 版本基线与 Query、双份 Query 拼接。
+
+**未补齐项（本结论的边界，勿读作 exhaustive）**：
+- **Keyhub v2 Body 加密完全没测**：3 轮 `/chat/completion` 的 `x-tt-e-b` / `x-tt-e-t` / `x-tt-e-p` 均为 `None`，发出的仍是明文 JSON，而非真机的 Keyhub 加密体（真机请求体 4,727–4,730 B 为密文）。
+- **第 4 项额外协议通道完全没补**：`v2/bytesync/api/pipeline`、`tnc3-bjlgy /get_domains/v5/`、`creativity/new_user_landing`、`alice/bot/action_cards` 全未调用。
+- **3 轮均未走代理**：`test_new_device_full_chain.py` 未带 `--proxy auto`，全走 Mac 本机直连出口。
+
+**结论（修正版）**：在「头 / Cookie / Query / 版本基线」这四类差异补齐后仍 100% 命中 `710022002`，说明这四类不是根因；但 **Keyhub Body 加密、额外协议通道、出口 IP 三个维度本轮未覆盖**，故不能宣称应用层差异已 exhaustive 排除。根因候选仍为：Keyhub 加密体、额外协议通道、TTNet Cronet BoringSSL HTTP/2 传输层指纹、真机首聊硬件运行态上下文。
+
+### 6.4 整包重放（路线 A 断点截停实验的 Mac 侧）
+
+新增 `scripts/reqable_replay_chat.py`：用 `curl_cffi`（impersonate=chrome）把 Reqable 记录的 43 个头 + 4,730 B 加密 Body 原样打出。实测 `HTTP 200 text/event-stream` + `x-tt-e-b: 1` + `x-tt-logid: 20261230135359ED6A4F1AF68293FCF412`。
+
+**判据修正（重要）**：豆包 `/chat/completion` 即使命中 `710022002`（或 `x-khronos` 过期拒签），HTTP 状态码照样是 `200 text/event-stream`，错误藏在 Keyhub 加密 SSE 帧里。因此**「HTTP 200」不是有效判据**，本脚本当时未解密响应体、也未查会话是否真出 AI 回复，故「Mac 侧已通 / 重放 PASS」的结论无效。正确判据应为：重放后立刻查该 `device_id` 的 `/im/chain/single`（明文返回会话消息链）看 AI 回复原文，或用该 `device_id` 补发 1 条明文本地 `/chat/completion`——首聊过关则设备瞬间获得 24h 放行态，可 100% 绕开 Keyhub SSE 解密盲区。
+
+另：该重放包取自 `12:59:11` 的旧抓包，`x-khronos=1798606750` 距重放时刻已约 1 小时，存在过期拒签风险；判别性重放须秒级导出、秒级重放。
+
+**局限**：该设备已在真机完成首聊（处于 24h 放行态），故即便重放真出字也不能判别根因。判别性实验仍需「0 首聊容器 + Reqable 阻断规则 + Mac 重放 + `/im/chain/single` 验真」。
+
+### 6.5 设备侧连通性更正
+
+先前误判「设备不可达」有误：错在 ping/ssh 了旧文档里的 `192.168.3.72`、`10.10.10.2`、`xxt-189`，并把手机本机的 Reqable 端口 `127.0.0.1:9000` 直接在 Mac 本地 curl。实际采集设备为 **`10.10.10.10`**（网络与 SSH 一直在线，`root`/`alpine` 可登录；`22`/`9000`/`28191`/`62078` 均 OPEN）。Reqable 进程 `com.reqable.ios` 在跑但后台被 iOS 挂起，故 `9000` 对 HTTP 探测返回 `000`（该端口是捕获代理口，非管理 API），需切前台唤醒。
+
+### 6.6 2026-12-30 真机 0 首聊截停重放 + 纯挂机对照实验（颠覆性突破）
+
+在 `10.10.10.10` 上配置 Reqable 二级代理指向 Mac TLS 记录级阻断网关（`192.168.50.113:18899`，`upstream_gate_proxy.py`），在两个全新干净容器上完成了完整控制变量实验：
+
+| 容器 / `device_id` | 真机操作与网关拦截状态 | Mac 侧测试 | 结果 |
+|---|---|---|---|
+| **`diag_replay_01`** / `2547994888532528` | 冷启 + 进游客首页并停留约 1 分钟 → 开启 `/tmp/pause_doubao_upstream` → 点击推荐问 → **真机 4 条 `/chat/completion` 100% 拦死**（`id=586/648/651/661` 均 `resp_is_none=True, resp_hdrs=0`，0 字节触达服务端） | ① Mac `curl_cffi` 原样重放 `id=661`（`delta=90s`）返回 `HTTP 200` + `356B`（`/im/chain/single` 消息数仍为 `1`）；<br>② **保持手机阻断下**，Mac 直接走本地 Unidbg 签名服 + 普通明文 HTTP/1.1 发送 `/chat/completion`（无 Keyhub、无 `dtrait/sinr`、`static_sign=False`） | **PASS！直接出字 `2`**（`model_id=38`，`last_message_index=7`，`logid=202612301429300212E661A273AF049ECE`） |
+| **`diag_no_chat_01`（阶段 A：刚进首页即切走）** / `4201660379041920` | 冷启 10s + 点「不登录直接使用」10s（此时顶部仍显示「连接中...」，0 次点击首聊） | ① Mac 本地明文发问（2 次，含完整 `iid=4201660379046016`）；<br>② 截停 5 条真机首聊（均 `resp_is_none=True`）后由 Mac `delta=10s` 超新鲜重放 `id=1340`（`221B`）+ 再测 Mac 明文发问 | **全部 FAIL `710022002`**（3 次失败合计占掉 15 个槽位） |
+| **`diag_no_chat_01`（阶段 B：纯挂机 25 秒、0 首聊）** / `4201660379041920` | 解除阻断，重启豆包进入游客首页 **纯挂机 25 秒（0 次点击首聊、`/chat/completion_ok=0`，历史消息数仍为 `1`）**，期间自然完成 74 条延迟后台初始化请求 | Mac 立刻用**普通明文 HTTP/1.1 + 本地 Unidbg 签名服**发问 `"4+4等于几？只回答数字"` | **当场翻盘 PASS！直接出字 `8`**（`model_id=38`，`last_message_index=22`） |
+
+#### 核心颠覆性定案
+
+1. **彻底推翻「必须真机完成首聊」与「TTNet Cronet 传输层拦截」假说**：
+   - 两台全新设备（`2547994888532528`、`4201660379041920`）在**真机 0 次成功 `/chat/completion`** 的前提下，全部仅凭本地普通 HTTP/1.1 + Unidbg 明文 `/chat/completion`（甚至未带 `dtrait/sinr`、未用 Keyhub 加密、`static_sign=False`）直接通过并正常流式出字。
+2. **真正写入服务端 24 小时游客放行态的触发点，不在 `/chat/completion` 本身，而在进游客首页后延迟完成的后台初始化链路**：
+   - 精确对比 `2547994888532528`（解锁）与 `4201660379041920`（阶段 A 未解锁 → 阶段 B 挂机 25 秒解锁）的完成请求差集，两台设备解锁时**共同新出现、且本地脚本尚未覆盖**的核心候选接口已收敛为极小集合：
+     - **`wss5-normal-*.doubao.com/ws/v2`（Frontier IM WebSocket 长连接建连）** — 两台设备在“顶部显示「连接中...」未建连前”均返回 `710022002`，一旦建连完成即刻放行，为第一嫌疑项；
+     - **`api0-normal-lf.doubao.com/alice/user/launch/core`**、**`abtest.doubao.com/common`**、**`pitaya.bytedance.com/api/v4/pitaya/distribute`**、**`timon.zijieapi.com/api/timon_config_proxy/config/get`**、**`frontier5-audio-ws-*.doubao.com/api/v2/sami/voicegenie`**；
+     - 延迟二次触发的 **`mssdk.doubao.com/sdi/get_token`** / **`/ri/report`**、**`/service/2/device_register/`**、**`/passport/account/info/v2/`**、**`/service/2/app_alert_check/`**。
+   - **下一步路线 A 纯本地攻坚方向已 100% 明确**：不再折腾 `/chat/completion` 请求头或 Cronet 传输指纹，直接对上述差集（首推 **`wss5-normal-*.doubao.com/ws/v2` Frontier 长连接握手** 与 **`/alice/user/launch/core`**）做纯本地协议补齐与二分实测。
+
+### 6.7 2026-12-30 纯本地二分实测（Frontier `/ws/v2` + 差集 HTTP 接口 + 时间窗核验）
+
+为验证上述候选接口是否为纯本地冷注册的决定性开关，在纯本地冷注册设备 `2055413673234720`（注册后已满 45 分钟，基线复测返 `710022002`）上依次执行了两组纯本地二分实测，并回溯核对了 `2547994888532528` 与 `4201660379041920` 的精确时间轴：
+
+1. **实验 1（纯本地打通 Frontier WebSocket `/ws/v2`）**：
+   - 从 `Grace` 二进制还原并由 3 组实机抓包交叉验证通过 Frontier 握手参数：`fpid=1289`、`app_key=3fc6ca748b6839a54d5c1922169fea56`，`access_key = md5("1289" + app_key + device_id + "f8a69f1719916z")`；
+   - 在 `2055413673234720` 上纯本地连接 `wss://wss5-normal-hl.doubao.com/ws/v2`，一次性握手成功（`HTTP/1.1 101 Switching Protocols`、`Handshake-Msg: OK`、`Handshake-Status: 0`、`Sec-Websocket-Protocol: pbbp2`）；
+   - 长连接保活状态下立即发起 `/chat/completion` → **仍返回 `710022002`**。
+2. **实验 2（批量补齐差集 10 个 HTTP 接口）**：
+   - 在 `2055413673234720` 上补调 `/alice/user/launch/core`、`abtest.doubao.com/common`、`/service/2/app_alert_check/`、`/passport/account/info/v2/`、`/im/message/send_rate_limit`、`/alice/profile/self_brief`、`/biz/onboarding/is_hit_risk_word`、`/biz/suggested_action/get`、`/biz/activity/get_pop_window`、`timon.zijieapi.com/api/timon_config_proxy/config/get`（全部 `HTTP 200`）；
+   - 紧接发起 `/chat/completion` → **仍返回 `710022002`**。
+3. **时间轴回溯核验（锁定真实机制 = 设备冷启画像质量 + 约 3–4 分钟异步生效延迟）**：
+   - 严格按 `2547994888532528` 在 **`14:29:30` 成功出字之前** 与 `4201660379041920` 在 **`14:35:45` 失败之前** 对齐抓包时间窗：
+     - `2547` 是在 `14:30:43–14:30:55` 才触发第二轮启动与 `/ws/v2`（**晚于它 `14:29:30` 出字 73 秒**）；
+     - `2547` 在 `14:29:30` 解锁前发过的业务接口集合与 `4201` 在 `14:35:45` 失败前发过的集合几乎 100% 相同（仅多出 `mon.doubao.com/monitor/appmonitor/v5/batch_settings` 和 `mssdk.doubao.com/mscc/common_setting` 两项配置拉取）；
+     - 唯一系统性差异在于**距真机首次 `/ri/report` 完成的时间**：`2547` 经过 **`6 分 47 秒`** 后首次发问直接 PASS；`4201` 在 **`+1m06s`、`+1m56s`、`+2m45s`** 均 FAIL，到 **`+4m13s`** 直接 PASS；
+     - 而纯本地冷注册设备 `2055413673234720` 即使等待超过 45 分钟仍 FAIL。
+   - **最终收敛结论**：
+     - 游客 24 小时放行态并非由 `/chat/completion`、`/ws/v2` 或单个业务 HTTP 接口触发，而是服务端根据**冷启阶段上报的设备画像体（首推 `mssdk /ri/report`：真机 `5,186–5,394 B` vs 本地 Unidbg `4,546 B` 缺约 `640–850 B`，以及 `app_log` / `stats_collect` / `device_register` 内的真机运行时特征）**经 **~3–4 分钟异步评估** 后写入。
+     - **直接工程收益**：
+       - **路线 B（游客池）大幅简化**：真机冷启容器**根本不需要在手机上点首聊**，冷启完成等待 ~4 分钟即可直接交由本地 Unidbg 明文并发对话 24 小时；
+       - **路线 A（纯本地冷注册）下一步唯一核心靶点**：不再排查业务接口或传输指纹，聚焦补齐本地 Unidbg 环境下 `mssdk /ri/report`（`4,546 B → ~5,200 B`）及冷启 `app_log` / `stats_collect` 相比真机的具体缺失字段（真机 `16,154 B` vs 本地 `11,195 B` 明文 `ByteBuffer` 逐字段对照与 11 项精确差异已整理在 `docs/MSSDK_PROTOBUF_ANALYSIS.md` 第 7 节）；
+       - **路线 C（短信登录）**：完全不受游客冷启画像门控限制，仍为当前最稳定的零真机方案。
