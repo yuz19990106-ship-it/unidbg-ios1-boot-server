@@ -235,6 +235,73 @@ class RouteBPoolUnitTest(unittest.TestCase):
             a5 = store.acquire(lease_sec=30, now=t0 + 40)
             self.assertIsNotNone(a5)
 
+    def test_verify_guest_device_rotates_proxy_on_dirty_ip_710022002(self):
+        from unittest.mock import MagicMock, patch
+
+        res1 = MagicMock(text="", error='{"error_code": 710022002}', error_code=710022002, conversation_id="c1")
+        res2 = MagicMock(text="2", error=None, error_code=None, conversation_id="c1")
+        chat_calls = []
+
+        class FakeChat:
+            def __init__(self, device_or_file=None, sign_service=None):
+                self.conversation_id = "c1"
+
+            def chat(self, prompt, skip_dtrait_sinr=True):
+                chat_calls.append(skip_dtrait_sinr)
+                return res1 if len(chat_calls) == 1 else res2
+
+        with patch("doubao_device_manager.apply_app_profile"), \
+             patch("doubao_device_manager.DouBaoDevice", return_value=MagicMock()), \
+             patch("doubao_chat_complete.DouBaoChat", side_effect=FakeChat):
+            ok, detail = rb.verify_guest_device(
+                "/tmp/fake_dev.json",
+                sign_service="http://127.0.0.1:19999",
+                proxy="auto",
+                retry_rotate_proxy=True,
+            )
+        self.assertTrue(ok)
+        self.assertIn("rotated_proxy", detail)
+        self.assertEqual(chat_calls, [True, False])
+
+    def test_route_a_pool_mint_ready_acquire_and_release(self):
+        from unittest.mock import patch
+        import doubao_route_a_pool as ra
+
+        fake_info = {
+            "device_id": "999888777666",
+            "install_id": "999888777999",
+            "device_token": "AAA_TOK",
+            "cookie": "odin_tt=abc",
+            "user_is_login": "0",
+            "_route_a_meta": {"source": "route_a_local_16.3.0", "first_chat_ok": True},
+        }
+        with tempfile.TemporaryDirectory() as td:
+            with patch.object(rb, "mint_route_a_local_device", return_value=(fake_info, True, "text='2'")):
+                rc = ra.main([
+                    "--pool-dir", td,
+                    "mint",
+                    "--count", "1",
+                    "--sign-service", "http://127.0.0.1:19999",
+                    "--mint-proxy", "auto",
+                    "--interaction-wait", "6",
+                ])
+            self.assertEqual(rc, 0)
+            store = rb.GuestPoolStore(Path(td))
+            st = store.stats()
+            self.assertEqual(st["ready"], 1)
+            self.assertEqual(st["warming"], 0)
+
+            entry = store.acquire(lease_sec=60)
+            self.assertIsNotNone(entry)
+            self.assertEqual(entry["device_id"], "999888777666")
+            self.assertEqual(entry["source_host"], "route_a_local")
+            self.assertTrue(Path(entry["device_file"]).exists())
+            # 租约期间不可重复领取
+            self.assertIsNone(store.acquire(lease_sec=60))
+            # 经 CLI 释放后立刻可再次领取
+            self.assertEqual(ra.main(["--pool-dir", td, "release", "--device-id", "999888777666"]), 0)
+            self.assertIsNotNone(store.acquire(lease_sec=60))
+
 
 if __name__ == "__main__":
     unittest.main()

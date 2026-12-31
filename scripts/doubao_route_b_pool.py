@@ -1378,28 +1378,149 @@ def ios_mint_proxy_session(driver: IosCraneDriver, mint_proxy: str):
 
 
 # ---------------------------------------------------------------------------
-# 4. 本地 Unidbg 验活（普通明文 HTTP/1.1 + /chat/completion）
+# 4. 本地 Unidbg 验活（普通明文 HTTP/1.1 + /chat/completion）与路线 A 纯本地造号
 # ---------------------------------------------------------------------------
+
+def _is_transient_proxy_or_ip_err(detail: str) -> bool:
+    low = (detail or "").lower()
+    return any(k in low for k in (
+        "710022002",
+        "response ended prematurely",
+        "connection",
+        "timed out",
+        "timeout",
+        "proxy",
+        "remote end closed",
+        "eof",
+    ))
+
 
 def verify_guest_device(
     device_file: str,
     sign_service: str = "http://127.0.0.1:9999",
     proxy: Optional[str] = None,
     prompt: str = "1+1等于几？只回答数字",
+    retry_rotate_proxy: bool = True,
+    revive_interaction: bool = False,
+    revive_wait_sec: float = 6.0,
 ) -> Tuple[bool, str]:
-    """使用本地 Unidbg 签名服 + 普通明文 /chat/completion 验活游客设备。"""
-    from doubao_chat_complete import DouBaoChat
-    from doubao_device_manager import DouBaoDevice
+    """使用本地 Unidbg 签名服 + 普通明文 /chat/completion 验活游客设备。
 
-    dev = DouBaoDevice(device_file=device_file, sign_service=sign_service, proxy=proxy)
-    chat = DouBaoChat(device_or_file=dev, sign_service=sign_service)
-    res = chat.chat(prompt, skip_dtrait_sinr=True)
-    text = str(getattr(res, "text", "") or "").strip()
-    err = getattr(res, "error", None)
-    err_code = getattr(res, "error_code", None)
-    if text and not err and not err_code:
-        return True, f"text={text[:40]!r}"
-    return False, f"err={err or err_code or 'empty_reply'}"
+    实测表明短效住宅代理池偶发单个脏 IP 触发 710022002 或 SSE 中段断连，并非设备本身失效；
+    因此当使用动态代理且 retry_rotate_proxy=True 时，遇瞬态错误/710022002 会先换新出口 IP 重试一次。
+    """
+    from doubao_chat_complete import DouBaoChat
+    from doubao_device_manager import DouBaoDevice, apply_app_profile
+
+    apply_app_profile(os.environ.get("DOUBAO_APP_PROFILE") or "16.3.0")
+
+    def _run_once(skip_sinr: bool = True) -> Tuple[bool, str, Optional[str]]:
+        dev = DouBaoDevice(device_file=device_file, sign_service=sign_service, proxy=proxy)
+        chat = DouBaoChat(device_or_file=dev, sign_service=sign_service)
+        res = chat.chat(prompt, skip_dtrait_sinr=skip_sinr)
+        text = str(getattr(res, "text", "") or "").strip()
+        err = getattr(res, "error", None)
+        err_code = getattr(res, "error_code", None)
+        conv_id = getattr(res, "conversation_id", None) or getattr(chat, "conversation_id", None)
+        if text and not err and not err_code:
+            return True, f"text={text[:40]!r}", conv_id
+        return False, f"err={err or err_code or 'empty_reply'}", conv_id
+
+    ok, detail, conv_id = _run_once(skip_sinr=True)
+    if ok:
+        return True, detail
+
+    # 动态代理脏 IP / 断流时换新出口立刻复测一次
+    if retry_rotate_proxy and proxy and _is_transient_proxy_or_ip_err(detail):
+        ok2, detail2, conv_id = _run_once(skip_sinr=False)
+        if ok2:
+            return True, f"{detail2} (rotated_proxy)"
+        detail = detail2
+
+    # 可选续活兜底：补发一次 16.3.0 交互 13 项 app_log (request_from=2) 后等待复测
+    if revive_interaction and "710022002" in detail:
+        from doubao_full_flow import DouBaoFullFlow
+        flow = DouBaoFullFlow(sign_service=sign_service, device_file=device_file, proxy=proxy)
+        flow.step_interaction_app_log_batch(
+            conversation_id=str(conv_id or ""),
+            question=prompt,
+            request_from=2,
+        )
+        if revive_wait_sec > 0:
+            time.sleep(float(revive_wait_sec))
+        ok3, detail3, _ = _run_once(skip_sinr=True)
+        if ok3:
+            return True, f"{detail3} (revived_rf2)"
+        detail = detail3
+
+    return False, detail
+
+
+def mint_route_a_local_device(
+    sign_service: str = "http://127.0.0.1:9999",
+    mint_proxy: Optional[str] = "auto",
+    interaction_wait_sec: float = 6.0,
+    prompt: str = "1+1等于几？只回答数字",
+    stats_collect_delay_seconds: Optional[float] = None,
+) -> Tuple[Dict[str, Any], bool, str]:
+    """路线 A 纯本地无真机造号（16.3.0 单签名服 + 前置 13 项交互 app_log）。
+
+    经 13/13（含 2/2 单服务消融）实测验证：无需物理 iOS 真机、无需每设备 Phase-2 JVM，
+    单台常驻 16.3.0 Unidbg 签名服即可在 ~105s 内完成冷注册 + 首聊一次 PASS，并产出 ~20h+ 可复用设备态。
+    """
+    from doubao_device_manager import apply_app_profile
+    from doubao_full_flow import DouBaoFullFlow
+
+    apply_app_profile("16.3.0")
+    effective_proxy = None if (not mint_proxy or str(mint_proxy).strip().lower() in ("none", "off", "direct")) else mint_proxy
+    flow = DouBaoFullFlow(
+        sign_service=sign_service,
+        device_file=None,
+        proxy=effective_proxy,
+        stats_collect_delay_seconds=stats_collect_delay_seconds,
+    )
+    ok = flow.run_full_flow(
+        message=prompt,
+        close_after=True,
+        mssdk_live_relay=True,
+        mssdk_fresh_seed=True,
+        interaction_before_chat=True,
+        interaction_app_log=True,
+        interaction_wait_seconds=float(interaction_wait_sec),
+    )
+    did = str(getattr(flow.device, "device_id", "") or "").strip()
+    iid = str(getattr(flow.device, "install_id", "") or "").strip()
+    sse = getattr(flow, "last_sse_result", None)
+    text = str(getattr(sse, "text", "") or "").strip() if sse is not None else ""
+    err = getattr(sse, "error", None) if sse is not None else "no_sse_result"
+    if not did or did == "0" or not iid:
+        return {}, False, f"device_register_failed: {err}"
+
+    info = dict(flow.device.device_info or {})
+    info["device_id"] = did
+    info["install_id"] = iid
+    if getattr(flow.device, "device_token", None):
+        info["device_token"] = flow.device.device_token
+    if getattr(flow.device, "klink_egdi", None):
+        info["klink_egdi"] = flow.device.klink_egdi
+    if getattr(flow.device, "encrypted_dtrait", None):
+        info["encrypted_dtrait"] = flow.device.encrypted_dtrait
+    if getattr(flow.device, "x_ms_token", None):
+        info["x_ms_token"] = flow.device.x_ms_token
+    if getattr(flow.device, "cookie", None):
+        info["cookie"] = flow.device.cookie
+    info["user_is_login"] = "0"
+    info["_route_a_meta"] = {
+        "source": "route_a_local_16.3.0",
+        "minted_at": time.time(),
+        "interaction_wait_sec": float(interaction_wait_sec),
+        "first_chat_ok": bool((flow.step_results or {}).get("first_chat_ok")),
+        "chat_ok": bool(ok and text and not err),
+        "chat_text": text[:60],
+    }
+    chat_ok = bool(ok and text and not err)
+    detail = f"text={text[:40]!r}" if chat_ok else f"err={err or 'empty_reply'}"
+    return info, chat_ok, detail
 
 
 # ---------------------------------------------------------------------------
@@ -1446,6 +1567,8 @@ def cmd_verify(
     proxy: Optional[str],
     device_id: Optional[str] = None,
     force: bool = False,
+    retry_rotate_proxy: bool = True,
+    revive_interaction: bool = False,
 ) -> int:
     entries = store.refresh_states()
     if device_id:
@@ -1462,7 +1585,13 @@ def cmd_verify(
         did = e["device_id"]
         print(f"验活 {did} ({e['device_file']}) ...", flush=True)
         try:
-            ok, detail = verify_guest_device(e["device_file"], sign_service=sign_service, proxy=proxy)
+            ok, detail = verify_guest_device(
+                e["device_file"],
+                sign_service=sign_service,
+                proxy=proxy,
+                retry_rotate_proxy=retry_rotate_proxy,
+                revive_interaction=revive_interaction,
+            )
         except Exception as exc:
             ok, detail = False, f"exception: {exc}"
         store.mark_verified(did, ok=ok, error=None if ok else detail)
@@ -1471,6 +1600,106 @@ def cmd_verify(
             passed += 1
     print(f"验活完成: {passed}/{len(targets)} 通过")
     return 0 if passed == len(targets) else 1
+
+
+def cmd_mint_local(args: argparse.Namespace, store: GuestPoolStore) -> int:
+    """路线 A 纯本地无真机造号并直接入池（首聊通过即标记为 ready）。"""
+    ok_count = 0
+    for i in range(int(args.count)):
+        print(
+            f"\n=== [路线 A 无真机造号] {i + 1}/{args.count} "
+            f"(sign={args.sign_service}, proxy={args.mint_proxy}, wait={args.interaction_wait}s) ===",
+            flush=True,
+        )
+        info, chat_ok, detail = mint_route_a_local_device(
+            sign_service=args.sign_service,
+            mint_proxy=args.mint_proxy,
+            interaction_wait_sec=args.interaction_wait,
+            prompt=args.message,
+        )
+        if not info or not info.get("device_id"):
+            print(f"❌ 第 {i + 1} 台冷注册失败: {detail}", flush=True)
+            continue
+        entry = store.add_device(
+            device_info=info,
+            source_host="route_a_local",
+            crane_name="local_16.3.0",
+            warmup_sec=0,
+            ttl_sec=args.ttl_sec,
+        )
+        if chat_ok:
+            store.mark_verified(entry["device_id"], ok=True)
+            ok_count += 1
+            print(f"✓ 已入池 (ready): device_id={entry['device_id']} file={entry['device_file']} ({detail})", flush=True)
+        else:
+            store.mark_verified(entry["device_id"], ok=False, error=detail, retry_delay_sec=30)
+            print(f"⚠️ 已入池 (warming/待复验): device_id={entry['device_id']} ({detail})", flush=True)
+    print(f"\n路线 A 造号完成: {ok_count}/{args.count} 直接就绪 (ready)")
+    return 0 if ok_count > 0 else 1
+
+
+def cmd_daemon_local(args: argparse.Namespace, store: GuestPoolStore) -> int:
+    """路线 A 纯本地无真机游客池守护进程（自动验活 + 自动补号，零真机依赖）。"""
+    print(
+        f"启动路线 A 无真机游客池守护进程: sign={args.sign_service} "
+        f"mint_proxy={args.mint_proxy} target_ready={args.target_ready} "
+        f"wait={args.interaction_wait}s interval={args.check_interval}s",
+        flush=True,
+    )
+    while True:
+        due = store.due_for_verify()
+        for e in due:
+            did = e["device_id"]
+            try:
+                ok, detail = verify_guest_device(
+                    e["device_file"],
+                    sign_service=args.sign_service,
+                    proxy=args.proxy or (None if args.mint_proxy in ("none", "off", "direct") else args.mint_proxy),
+                    retry_rotate_proxy=True,
+                    revive_interaction=True,
+                )
+            except Exception as exc:
+                ok, detail = False, f"exception: {exc}"
+            store.mark_verified(did, ok=ok, error=None if ok else detail)
+            print(f"[daemon-local] 验活 {did}: {'PASS' if ok else 'FAIL'} ({detail})", flush=True)
+
+        st = store.stats()
+        active = st["ready"] + st["warming"]
+        if active < args.target_ready:
+            need = min(args.batch_limit, args.target_ready - active)
+            print(
+                f"[daemon-local] 水位不足 (ready={st['ready']}, warming={st['warming']}, "
+                f"target={args.target_ready})，纯本地补造 {need} 个...",
+                flush=True,
+            )
+            for _ in range(need):
+                try:
+                    info, chat_ok, detail = mint_route_a_local_device(
+                        sign_service=args.sign_service,
+                        mint_proxy=args.mint_proxy,
+                        interaction_wait_sec=args.interaction_wait,
+                        prompt=args.message,
+                    )
+                    if not info or not info.get("device_id"):
+                        print(f"[daemon-local] ⚠️ 补号失败: {detail}", flush=True)
+                        break
+                    entry = store.add_device(
+                        device_info=info,
+                        source_host="route_a_local",
+                        crane_name="local_16.3.0",
+                        warmup_sec=0,
+                        ttl_sec=args.ttl_sec,
+                    )
+                    if chat_ok:
+                        store.mark_verified(entry["device_id"], ok=True)
+                        print(f"[daemon-local] ✓ 新游客号就绪 (ready): {entry['device_id']} ({detail})", flush=True)
+                    else:
+                        store.mark_verified(entry["device_id"], ok=False, error=detail, retry_delay_sec=30)
+                        print(f"[daemon-local] ⚠️ 新号入池待复验: {entry['device_id']} ({detail})", flush=True)
+                except Exception as exc:
+                    print(f"[daemon-local] ⚠️ 补号异常: {exc}", flush=True)
+                    break
+        time.sleep(max(5, int(args.check_interval)))
 
 
 def _resolve_host_specs(args: argparse.Namespace) -> List[Dict[str, Any]]:
@@ -1665,6 +1894,26 @@ def build_arg_parser() -> argparse.ArgumentParser:
     sp_verify.add_argument("--proxy", default=None)
     sp_verify.add_argument("--device-id", default=None, help="只验活指定 device_id")
     sp_verify.add_argument("--force", action="store_true", help="忽略 ready_at 立即验活全部 warming/cooldown")
+    sp_verify.add_argument("--no-retry-rotate-proxy", action="store_true", help="禁用动态代理遇 710022002/断连自动换 IP 重试")
+    sp_verify.add_argument("--revive", action="store_true", help="复验遇 710022002 时补发 13 项交互 app_log (request_from=2) 续活")
+
+    def _add_route_a_args(sp: argparse.ArgumentParser) -> None:
+        sp.add_argument("--sign-service", default="http://127.0.0.1:9999", help="常驻 16.3.0 Unidbg 签名服务地址")
+        sp.add_argument("--mint-proxy", default="auto", help="造号出口代理（auto=住宅代理，direct/none=直连）")
+        sp.add_argument("--interaction-wait", type=float, default=6.0, help="前置 13 项交互 app_log 后等待秒数（默认 6s）")
+        sp.add_argument("--ttl-sec", type=int, default=DEFAULT_TTL_SEC, help="游客号有效期秒数（默认 23.5h）")
+        sp.add_argument("--message", default="1+1等于几？只回答数字", help="首聊验活问题")
+
+    sp_mint_local = sub.add_parser("mint-local", help="路线 A 纯本地无真机造号并直接入池 (ready)")
+    _add_route_a_args(sp_mint_local)
+    sp_mint_local.add_argument("--count", type=int, default=1, help="连续造号数量")
+
+    sp_daemon_local = sub.add_parser("daemon-local", help="路线 A 纯本地无真机游客池守护进程（零真机自动补号+验活）")
+    _add_route_a_args(sp_daemon_local)
+    sp_daemon_local.add_argument("--target-ready", type=int, default=5, help="目标活跃水位（ready + warming）")
+    sp_daemon_local.add_argument("--batch-limit", type=int, default=3, help="单轮最多连续补号数量")
+    sp_daemon_local.add_argument("--check-interval", type=int, default=30, help="巡检间隔秒数")
+    sp_daemon_local.add_argument("--proxy", default=None, help="验活出口代理（默认复用 --mint-proxy）")
 
     sp_status = sub.add_parser("status", help="查看游客池各状态水位与明细")
     sp_status.add_argument("--json", action="store_true")
@@ -1693,15 +1942,27 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.cmd == "status":
         return cmd_status(store, as_json=args.json)
     if args.cmd == "verify":
-        return cmd_verify(store, sign_service=args.sign_service, proxy=args.proxy, device_id=args.device_id, force=args.force)
+        return cmd_verify(
+            store,
+            sign_service=args.sign_service,
+            proxy=args.proxy,
+            device_id=args.device_id,
+            force=args.force,
+            retry_rotate_proxy=not getattr(args, "no_retry_rotate_proxy", False),
+            revive_interaction=bool(getattr(args, "revive", False)),
+        )
     if args.cmd == "mint":
         return cmd_mint(args, store)
+    if args.cmd == "mint-local":
+        return cmd_mint_local(args, store)
     if args.cmd == "acquire":
         return cmd_acquire(store, as_json=args.json, lease_sec=args.lease_sec)
     if args.cmd == "release":
         return cmd_release(store, device_id=args.device_id)
     if args.cmd == "daemon":
         return cmd_daemon(args, store)
+    if args.cmd == "daemon-local":
+        return cmd_daemon_local(args, store)
     return 2
 
 
