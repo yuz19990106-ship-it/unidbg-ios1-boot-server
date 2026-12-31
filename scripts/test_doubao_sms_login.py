@@ -398,6 +398,68 @@ class DouBaoSmsLoginTest(unittest.TestCase):
         self.assertEqual(res2.text, "1+1=2")
         self.assertEqual(res2.replies, {"m100": "1+1=2"})
 
+    def test_parse_sse_stream_1630_parent_id_thinking_child_and_is_pro_not_downgraded(self):
+        # 复现 16.3.0 真机专家模式真实 SSE：10040 thinking_block 为父容器，
+        # 思考文本经 block_type=10000 + parent_id=<10040_id> 及后续 CHUNK_DELTA 下发，
+        # 且 is_pro="1" + mode_downgrade_reason="success" 表示正常命中专家思考而非降级。
+        sse_lines = [
+            "event: STREAM_MSG_NOTIFY",
+            "data: " + json.dumps({
+                "content": {
+                    "content_block": [{
+                        "block_type": 10040,
+                        "block_id": "10951325807963650",
+                        "content": {"thinking_block": {"finish_title": "已完成思考", "streaming_title": "正在思考"}},
+                    }],
+                    "ext": {
+                        "model_id": "38",
+                        "is_pro": "1",
+                        "mode_downgrade_scene": "pro_mode",
+                        "mode_downgrade_reason": "success",
+                    },
+                }
+            }, ensure_ascii=False),
+            "event: STREAM_CHUNK",
+            "data: " + json.dumps({
+                "message_id": "65344620327730690",
+                "patch_op": [{
+                    "patch_value": {
+                        "content_block": [{
+                            "block_type": 10000,
+                            "block_id": "10951325807992834",
+                            "parent_id": "10951325807963650",
+                            "content": {"text_block": {"text": "用户"}},
+                        }]
+                    }
+                }],
+            }, ensure_ascii=False),
+            "event: CHUNK_DELTA",
+            'data: {"text":"要反证根号2"}',
+            "event: STREAM_CHUNK",
+            "data: " + json.dumps({
+                "message_id": "65344620327730690",
+                "patch_op": [{
+                    "patch_value": {
+                        "content_block": [{
+                            "block_type": 10000,
+                            "block_id": "10951325808000001",
+                            "content": {"text_block": {"text": "证明："}},
+                        }]
+                    }
+                }],
+            }, ensure_ascii=False),
+            "event: CHUNK_DELTA",
+            'data: {"text":"假设是有理数"}',
+            "event: SSE_REPLY_END",
+            'data: {"end_type":1,"msg_finish_attr":{"msgid":"65344620327730690"}}',
+        ]
+        res = parse_sse_stream(sse_lines)
+        self.assertTrue(res.finished)
+        self.assertEqual(res.is_pro, "1")
+        self.assertFalse(res.mode_downgraded)
+        self.assertEqual(res.thinking, "用户要反证根号2")
+        self.assertEqual(res.text, "证明：假设是有理数")
+
     def test_send_message_supports_fast_deep_and_expert_presets(self):
         self.assertEqual(resolve_chat_mode("fast")["model_item_key"], "0")
         self.assertEqual(resolve_chat_mode("fast")["need_deep_think"], 0)

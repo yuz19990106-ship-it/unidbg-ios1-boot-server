@@ -131,8 +131,10 @@ def _extract_blocks(
         if not isinstance(blk, dict):
             continue
         bid = blk.get("block_id")
+        pid = blk.get("parent_id")
         btype = blk.get("block_type")
-        if btype == 10040:
+        is_thinking_child = bool(pid and block_types.get(str(pid)) == "thinking")
+        if btype == 10040 or is_thinking_child:
             cur_type = "thinking"
             if bid:
                 block_types[str(bid)] = "thinking"
@@ -152,11 +154,16 @@ def _extract_blocks(
                 thinking_parts.append(str(thinking_block["text"]))
         text_block = content.get("text_block")
         if isinstance(text_block, dict):
-            cur_type = "text"
+            # 16.3.0 深度思考文本以 block_type=10000 + parent_id=<10040 thinking_block_id> 子块下发
+            blk_kind = "thinking" if (is_thinking_child or (bid and block_types.get(str(bid)) == "thinking")) else "text"
+            cur_type = blk_kind
             if bid:
-                block_types[str(bid)] = "text"
+                block_types[str(bid)] = blk_kind
             if text_block.get("text"):
-                text_parts.append(str(text_block["text"]))
+                if blk_kind == "thinking":
+                    thinking_parts.append(str(text_block["text"]))
+                else:
+                    text_parts.append(str(text_block["text"]))
     return text_parts, thinking_parts, cur_type
 
 
@@ -243,10 +250,14 @@ def parse_sse_stream(lines: Iterable[Union[str, bytes]]) -> SSEResult:
             result.is_pro = str(ext["is_pro"])
         if ext.get("mode_downgrade_scene"):
             result.mode_downgrade_scene = str(ext["mode_downgrade_scene"])
-            result.mode_downgraded = True
         if ext.get("mode_downgrade_reason"):
             result.mode_downgrade_reason = str(ext["mode_downgrade_reason"])
-            result.mode_downgraded = True
+        # 16.3.0 实测：is_pro="1" 且 mode_downgrade_reason="success" 表示专家/深度思考正常命中而非降级
+        if result.mode_downgrade_scene or result.mode_downgrade_reason:
+            if result.is_pro == "1" and result.mode_downgrade_reason == "success":
+                result.mode_downgraded = False
+            else:
+                result.mode_downgraded = True
 
     for raw_line in lines:
         line = raw_line.decode("utf-8", errors="replace") if isinstance(raw_line, bytes) else raw_line
