@@ -1979,5 +1979,26 @@ BDTuringDeviceHelper, BDTuringNoCaptchaService, BDTuringLiveDetect, BDTuringSlid
 3. **游客池自动退役规则落地**：
    - 在 `scripts/doubao_route_b_pool.py` 与 `scripts/doubao_route_a_pool.py` 新增 `DEFAULT_MAX_USES = 90`（`--max-uses` 可配）、`exhausted` 状态、`mark_exhausted()` 与 `retire` 子命令：`acquire`/`release`/`refresh_states` 达上限自动置为 `exhausted`，`verify_guest_device`/`mark_verified`/`mark_cooldown` 遇 `710022013` 立即短路退役，由守护进程无缝补造新号。
 
+### 6.14 2026-12-31 16.3.0 深度思考（专家模式）真机抓包拆解与纯本地游客 50 条实测
+
+针对此前 `mode="deep"` 返回 `thinking_len=0, mode_downgraded=True` 的问题，在真机 `10.10.10.10`（16.3.0 + Reqable + Crane 容器 `5644`）抓包复现并对比协议层与 SSE 响应，随后在 `119.91.9.125:9999` 对大陆登录免费号与纯本地路线 A 游客号完成实测：
+
+1. **16.3.0 深度思考解析与降级判据两处根因修复（已合入 `scripts/doubao_chat_complete.py`，86/86 单测通过）**：
+   - **SSE 思考块层级变更**：16.3.0 中 `block_type=10040`（`thinking_block`）仅为父容器（携带 `block_id`），真实思考链文本落在 `parent_id == <10040_block_id>` 的子块 `block_type=10000`（`CHUNK_DELTA`）中；原解析器仅提取了顶层 `10040` 文本导致 `thinking` 恒为空；
+   - **`is_pro="1"` 降级误判**：服务端在专家/深度模式**成功命中**时同样返回 `ext.mode_downgrade_reason="success"` + `ext.is_pro="1"`，原逻辑把所有非空 `mode_downgrade_reason` 一律判为 `mode_downgraded=True`；现已修正为 `is_pro == "1"` 且 `mode_downgrade_reason == "success"` 视为未降级，并对缺失 `parent_id` 子块递归归入 `thinking` 字段（与正文 `text` 严格分离）。
+2. **大陆登录免费号对照（`5644`，`device_id=2033462516934032`）**：
+   - 使用 `mode="expert"`（`model_item_key="3", need_deep_think=3, reasoning_effort=5`）连跑 20 条，前 **16/16 全部 `is_pro="1", dg=False`**（输出 70–466 字真实独立思考链），第 17–20 条触及登录免费号单日专家模式上限（约 20 条/日）并回落普通回答。
+3. **纯本地路线 A 游客号深度思考 50 条实测（无需登录，零真机）**：
+   - 虽然 App UI 对未登录游客展示 `need_login: true`，但后端 `/chat/completion` 对 `mode="expert"`（`key=3, ndt=3, effort=5`）**并未拦截游客身份**；
+   - 在 `119.91.9.125:9999` 选取 2 台未触顶的 `mssdk_live_relay=True` 路线 A 游客号（`3673894957629292`、`2776693465156160`），并发各跑 25 条 `mode="expert", reasoning_effort=5`（巨量动态住宅代理 `--proxy auto`，总计 50 条，耗时 `711.2s`）：
+     - **全量结果**：**`50 / 50 = 100.0%` 成功**、**`50 / 50 = 100.0%` `is_pro="1"`**、**`50 / 50 = 100.0%` 输出真实思考链**、**`0` 次降级**、**`0` 次 `710022002`**、**`0` 次 `710022013`**；
+     - **思考链与延迟分布**：平均思考链长度 **`324.6 字`**（单条 `181–912 字`），**`P50 = 15.18s`**、**`P95 = 48.85s`**；
+     - **配额对比**：单台游客号连续跑满 **26 条**（前期 1 条探针 + 25 条压测）仍 **未触发** 登录免费号的 ~20 条/日专家上限，说明游客专家模式未受该 20 条/日软上限约束（预计受设备总对话硬配额 `~95–100` 条 `710022013` 统控，且已复核 `710022013` 跨 `00:00` 自然日不重置）。
+4. **游客解锁 `is_pro="1"` 的关键前置条件对照（新老号 / `mssdk_live_relay` A/B）**：
+   - 4/4 台走完整 `mssdk_live_relay=True` 链路建号的老游客号（`1386`、`2266`、`3673`、`2776`）均返回 `is_pro="1"`；
+   - 2/2 台跳过 MetaSec 真上报（`mssdk_live_relay=False`）新建的游客号（`2706325062571131`、`2477626645071737`）虽首聊普通对话全通且设备 JSON 核心字段（含 `ab_sdk_version`、`device_type`、`os_version`）与 `3673` 完全一致，但在建号后 **立即 / +4 分钟 / +16 分钟** 三次复测 `mode="expert"` 均持续返回 `is_pro="0", dg=True, think=0字`；
+   - `scripts/doubao_route_b_pool.py` 的 `mint_route_a_local_device()`（及 `scripts/doubao_route_a_pool.py`）生产默认已开启 **`mssdk_live_relay=True, mssdk_fresh_seed=True`**，建议生产造号务必保持该默认配置（注：若需进一步区分 `mssdk_live_relay=True` 是即刻解锁还是另需 >16 分钟静置，可单测 1 台全新 `mssdk_live_relay=True` 游客号确认）。
+
+
 
 
