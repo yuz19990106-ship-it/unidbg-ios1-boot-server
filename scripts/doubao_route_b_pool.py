@@ -50,7 +50,13 @@ DEFAULT_STAY_SEC = 80             # 首聊后前台保活秒数（实测 75s 越
 DEFAULT_TTL_SEC = int(23.5 * 3600)  # 23.5 小时安全边际（实际放行窗 24 小时）
 DEFAULT_COOLDOWN_SEC = 180
 DEFAULT_LEASE_SEC = 60            # 单设备单飞租约默认时长（实测同号并发会串话，1 设备同时仅允许 1 路在途请求）
+DEFAULT_MAX_USES = 90             # 单游客号安全对话上限（1000 条压测实锤 ~95-100 条触发 710022013 硬配额，预留安全边际）
 DEFAULT_MAX_PER_DEVICE_DAY = 4    # 单台物理真机自然日安全造号上限（实测 00:00 自然日重置）
+
+
+def is_quota_exhausted_error(detail: Optional[str]) -> bool:
+    """判定是否为单游客号配额耗尽硬错（710022013，新建会话亦不可恢复，须直接退役补新号）。"""
+    return "710022013" in str(detail or "")
 
 
 def parse_ios_host_specs(raw: str, default_ssh_port: int = 22, default_xxt_port: int = 46952) -> List[Dict[str, Any]]:
@@ -359,6 +365,7 @@ class GuestPoolStore:
         crane_name: str,
         warmup_sec: int = DEFAULT_WARMUP_SEC,
         ttl_sec: int = DEFAULT_TTL_SEC,
+        max_uses: int = DEFAULT_MAX_USES,
         now: Optional[float] = None,
     ) -> Dict[str, Any]:
         ts = float(time.time() if now is None else now)
@@ -384,6 +391,8 @@ class GuestPoolStore:
             "cooldown_until": None,
             "leased_until": 0.0,
             "use_count": 0,
+            "max_uses": max(0, int(max_uses)),
+            "exhausted_at": None,
             "last_used_at": 0.0,
         }
         with self._locked():
@@ -393,6 +402,11 @@ class GuestPoolStore:
             self._save_unlocked(data)
         return entry
 
+    @staticmethod
+    def _is_entry_quota_reached(entry: Dict[str, Any]) -> bool:
+        max_u = int(entry.get("max_uses") or 0)
+        return max_u > 0 and int(entry.get("use_count") or 0) >= max_u
+
     def refresh_states(self, now: Optional[float] = None) -> List[Dict[str, Any]]:
         ts = float(time.time() if now is None else now)
         with self._locked():
@@ -400,7 +414,13 @@ class GuestPoolStore:
             changed = False
             for e in data["entries"]:
                 st = e.get("status")
-                if st in ("warming", "ready", "cooldown") and ts >= float(e.get("expires_at") or 0):
+                if st in ("warming", "ready", "cooldown") and self._is_entry_quota_reached(e):
+                    e["status"] = "exhausted"
+                    e["leased_until"] = 0.0
+                    e["exhausted_at"] = e.get("exhausted_at") or ts
+                    e["last_error"] = e.get("last_error") or f"max_uses_reached({e.get('use_count')}/{e.get('max_uses')})"
+                    changed = True
+                elif st in ("warming", "ready", "cooldown") and ts >= float(e.get("expires_at") or 0):
                     e["status"] = "expired"
                     changed = True
                 elif st == "cooldown" and ts >= float(e.get("cooldown_until") or 0):
@@ -424,6 +444,28 @@ class GuestPoolStore:
                 continue
             due.append(e)
         return due
+
+    def mark_exhausted(
+        self,
+        device_id: str,
+        error: Optional[str] = "710022013",
+        now: Optional[float] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """将已触达单号配额上限（710022013 或 max_uses）的游客设备直接标记退役。"""
+        ts = float(time.time() if now is None else now)
+        with self._locked():
+            data = self._load_unlocked()
+            for e in data["entries"]:
+                if e.get("device_id") == str(device_id):
+                    e["status"] = "exhausted"
+                    e["leased_until"] = 0.0
+                    e["cooldown_until"] = None
+                    e["exhausted_at"] = ts
+                    if error:
+                        e["last_error"] = error
+                    self._save_unlocked(data)
+                    return dict(e)
+        return None
 
     def mark_verified(
         self,
@@ -449,6 +491,12 @@ class GuestPoolStore:
                 target["status"] = "ready"
                 target["verified_at"] = ts
                 target["last_error"] = None
+            elif is_quota_exhausted_error(error):
+                target["status"] = "exhausted"
+                target["leased_until"] = 0.0
+                target["cooldown_until"] = None
+                target["exhausted_at"] = ts
+                target["last_error"] = error or "710022013"
             else:
                 target["last_error"] = error or "verify_failed"
                 if target["verify_attempts"] >= max_attempts:
@@ -466,6 +514,8 @@ class GuestPoolStore:
         error: Optional[str] = None,
         now: Optional[float] = None,
     ) -> Optional[Dict[str, Any]]:
+        if is_quota_exhausted_error(error):
+            return self.mark_exhausted(device_id, error=error, now=now)
         ts = float(time.time() if now is None else now)
         with self._locked():
             data = self._load_unlocked()
@@ -488,6 +538,13 @@ class GuestPoolStore:
             changed = False
             for e in data["entries"]:
                 st = e.get("status")
+                if st in ("warming", "ready", "cooldown") and self._is_entry_quota_reached(e):
+                    e["status"] = "exhausted"
+                    e["leased_until"] = 0.0
+                    e["exhausted_at"] = e.get("exhausted_at") or ts
+                    e["last_error"] = e.get("last_error") or f"max_uses_reached({e.get('use_count')}/{e.get('max_uses')})"
+                    changed = True
+                    continue
                 if st in ("warming", "ready", "cooldown") and ts >= float(e.get("expires_at") or 0):
                     e["status"] = "expired"
                     changed = True
@@ -513,20 +570,33 @@ class GuestPoolStore:
             self._save_unlocked(data)
             return dict(chosen)
 
-    def release(self, device_id: str) -> Optional[Dict[str, Any]]:
-        """对话完成后提前释放单设备单飞租约。"""
+    def release(self, device_id: str, now: Optional[float] = None) -> Optional[Dict[str, Any]]:
+        """对话完成后提前释放单设备单飞租约；若已达 max_uses 上限则同步置为 exhausted 触发补号。"""
+        ts = float(time.time() if now is None else now)
         with self._locked():
             data = self._load_unlocked()
             for e in data["entries"]:
                 if e.get("device_id") == str(device_id):
                     e["leased_until"] = 0.0
+                    if e.get("status") == "ready" and self._is_entry_quota_reached(e):
+                        e["status"] = "exhausted"
+                        e["exhausted_at"] = e.get("exhausted_at") or ts
+                        e["last_error"] = e.get("last_error") or f"max_uses_reached({e.get('use_count')}/{e.get('max_uses')})"
                     self._save_unlocked(data)
                     return dict(e)
         return None
 
     def stats(self, now: Optional[float] = None) -> Dict[str, int]:
         entries = self.refresh_states(now=now)
-        counts = {"ready": 0, "warming": 0, "cooldown": 0, "expired": 0, "failed": 0, "total": len(entries)}
+        counts = {
+            "ready": 0,
+            "warming": 0,
+            "cooldown": 0,
+            "exhausted": 0,
+            "expired": 0,
+            "failed": 0,
+            "total": len(entries),
+        }
         for e in entries:
             st = str(e.get("status") or "failed")
             counts[st] = counts.get(st, 0) + 1
@@ -1430,6 +1500,10 @@ def verify_guest_device(
     if ok:
         return True, detail
 
+    # 710022013 为单游客号 ~100 条硬配额耗尽（跨新会话亦不可恢复），直接短路返回以便立即退役
+    if is_quota_exhausted_error(detail):
+        return False, detail
+
     # 动态代理脏 IP / 断流时换新出口立刻复测一次
     if retry_rotate_proxy and proxy and _is_transient_proxy_or_ip_err(detail):
         ok2, detail2, conv_id = _run_once(skip_sinr=False)
@@ -1545,17 +1619,18 @@ def cmd_status(store: GuestPoolStore, as_json: bool = False) -> int:
     print(
         f"游客池汇总 ({store.pool_dir}): "
         f"ready={st['ready']} | warming={st['warming']} | cooldown={st['cooldown']} | "
-        f"expired={st['expired']} | failed={st['failed']} | total={st['total']}"
+        f"exhausted={st['exhausted']} | expired={st['expired']} | failed={st['failed']} | total={st['total']}"
     )
     if not entries:
         return 0
-    print(f"{'device_id':<20} {'status':<9} {'rem_warm':<9} {'rem_ttl':<8} {'uses':<5} {'source':<14} {'last_err'}")
+    print(f"{'device_id':<20} {'status':<10} {'rem_warm':<9} {'rem_ttl':<8} {'uses':<9} {'source':<14} {'last_err'}")
     for e in sorted(entries, key=lambda x: float(x.get("minted_at") or 0), reverse=True):
         rem_w = _fmt_rem(float(e.get("ready_at") or 0) - now) if e.get("status") == "warming" else "-"
         rem_t = _fmt_rem(float(e.get("expires_at") or 0) - now)
+        uses_s = f"{int(e.get('use_count') or 0)}/{int(e.get('max_uses') or 0) or 'inf'}"
         print(
-            f"{str(e.get('device_id')):<20} {str(e.get('status')):<9} {rem_w:<9} {rem_t:<8} "
-            f"{int(e.get('use_count') or 0):<5} {str(e.get('source_host') or ''):<14} "
+            f"{str(e.get('device_id')):<20} {str(e.get('status')):<10} {rem_w:<9} {rem_t:<8} "
+            f"{uses_s:<9} {str(e.get('source_host') or ''):<14} "
             f"{str(e.get('last_error') or '')[:40]}"
         )
     return 0
@@ -1626,6 +1701,7 @@ def cmd_mint_local(args: argparse.Namespace, store: GuestPoolStore) -> int:
             crane_name="local_16.3.0",
             warmup_sec=0,
             ttl_sec=args.ttl_sec,
+            max_uses=getattr(args, "max_uses", DEFAULT_MAX_USES),
         )
         if chat_ok:
             store.mark_verified(entry["device_id"], ok=True)
@@ -1689,6 +1765,7 @@ def cmd_daemon_local(args: argparse.Namespace, store: GuestPoolStore) -> int:
                         crane_name="local_16.3.0",
                         warmup_sec=0,
                         ttl_sec=args.ttl_sec,
+                        max_uses=getattr(args, "max_uses", DEFAULT_MAX_USES),
                     )
                     if chat_ok:
                         store.mark_verified(entry["device_id"], ok=True)
@@ -1751,6 +1828,7 @@ def cmd_mint(args: argparse.Namespace, store: GuestPoolStore) -> int:
             crane_name=cname,
             warmup_sec=args.warmup_sec,
             ttl_sec=args.ttl_sec,
+            max_uses=getattr(args, "max_uses", DEFAULT_MAX_USES),
         )
         minted.append(entry)
         print(f"✓ 已入池 (warming): device_id={entry['device_id']} file={entry['device_file']}", flush=True)
@@ -1785,7 +1863,16 @@ def cmd_release(store: GuestPoolStore, device_id: str) -> int:
     if not entry:
         print(f"NOT_FOUND: {device_id}", file=sys.stderr)
         return 1
-    print(f"RELEASED: {device_id}")
+    print(f"RELEASED: {device_id} (status={entry.get('status')})")
+    return 0
+
+
+def cmd_retire(store: GuestPoolStore, device_id: str, reason: str = "710022013") -> int:
+    entry = store.mark_exhausted(device_id, error=reason)
+    if not entry:
+        print(f"NOT_FOUND: {device_id}", file=sys.stderr)
+        return 1
+    print(f"RETIRED: {device_id} (status={entry.get('status')}, reason={reason})")
     return 0
 
 
@@ -1848,6 +1935,7 @@ def cmd_daemon(args: argparse.Namespace, store: GuestPoolStore) -> int:
                         crane_name=cname,
                         warmup_sec=args.warmup_sec,
                         ttl_sec=args.ttl_sec,
+                        max_uses=getattr(args, "max_uses", DEFAULT_MAX_USES),
                     )
                     print(f"[daemon] ✓ 新游客号入池 ({host}): {entry['device_id']}", flush=True)
                 except Exception as exc:
@@ -1874,6 +1962,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         sp.add_argument("--no-first-chat", action="store_true", help="跳过真机首聊点击（仅对照调试用；2x2 实测需首聊+保活）")
         sp.add_argument("--warmup-sec", type=int, default=DEFAULT_WARMUP_SEC, help="造完后额外等待秒数（默认 10s，首聊+保活 125s 后已即刻放行）")
         sp.add_argument("--ttl-sec", type=int, default=DEFAULT_TTL_SEC, help="游客号有效期秒数（默认 23.5h）")
+        sp.add_argument("--max-uses", type=int, default=DEFAULT_MAX_USES, help="单游客号最大使用次数上限（默认 90，0=不限；~100 条会触 710022013 硬配额）")
         sp.add_argument("--keep-container", action="store_true", help="保留临时 Crane 容器（调试用）")
         sp.add_argument("--restore-container", default="DEFAULT", help="造号结束后切回的容器 ID/名称")
         sp.add_argument(
@@ -1902,6 +1991,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         sp.add_argument("--mint-proxy", default="auto", help="造号出口代理（auto=住宅代理，direct/none=直连）")
         sp.add_argument("--interaction-wait", type=float, default=6.0, help="前置 13 项交互 app_log 后等待秒数（默认 6s）")
         sp.add_argument("--ttl-sec", type=int, default=DEFAULT_TTL_SEC, help="游客号有效期秒数（默认 23.5h）")
+        sp.add_argument("--max-uses", type=int, default=DEFAULT_MAX_USES, help="单游客号最大使用次数上限（默认 90，0=不限）")
         sp.add_argument("--message", default="1+1等于几？只回答数字", help="首聊验活问题")
 
     sp_mint_local = sub.add_parser("mint-local", help="路线 A 纯本地无真机造号并直接入池 (ready)")
@@ -1924,6 +2014,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     sp_rel = sub.add_parser("release", help="提前释放已领取设备的单飞租约")
     sp_rel.add_argument("--device-id", required=True)
+
+    sp_ret = sub.add_parser("retire", help="将触达 710022013 硬配额上限的游客号直接标记退役 (exhausted)")
+    sp_ret.add_argument("--device-id", required=True)
+    sp_ret.add_argument("--reason", default="710022013")
 
     sp_daemon = sub.add_parser("daemon", help="长期守护维护游客池水位（自动验活 + 自动补号）")
     _add_ios_args(sp_daemon)
@@ -1959,6 +2053,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         return cmd_acquire(store, as_json=args.json, lease_sec=args.lease_sec)
     if args.cmd == "release":
         return cmd_release(store, device_id=args.device_id)
+    if args.cmd == "retire":
+        return cmd_retire(store, device_id=args.device_id, reason=args.reason)
     if args.cmd == "daemon":
         return cmd_daemon(args, store)
     if args.cmd == "daemon-local":

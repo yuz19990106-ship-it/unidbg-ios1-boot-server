@@ -19,6 +19,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from doubao_route_b_pool import (  # noqa: E402
+    DEFAULT_MAX_USES,
     DEFAULT_POOL_DIR,
     DEFAULT_TTL_SEC,
     GuestPoolStore,
@@ -26,6 +27,7 @@ from doubao_route_b_pool import (  # noqa: E402
     cmd_daemon_local,
     cmd_mint_local,
     cmd_release,
+    cmd_retire,
     cmd_status,
     cmd_verify,
 )
@@ -41,6 +43,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         sp.add_argument("--mint-proxy", default="auto", help="造号出口代理（auto=住宅代理，direct/none=直连）")
         sp.add_argument("--interaction-wait", type=float, default=6.0, help="前置 13 项交互 app_log 后等待秒数（默认 6s）")
         sp.add_argument("--ttl-sec", type=int, default=DEFAULT_TTL_SEC, help="游客号有效期秒数（默认 23.5h）")
+        sp.add_argument("--max-uses", type=int, default=DEFAULT_MAX_USES, help="单游客号最大使用次数上限（默认 90，0=不限）")
         sp.add_argument("--message", default="1+1等于几？只回答数字", help="首聊验活问题")
 
     sp_mint = sub.add_parser("mint", help="零真机纯本地造号并直接入池 (ready)")
@@ -71,6 +74,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     sp_rel = sub.add_parser("release", help="提前释放已领取设备的单飞租约")
     sp_rel.add_argument("--device-id", required=True)
+
+    sp_ret = sub.add_parser("retire", help="将触达 710022013 硬配额上限的游客号直接标记退役 (exhausted)")
+    sp_ret.add_argument("--device-id", required=True)
+    sp_ret.add_argument("--reason", default="710022013")
     return p
 
 
@@ -98,6 +105,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         return cmd_acquire(store, as_json=args.json, lease_sec=args.lease_sec)
     if args.cmd == "release":
         return cmd_release(store, device_id=args.device_id)
+    if args.cmd == "retire":
+        return cmd_retire(store, device_id=args.device_id, reason=args.reason)
     return 2
 
 

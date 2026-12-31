@@ -1965,4 +1965,19 @@ BDTuringDeviceHelper, BDTuringNoCaptchaService, BDTuringLiveDetect, BDTuringSlid
    - 新增独立零真机 CLI 入口 `scripts/doubao_route_a_pool.py`（`mint / daemon / verify / status / acquire --lease-sec / release`），默认复用 `data/guest_pool`；
    - 已通过 68/68 Python 单测及真实 16.3.0 单服务端到端实测（`mint` 产出 `1035067344872617` 直接入 `ready` → `acquire --lease-sec 60` → 新住宅代理 `verify` PASS 出字 `2` → `release`）。
 
+### 6.13 2026-12-31 线上 `119.91.9.125:9999` 16.3.0 升级与 1,000 条线上 Query 压测定容
+
+将 16.3.0 引擎（Java 8 严格字节码编译）与 `doubao-16.3.0-slim.ipa` 部署至线上节点 `119.91.9.125:9999`（容器 `unidbg-ios16-server`），修复 Java 8 下 `MS-CAPTURE-WORKER` 默认 `-Xmx2g` 加载 571 MB `Grace 16.3.0` 的 `Java heap space`（调整为 `UNIDBG_MS_WORKER_XMX=3g`、`MEMORY_LIMIT=8G`、`UNIDBG_MS_FILL_MODE2=1`、`UNIDBG_MS_FILL_814=1`、`UNIDBG_MAX_REQUESTS=50000`，挂载 `./cache:/root/.unidbg-cache`，启动 23s 就绪，`/api/mssdk/capture` 返回 `captured_count=2, status=ok`），随后在服务器本机执行 1,000 条真实线上 `/chat/completion` Query 压测：
+
+1. **压测结果（10 路并发、巨量住宅代理 `auto`、直连本机 `127.0.0.1:9999`）**：
+   - **前 800 条（未触单号硬配额前）**：**`800 / 800 = 100.0%` 通过**（首试 `782/800 = 97.75%`，18 次短效代理断连换出口一次重试全过）；
+   - **全量 1,000 条**：总耗时 `552.7s`（`1.81 QPS`，稳态 `~1.92 QPS`），`P50 = 4.35s`、`P90 = 5.90s`、`P95 = 7.26s`，最终通过 `942/1000`，**全程 `710022002` = 0 次**；
+   - **线上单副本容器稳定性**：压测前内存 `3.501 GiB` → 压测后 `3.578 GiB / 8 GiB`（仅 `+77 MB`，无泄漏），压测峰值约 1.07 核（32 核主机），结束后 CPU 回落 `0.31%`，`/api/unified/ready` 持续 `ready`。
+2. **单游客号硬配额上限实锤（`710022013` ≈ 95–100 条/设备）**：
+   - 58 条失败全部为 `{"error_code": 710022013, "error_msg": "系统错误"}`，且 8 台触顶设备全部稳定落在 `92–97` 条 + 建号首聊 `1–3` 条 ≈ `100` 条；
+   - 对触顶设备 `2847062413573145` 强制 `need_create_conversation=True` 新建全新会话复测，仍报 `710022013`，证实其为**单游客设备总对话硬配额**（非单会话上限）。
+3. **游客池自动退役规则落地**：
+   - 在 `scripts/doubao_route_b_pool.py` 与 `scripts/doubao_route_a_pool.py` 新增 `DEFAULT_MAX_USES = 90`（`--max-uses` 可配）、`exhausted` 状态、`mark_exhausted()` 与 `retire` 子命令：`acquire`/`release`/`refresh_states` 达上限自动置为 `exhausted`，`verify_guest_device`/`mark_verified`/`mark_cooldown` 遇 `710022013` 立即短路退役，由守护进程无缝补造新号。
+
+
 

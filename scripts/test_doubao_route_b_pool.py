@@ -302,6 +302,80 @@ class RouteBPoolUnitTest(unittest.TestCase):
             self.assertEqual(ra.main(["--pool-dir", td, "release", "--device-id", "999888777666"]), 0)
             self.assertIsNotNone(store.acquire(lease_sec=60))
 
+    def test_max_uses_and_710022013_auto_exhaust_retirement(self):
+        from unittest.mock import MagicMock, patch
+        import doubao_route_a_pool as ra
+
+        with tempfile.TemporaryDirectory() as td:
+            store = rb.GuestPoolStore(Path(td))
+            t0 = 1_700_000_000.0
+            store.add_device({"device_id": "u1", "install_id": "i1"}, "route_a_local", "local_16.3.0", warmup_sec=0, ttl_sec=3600, max_uses=2, now=t0)
+            store.add_device({"device_id": "u2", "install_id": "i2"}, "route_a_local", "local_16.3.0", warmup_sec=0, ttl_sec=3600, max_uses=90, now=t0)
+            store.add_device({"device_id": "u3", "install_id": "i3"}, "route_a_local", "local_16.3.0", warmup_sec=0, ttl_sec=3600, max_uses=90, now=t0)
+            store.mark_verified("u1", ok=True, now=t0)
+            store.mark_verified("u2", ok=True, now=t0)
+            store.mark_verified("u3", ok=True, now=t0)
+
+            # u1 达到 max_uses=2 后，在 release 时立刻转为 exhausted，不再被领取
+            a1 = store.acquire(lease_sec=30, now=t0 + 1)
+            self.assertEqual(a1["device_id"], "u1")
+            store.release("u1", now=t0 + 2)
+            self.assertEqual(store.stats(now=t0 + 2)["ready"], 3)
+
+            # 强制把 u2/u3 的 last_used_at 推后，让 u1 再次被领（第 2 次使用）
+            store.acquire(lease_sec=30, now=t0 + 3)  # u2
+            store.acquire(lease_sec=30, now=t0 + 4)  # u3
+            a_u1_second = store.acquire(lease_sec=30, now=t0 + 5)
+            self.assertEqual(a_u1_second["device_id"], "u1")
+            rel = store.release("u1", now=t0 + 6)
+            self.assertEqual(rel["status"], "exhausted")
+            st = store.stats(now=t0 + 6)
+            self.assertEqual(st["exhausted"], 1)
+            self.assertEqual(st["ready"], 2)
+
+            # u2 在 mark_cooldown 收到 710022013 -> 直接转 exhausted 而非 cooldown
+            res_u2 = store.mark_cooldown("u2", cooldown_sec=60, error='{"error_code": 710022013}', now=t0 + 7)
+            self.assertEqual(res_u2["status"], "exhausted")
+            self.assertEqual(store.stats(now=t0 + 7)["exhausted"], 2)
+
+            # u3 经 CLI retire 立即退役
+            self.assertEqual(ra.main(["--pool-dir", td, "retire", "--device-id", "u3", "--reason", "710022013"]), 0)
+            st_end = store.stats(now=t0 + 8)
+            self.assertEqual(st_end["exhausted"], 3)
+            self.assertEqual(st_end["ready"], 0)
+            self.assertIsNone(store.acquire(lease_sec=30, now=t0 + 9))
+
+            # verify_guest_device 遇到 710022013 直接短路，不浪费代理重试
+            chat_calls = []
+            res_710022013 = MagicMock(
+                text="",
+                error='{"error_code": 710022013, "error_msg": "系统错误"}',
+                error_code=710022013,
+                conversation_id="c1",
+            )
+
+            class FakeChat:
+                def __init__(self, device_or_file=None, sign_service=None):
+                    self.conversation_id = "c1"
+
+                def chat(self, prompt, skip_dtrait_sinr=True):
+                    chat_calls.append(skip_dtrait_sinr)
+                    return res_710022013
+
+            with patch("doubao_device_manager.apply_app_profile"), \
+                 patch("doubao_device_manager.DouBaoDevice", return_value=MagicMock()), \
+                 patch("doubao_chat_complete.DouBaoChat", side_effect=FakeChat):
+                ok, detail = rb.verify_guest_device(
+                    "/tmp/fake.json",
+                    sign_service="http://127.0.0.1:19999",
+                    proxy="auto",
+                    retry_rotate_proxy=True,
+                    revive_interaction=True,
+                )
+            self.assertFalse(ok)
+            self.assertIn("710022013", detail)
+            self.assertEqual(len(chat_calls), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
